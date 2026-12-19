@@ -181,8 +181,10 @@ func (a *App) release(cfg *config.Config) error {
 	case sess == nil || !sess.Keep:
 		a.say(cfg, "no node is being held")
 		return nil
-	case daemonPID(cfg) != 0:
-		return usageErr("the client is still running; run `satmux-flight off` first")
+	case daemonPID(cfg) != 0 || fileExists(stPath(cfg, "client.pid")) || fileExists(stPath(cfg, "client.child")):
+		return usageErr("a client is still running or its record remains; run `satmux-flight off` first")
+	case sess.Routed || router(cfg, a).Active():
+		return usageErr("this Mac's settings are still routed or saved; run `satmux-flight off` first, which restores them")
 	}
 	if err := os.Remove(sessionPath(cfg.Paths.State)); err != nil {
 		return fmt.Errorf("could not clear the hold: %w", err)

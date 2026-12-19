@@ -122,7 +122,7 @@ func TestUpWithDifferentKeyLeavesTheAppAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := r.f.Up(context.Background(), "ANOTHER-KEY")
-	if err == nil || backend.CodeOf(err) != backend.ExitBackend || !strings.Contains(err.Error(), "off --now") {
+	if err == nil || backend.CodeOf(err) != backend.ExitBackend || !strings.Contains(err.Error(), "fly apps destroy") || strings.Contains(err.Error(), "off --now") {
 		t.Fatalf("want a backend error with a way out, got %v", err)
 	}
 	if r.count("apps create") != 1 || r.count("secrets import") != 1 || r.count("deploy") != 1 {

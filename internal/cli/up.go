@@ -79,6 +79,9 @@ func (u *UpCmd) Run(a *App) error {
 	if oldErr != nil {
 		return usageErr("%v; fix or remove it, then run `satmux-flight off` before `up`", oldErr)
 	}
+	if old != nil && old.Keep && !sameTarget(old.Pins, pins) {
+		return usageErr("a node on the %q backend is held for review and stays held after `satmux-flight off`; deal with it as that message says, then run `satmux-flight off --release` before starting one on %q", old.Pins["backend"], pins["backend"])
+	}
 	if old != nil && !sameTarget(old.Pins, pins) {
 		return usageErr("a session on the %q backend is still recorded; run `satmux-flight off` before starting one on %q", old.Pins["backend"], pins["backend"])
 	}
@@ -281,8 +284,11 @@ func (u *UpCmd) Run(a *App) error {
 	}
 	// Routed is recorded only now that the settings are really changed, so recovery never takes a proxy that
 	// this session did not install.
-	{ // the start succeeded: the hold is released and the session's settings are recorded
-		_ = writeSession(cfg.Paths.State, &session{Pins: pins, Addr: addr, ID: ep.ID, Routed: routedNow, Services: services})
+	// The start succeeded: the hold is lifted and the session's settings are recorded. If that cannot be written
+	// the hold stays, and nothing claims otherwise.
+	if err := writeSession(cfg.Paths.State, &session{Pins: pins, Addr: addr, ID: ep.ID, Routed: routedNow, Services: services}); err != nil {
+		return backend.Errf(backend.ExitBackend, "run `satmux-flight off` to undo it",
+			"the relay is up but its session could not be recorded (%v), so the node stays held and this Mac's routing is not recorded", err)
 	}
 	a.say(cfg, "auto-off at %s (%s from now); stop early: satmux-flight off", deadline.Format("2006-01-02 15:04 MST"), dur.Round(time.Second))
 	return nil
@@ -404,9 +410,19 @@ func (a *App) reviewHint(cfg *config.Config) string {
 	const release = " Then run `satmux-flight off --release` to clear this hold."
 	switch b := cfg.Get("backend"); b {
 	case "fly":
+		// Only an app whose identity Fly confirms is named for deleting; a name alone never is.
 		if be, err := a.buildBackend(cfg); err == nil {
 			if f, ok := be.(*fly.Fly); ok && f.Current() != "" {
-				return "The node is the Fly app " + f.Current() + ", which `nodes --delete` never offers. End it yourself with `fly apps destroy " + f.Current() + "`, or keep using it by running `satmux-flight up` again." + release
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				if nodes, err := f.Nodes(ctx); err == nil {
+					for _, n := range nodes {
+						if n.Current && !n.Unverified {
+							return "The node is the Fly app " + n.App + ", which `nodes --delete` never offers. End it yourself with `fly apps destroy " + n.App + "`, or keep using it by running `satmux-flight up` again." + release
+						}
+					}
+				}
+				return "A Fly app is recorded here but its identity could not be confirmed, so this tool will not name it for deleting. Check `satmux-flight nodes` and your Fly account, and end what is yours with Fly's own tools." + release
 			}
 		}
 		return "Review it with `satmux-flight nodes`; `nodes --delete` ends the leftovers you confirm, and releases an uncertain create when you confirm that too." + release

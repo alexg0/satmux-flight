@@ -130,7 +130,7 @@ satmux-flight up 90m       # or any length: 90m, 3h, 2h30m, 45s
 
 A client that is already running with other settings (relay, key, ports or carriers) is not replaced in place: `up`
 asks you to run `off` first, so a failed replacement can never leave the Mac pointing at nothing. A Fly node that was set
-up with a different relay key is left untouched; `up` says so and tells you to run `off --now` or restore the key file.
+up with a different relay key is left untouched; `up` says so and tells you to restore the key file, or to end that app yourself with `fly apps destroy <app>` and run `off --release`, because the app is held and `off --now` will not end it.
 
 Before the Mac is routed, `up` checks that the client it started holds the proxy ports (using `lsof`); where `lsof` is
 missing it still starts the client for `--env` and `--no-route`, but refuses to route the Mac. Without `lsof`, `status` (main line `UNVERIFIED`) and `doctor` show that an answer on the client port could not be confirmed as this tool's client (neither down nor ready), `bench` and `doctor --fetch` fetch nothing through it, and the background supervisor neither counts it as a restart nor turns the session off because of it. A Fly app or address
@@ -156,7 +156,7 @@ confirm making, is held: the hold is written before `up` asks the backend for an
 `off --now`), and no `off` or auto-off ends the node. A successful `up` lifts it. What to do depends on the backend: a
 leftover Fly node appears in `satmux-flight nodes`, and `nodes --delete` ends the ones you confirm (it also releases a
 create it could not confirm, after asking); the verified current Fly app is never offered there, so end it with
-`fly apps destroy <app>` or keep using it with `up`; an ssh relay keeps running on its server until you stop it there;
+`fly apps destroy <app>` or keep using it with `up`, and an app whose identity Fly cannot confirm is never named for deleting; an ssh relay keeps running on its server until you stop it there;
 a manual relay is never started or stopped by satmux-flight; a plugin node is reviewed with the plugin's own tools.
 When you have dealt with the node, `satmux-flight off --release` clears the hold without ending anything.
 

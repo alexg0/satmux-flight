@@ -301,6 +301,30 @@ func TestReleaseLeavesASessionThatIsNotHeld(t *testing.T) {
 	}
 }
 
+// Intent (review: release keeps recovery state): while a client record remains, or this Mac is still recorded
+// as routed, release refuses and the whole record, pins included, stays for off to finish.
+func TestReleaseRefusesWhileLocalCleanupIsUnfinished(t *testing.T) {
+	for name, prep := range map[string]func(st string){
+		"client record remains": func(st string) { os.WriteFile(filepath.Join(st, "client.child"), []byte("999999\n"), 0o600) },
+		"still routed":          func(st string) {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			home := setup(t)
+			st := stateDir(home)
+			os.MkdirAll(st, 0o700)
+			sess := &session{Pins: map[string]string{"backend": "fly", "http_port": "8118"}, Keep: true, Routed: name == "still routed", Services: []string{"Wi-Fi"}}
+			writeSession(st, sess)
+			prep(st)
+			if code, _, _ := run("off", "--release"); code != 2 {
+				t.Errorf("exit %d, want a refusal", code)
+			}
+			if got := readSession(st); got == nil || !got.Keep || got.Pins["http_port"] != "8118" {
+				t.Errorf("the record was erased: %+v", got)
+			}
+		})
+	}
+}
+
 // Intent (review: hold before acquisition): the hold is on disk before the backend is asked for a node, so a
 // stop at any point inside the acquisition leaves it; a node the backend confirms making lifts it at once.
 func TestTheHoldIsRecordedBeforeTheBackendActs(t *testing.T) {
@@ -312,6 +336,20 @@ func TestTheHoldIsRecordedBeforeTheBackendActs(t *testing.T) {
 	run("up", "1h")
 	if b, _ := os.ReadFile(seen); !strings.Contains(string(b), `"keep": true`) {
 		t.Errorf("no hold on disk while the backend ran: %q", b)
+	}
+}
+
+// Intent (review: guidance must work): a held node stays recorded after off, so the refusal to start another
+// backend names the release step that actually clears it.
+func TestSwitchingBackendsPastAHeldNodeNamesTheRelease(t *testing.T) {
+	home := setup(t)
+	plugin(t, "other", "exit 0")
+	st := stateDir(home)
+	os.MkdirAll(st, 0o700)
+	writeSession(st, &session{Pins: map[string]string{"backend": "ssh", "ssh.host": "me@vps", "port": "8443"}, Keep: true})
+	run("config", "set", "backend", "other")
+	if code, _, errOut := run("up", "1h"); code != 2 || !strings.Contains(errOut, "off --release") {
+		t.Errorf("exit %d\n%s", code, errOut)
 	}
 }
 
@@ -1454,7 +1492,20 @@ func TestReviewHintNamesEachBackendsOwnPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := testApp().reviewHint(cfg); !strings.Contains(got, "fly apps destroy satmux-abc") || strings.Contains(got, "nodes --delete` ends") {
-		t.Errorf("current-app hint: %q", got)
+	if got := testApp().reviewHint(cfg); strings.Contains(got, "fly apps destroy") || !strings.Contains(got, "will not name it") {
+		t.Errorf("a name Fly cannot confirm was offered for deleting: %q", got)
+	}
+}
+
+// Intent (review: guidance names only a verified app): a current app that Fly confirms is named for
+// `fly apps destroy`, never for `nodes --delete`.
+func TestReviewHintNamesAVerifiedCurrentFlyApp(t *testing.T) {
+	_, _, app := heldFlyApp(t)
+	cfg, err := testApp().load(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := testApp().reviewHint(cfg); !strings.Contains(got, "fly apps destroy "+app) || strings.Contains(got, "nodes --delete` ends") {
+		t.Errorf("verified current app hint: %q", got)
 	}
 }

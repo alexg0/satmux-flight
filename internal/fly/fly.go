@@ -768,7 +768,7 @@ func (f *Fly) up(ctx context.Context, key string, created *bool) (backend.Endpoi
 	if have := f.readFile("key-" + app); have != "" && have != keyHash(key) {
 		// Staging the new key and redeploying would replace the key of a node an earlier session may still use.
 		e := backend.Errf(backend.ExitBackend,
-			"run `satmux-flight off --now` to delete that node, then `up` again; or restore the earlier key file",
+			"restore the earlier key file; or end that app yourself with `fly apps destroy "+app+"`, then run `satmux-flight off --release` and `up` again",
 			"%s was set up with a different relay key; it was left unchanged", app)
 		e.Untouched = true
 		return backend.Endpoint{}, e
@@ -790,7 +790,7 @@ func (f *Fly) up(ctx context.Context, key string, created *bool) (backend.Endpoi
 		// An allocation that failed ambiguously may still have been billed: until the list shows it, or the
 		// node is ended, no second address is requested.
 		if p, _ := f.stamped(f.allocFile(app)); p != "" && p == f.readFile("id-"+app) {
-			return backend.Endpoint{}, backend.Errf(backend.ExitBackend, "wait a few minutes and run `satmux-flight up` again; if it never appears, run `satmux-flight off --now`",
+			return backend.Endpoint{}, backend.Errf(backend.ExitBackend, "wait a few minutes and run `satmux-flight up` again; if the address never appears, check it with `fly ips list -a "+app+"`, and end the app yourself with `fly apps destroy "+app+"` and run `satmux-flight off --release`",
 				"an earlier address request for %s is not confirmed yet; no second address is requested until it is", app)
 		}
 		if err := f.stamp(f.allocFile(app), f.readFile("id-"+app)); err != nil {
