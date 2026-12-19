@@ -12,10 +12,11 @@ import (
 )
 
 type env struct {
-	t       *testing.T
-	ns, gh  string
-	gitConf string
-	saved   string
+	t          *testing.T
+	ns, gh     string
+	gitConf    string
+	saved      string
+	replacedID string
 }
 
 // newEnv puts stand-in networksetup and gh first on PATH, and points git at a scratch global config.
@@ -1177,6 +1178,72 @@ func TestGhConcurrentEditIsKeptAndTheUnrecordedWindowIsRefusedPlainly(t *testing
 			t.Errorf("the concurrent edit was lost or the config was changed: %q", got)
 		}
 	})
+	t.Run("a refused enable is followed by a rollback that leaves the other program's socket setting alone", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		e.gh1("editor: vim\n")
+		ghInterrupt = func(stage string) {
+			if stage == "before-rename" {
+				b, _ := os.ReadFile(e.gh)
+				os.WriteFile(e.gh, append(b, []byte("http_unix_socket: /elsewhere.sock\n")...), 0o600)
+			}
+		}
+		t.Cleanup(func() { ghInterrupt = func(string) {} })
+		r := &Router{SavedPath: e.saved}
+		if err := r.Enable(Options{Gh: true}, target); err == nil {
+			t.Fatal("enable replaced a config that was edited meanwhile")
+		}
+		ghInterrupt = func(string) {}
+		if err := r.Restore(); err != nil {
+			t.Fatalf("rollback: %v", err)
+		}
+		if got := e.ghBytes(); got != "editor: vim\nhttp_unix_socket: /elsewhere.sock\n" {
+			t.Errorf("the rollback rewrote the setting the refused enable never changed: %q", got)
+		}
+	})
+	t.Run("a replacement holding the same bytes is not overwritten", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		e.gh1("editor: vim\n")
+		ghInterrupt = func(stage string) {
+			if stage == "before-rename" {
+				os.Remove(e.gh)
+				os.WriteFile(e.gh, []byte("editor: vim\n"), 0o600)
+				fi, _ := os.Lstat(e.gh)
+				e.replacedID = fileID(fi)
+			}
+		}
+		t.Cleanup(func() { ghInterrupt = func(string) {} })
+		r := &Router{SavedPath: e.saved}
+		if err := r.Enable(Options{Gh: true}, target); err == nil {
+			t.Fatal("enable replaced a file that was swapped for another holding the same bytes")
+		}
+		if fi, err := os.Lstat(e.gh); err != nil || fileID(fi) != e.replacedID || e.ghBytes() != "editor: vim\n" {
+			t.Errorf("the replacement was overwritten: %v", err)
+		}
+	})
+	t.Run("a link that appears where no file was expected is neither followed nor replaced", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		victim := filepath.Join(t.TempDir(), "victim.yml")
+		os.WriteFile(victim, []byte("keep: me\n"), 0o600)
+		ghInterrupt = func(stage string) {
+			if stage == "before-rename" {
+				os.Symlink(victim, e.gh)
+			}
+		}
+		t.Cleanup(func() { ghInterrupt = func(string) {} })
+		r := &Router{SavedPath: e.saved}
+		if err := r.Enable(Options{Gh: true}, target); err == nil {
+			t.Fatal("enable replaced a link that appeared at the config path")
+		}
+		if fi, err := os.Lstat(e.gh); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Errorf("the link was replaced: %v", err)
+		}
+		if b, _ := os.ReadFile(victim); string(b) != "keep: me\n" {
+			t.Errorf("the link's target changed: %q", b)
+		}
+	})
 	t.Run("edit during restore", func(t *testing.T) {
 		e := newEnv(t)
 		e.services("Wi-Fi")
@@ -1237,7 +1304,21 @@ func TestGhRemovalRechecksTheFileItIsAboutToDelete(t *testing.T) {
 	if b, err := os.ReadFile(f.Path); err != nil || string(b) != "created by someone else\n" {
 		t.Errorf("the file changed: %v", err)
 	}
-	if err := removeGhFile(f, destOf([]byte("created by someone else\n"), false)); err != nil {
+	if err := removeGhFile(f, destOf(f.Path, []byte("created by someone else\n"), false)); err != nil {
 		t.Errorf("the file that was decided on was not removed: %v", err)
+	}
+}
+
+// Intent (review: concurrent config edit): removal skips a destination known to be absent and refuses a link
+// that appeared there.
+func TestGhRemovalNeverUnlinksADestinationKnownAbsent(t *testing.T) {
+	dir := t.TempDir()
+	f := &ghFile{Path: filepath.Join(dir, "config.yml")}
+	os.Symlink(filepath.Join(dir, "nowhere"), f.Path)
+	if err := removeGhFile(f, destState{missing: true}); err == nil {
+		t.Error("a dangling link that appeared where no file was expected was treated as absent")
+	}
+	if _, err := os.Lstat(f.Path); err != nil {
+		t.Errorf("the link was removed: %v", err)
 	}
 }
