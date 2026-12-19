@@ -857,3 +857,38 @@ func TestGhScratchFileIsOnlyTheSessionsOwn(t *testing.T) {
 		}
 	})
 }
+
+// Intent (review: directory identity): a directory routing made for a first-use config, replaced afterwards by
+// another ordinary directory at the same name, is not written into or removed; restore refuses and keeps its
+// record, and removes what routing made once the original is back.
+func TestGhRestoreRefusesAReplacementOfTheDirectoryRoutingMade(t *testing.T) {
+	e := newEnv(t)
+	e.services("Wi-Fi")
+	root := t.TempDir()
+	dir := filepath.Join(root, "new", "gh")
+	t.Setenv("GH_CONFIG_DIR", dir)
+	r := &Router{SavedPath: e.saved}
+	if err := r.Enable(Options{Gh: true}, target); err != nil {
+		t.Fatal(err)
+	}
+	moved := filepath.Join(root, "moved")
+	if err := os.Rename(dir, moved); err != nil {
+		t.Fatal(err)
+	}
+	os.Mkdir(dir, 0o755)
+	os.WriteFile(filepath.Join(dir, "config.yml"), []byte("other: config\n"), 0o600)
+	if err := r.Restore(); err == nil {
+		t.Fatal("restore went into a different directory at the same name")
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "config.yml")); string(b) != "other: config\n" {
+		t.Errorf("the replacement directory's config was changed: %q", b)
+	}
+	os.RemoveAll(dir)
+	os.Rename(moved, dir)
+	if err := r.Restore(); err != nil {
+		t.Fatal(err)
+	}
+	if ents, _ := os.ReadDir(root); len(ents) != 0 {
+		t.Errorf("restore left %v behind", ents)
+	}
+}
