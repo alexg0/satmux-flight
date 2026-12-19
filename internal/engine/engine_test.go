@@ -1,0 +1,95 @@
+package engine
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Intent (SCR-595/spec): gh talks plain HTTP to its unix socket with the real host in the Host header; the
+// request must leave over the local proxy as verified HTTPS to that host, and the answer must come back.
+func TestGhSocketSendsHTTPSThroughProxy(t *testing.T) {
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Seen-Path", r.URL.Path)
+		io.WriteString(w, "github says hi to "+r.Header.Get("Authorization"))
+	}))
+	defer origin.Close()
+	pool := x509.NewCertPool()
+	pool.AddCert(origin.Certificate())
+	ghTLS = &tls.Config{RootCAs: pool, ServerName: "example.com"}
+	defer func() { ghTLS = nil }()
+
+	var gotConnect string
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			http.Error(w, "want CONNECT", 400)
+			return
+		}
+		gotConnect = r.Host
+		up, err := net.Dial("tcp", origin.Listener.Addr().String())
+		if err != nil {
+			http.Error(w, err.Error(), 502)
+			return
+		}
+		hj := w.(http.Hijacker)
+		c, _, _ := hj.Hijack()
+		io.WriteString(c, "HTTP/1.1 200 Connection established\r\n\r\n")
+		go io.Copy(up, c)
+		io.Copy(c, up)
+		c.Close()
+		up.Close()
+	}))
+	defer proxy.Close()
+
+	dir, _ := os.MkdirTemp("/tmp", "sf-gh-")
+	defer os.RemoveAll(dir)
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sock := filepath.Join(dir, "gh.sock")
+	stop, err := serveGh(sock, strings.TrimPrefix(proxy.URL, "http://"), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	if fi, _ := os.Stat(sock); fi.Mode().Perm() != 0o600 {
+		t.Errorf("socket mode %v", fi.Mode().Perm())
+	}
+
+	hc := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", sock)
+	}}}
+	req, _ := http.NewRequest("GET", "http://example.com:443/user", nil)
+	req.Header.Set("Authorization", "token t0k3n")
+	resp, err := hc.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 || string(body) != "github says hi to token t0k3n" || resp.Header.Get("X-Seen-Path") != "/user" {
+		t.Errorf("status %d body %q path %q", resp.StatusCode, body, resp.Header.Get("X-Seen-Path"))
+	}
+	if gotConnect != "example.com:443" {
+		t.Errorf("proxy was asked to CONNECT %q, want example.com:443", gotConnect)
+	}
+}
+
+func TestServeGhRefusesForeignSocketFolder(t *testing.T) {
+	dir, _ := os.MkdirTemp("/tmp", "sf-gh-")
+	defer os.RemoveAll(dir)
+	os.Chmod(dir, 0o777)
+	if _, err := serveGh(filepath.Join(dir, "gh.sock"), "127.0.0.1:1", slog.Default()); err == nil {
+		t.Error("accepted a world-writable socket folder")
+	}
+}

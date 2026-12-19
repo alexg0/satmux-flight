@@ -1,0 +1,201 @@
+package route
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+type env struct {
+	t       *testing.T
+	ns, gh  string
+	gitConf string
+	saved   string
+}
+
+// newEnv puts stand-in networksetup and gh first on PATH, and points git at a scratch global config.
+// The real networksetup is never run.
+func newEnv(t *testing.T) *env {
+	t.Helper()
+	if runtime.GOOS != "darwin" {
+		t.Skip("system proxy control (sysproxy) is macOS only")
+	}
+	bin, _ := filepath.Abs("testdata/bin")
+	e := &env{t: t, ns: t.TempDir(), gh: filepath.Join(t.TempDir(), "gh-socket"), gitConf: filepath.Join(t.TempDir(), "gitconfig")}
+	e.saved = filepath.Join(t.TempDir(), "state", "saved.json")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FAKE_NS", e.ns)
+	t.Setenv("FAKE_GH", e.gh)
+	t.Setenv("GIT_CONFIG_GLOBAL", e.gitConf)
+	return e
+}
+
+func (e *env) services(names ...string) {
+	os.WriteFile(filepath.Join(e.ns, "services"), []byte(strings.Join(names, "\n")+"\n"), 0o600)
+}
+
+func (e *env) ns1(args ...string) string {
+	out, err := exec.Command("networksetup", args...).CombinedOutput()
+	if err != nil {
+		e.t.Fatalf("networksetup %v: %s", args, out)
+	}
+	return string(out)
+}
+
+// snapshot reads every observable setting the router can change.
+func (e *env) snapshot() map[string]string {
+	m := map[string]string{}
+	svcs, _ := Services()
+	svcs = append(svcs, "Tailscale")
+	for _, s := range svcs {
+		for _, k := range []string{"-getwebproxy", "-getsecurewebproxy", "-getsocksfirewallproxy", "-getproxybypassdomains"} {
+			m[s+k] = e.ns1(k, s)
+		}
+	}
+	b, _ := os.ReadFile(e.gh)
+	m["gh"] = string(b)
+	out, _ := exec.Command("git", "config", "--global", "--get", "http.proxy").Output()
+	m["git"] = string(out)
+	return m
+}
+
+var target = Target{HTTPAddr: "127.0.0.1:8118", SOCKSAddr: "127.0.0.1:1080", GhSocket: "/tmp/gh.sock", RelayHost: "203.0.113.9"}
+var all = Options{System: true, Git: true, Gh: true}
+
+// Intent (spec): proxies on every enabled service except Tailscale, git and gh, saved and restored exactly,
+// including a service that already had a proxy, a disabled one with a server kept, and bypass domains.
+func TestEnableThenRestoreRoundTrip(t *testing.T) {
+	e := newEnv(t)
+	e.services("Wi-Fi", "USB 10/100/1000 LAN", "*Thunderbolt Bridge", "Tailscale")
+	e.ns1("-setwebproxy", "Wi-Fi", "corp-proxy.example", "3128")
+	e.ns1("-setwebproxystate", "Wi-Fi", "on")
+	e.ns1("-setsocksfirewallproxy", "USB 10/100/1000 LAN", "10.1.1.1", "9050") // server kept, state off
+	e.ns1("-setproxybypassdomains", "Wi-Fi", "*.corp.example", "10.9.0.0/16")
+	e.ns1("-setwebproxy", "Tailscale", "100.100.100.100", "1") // must never be touched
+	os.WriteFile(e.gh, []byte("/old/gh.sock\n"), 0o600)
+	exec.Command("git", "config", "--global", "http.proxy", "http://old.example:8080").Run()
+	before := e.snapshot()
+	r := &Router{SavedPath: e.saved}
+
+	if err := r.Enable(all, target); err != nil {
+		t.Fatal(err)
+	}
+	mid := e.snapshot()
+	for _, svc := range []string{"Wi-Fi", "USB 10/100/1000 LAN"} {
+		for _, k := range []string{"-getwebproxy", "-getsecurewebproxy"} {
+			if !strings.Contains(mid[svc+k], "Enabled: Yes") || !strings.Contains(mid[svc+k], "Server: 127.0.0.1") || !strings.Contains(mid[svc+k], "Port: 8118") {
+				t.Errorf("%s %s not pointed at the client: %s", svc, k, mid[svc+k])
+			}
+		}
+		if !strings.Contains(mid[svc+"-getsocksfirewallproxy"], "Port: 1080") {
+			t.Errorf("%s socks: %s", svc, mid[svc+"-getsocksfirewallproxy"])
+		}
+		if !strings.Contains(mid[svc+"-getproxybypassdomains"], "203.0.113.9") {
+			t.Errorf("%s bypass lacks the relay IP: %s", svc, mid[svc+"-getproxybypassdomains"])
+		}
+	}
+	if mid["Tailscale-getwebproxy"] != before["Tailscale-getwebproxy"] {
+		t.Error("Tailscale's settings were touched")
+	}
+	if mid["gh"] != "/tmp/gh.sock\n" || mid["git"] != "http://127.0.0.1:8118\n" {
+		t.Errorf("gh=%q git=%q", mid["gh"], mid["git"])
+	}
+	if fi, err := os.Stat(e.saved); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("saved file: %v %v", fi, err)
+	}
+
+	// A second up (the client restarted, or the user ran up again) must keep the true originals.
+	if err := r.Enable(all, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Restore(); err != nil {
+		t.Fatal(err)
+	}
+	after := e.snapshot()
+	if !reflect.DeepEqual(before, after) {
+		for k := range before {
+			if before[k] != after[k] {
+				t.Errorf("%s changed:\n before %q\n after  %q", k, before[k], after[k])
+			}
+		}
+	}
+	if r.Active() {
+		t.Error("saved file left behind after a clean restore")
+	}
+	if err := r.Restore(); err != nil {
+		t.Errorf("restore with nothing saved must be a no-op: %v", err)
+	}
+}
+
+// Intent: git and gh that had no prior value go back to unset/empty, not to a leftover satmux value.
+func TestRestoreUnsetValues(t *testing.T) {
+	e := newEnv(t)
+	e.services("Wi-Fi")
+	r := &Router{SavedPath: e.saved}
+	if err := r.Enable(all, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Restore(); err != nil {
+		t.Fatal(err)
+	}
+	if out, _ := exec.Command("git", "config", "--global", "--get", "http.proxy").Output(); len(out) != 0 {
+		t.Errorf("git http.proxy still set: %q", out)
+	}
+	if b, _ := os.ReadFile(e.gh); strings.TrimSpace(string(b)) != "" {
+		t.Errorf("gh http_unix_socket still set: %q", b)
+	}
+}
+
+// Intent: routing the Mac only when asked; route.git=false must leave git alone.
+func TestOptionsAreHonored(t *testing.T) {
+	e := newEnv(t)
+	e.services("Wi-Fi")
+	r := &Router{SavedPath: e.saved}
+	if err := r.Enable(Options{System: true}, target); err != nil {
+		t.Fatal(err)
+	}
+	if out, _ := exec.Command("git", "config", "--global", "--get", "http.proxy").Output(); len(out) != 0 {
+		t.Errorf("git changed though route.git is off: %q", out)
+	}
+	if b, _ := os.ReadFile(e.gh); len(b) != 0 {
+		t.Errorf("gh changed though route.gh is off")
+	}
+	r.Restore()
+}
+
+func TestLocalProxiesFlagsStaleProxy(t *testing.T) {
+	e := newEnv(t)
+	e.services("Wi-Fi", "Tailscale")
+	if l, _ := LocalProxies(); len(l) != 0 {
+		t.Errorf("clean Mac reported %v", l)
+	}
+	e.ns1("-setwebproxy", "Wi-Fi", "127.0.0.1", "8118")
+	e.ns1("-setwebproxystate", "Wi-Fi", "on")
+	l, _ := LocalProxies()
+	if len(l) != 1 || !strings.Contains(l[0], "Wi-Fi http 127.0.0.1:8118") {
+		t.Errorf("stale proxy not flagged: %v", l)
+	}
+}
+
+// Intent (SCR-595): a stale proxy pointing at a dead client blocks all traffic; off must clear it even
+// when the saved settings are gone, and must not touch a proxy that points elsewhere.
+func TestClearStaleOnlyLocalProxies(t *testing.T) {
+	e := newEnv(t)
+	e.services("Wi-Fi", "Ethernet")
+	e.ns1("-setwebproxy", "Wi-Fi", "127.0.0.1", "8118")
+	e.ns1("-setsecurewebproxy", "Ethernet", "corp-proxy.example", "3128")
+	n, err := ClearStale()
+	if err != nil || n != 1 {
+		t.Fatalf("cleared %d, %v", n, err)
+	}
+	if got := e.ns1("-getwebproxy", "Wi-Fi"); !strings.Contains(got, "Enabled: No") {
+		t.Errorf("local proxy still on: %s", got)
+	}
+	if got := e.ns1("-getsecurewebproxy", "Ethernet"); !strings.Contains(got, "Enabled: Yes") {
+		t.Errorf("a proxy pointing elsewhere was switched off: %s", got)
+	}
+}

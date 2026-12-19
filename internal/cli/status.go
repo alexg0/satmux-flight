@@ -1,0 +1,100 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/alexg0/satmux-flight/internal/client"
+	"github.com/alexg0/satmux-flight/internal/route"
+)
+
+// StatusCmd prints the whole picture.
+type StatusCmd struct {
+	JSON bool `help:"Print JSON on stdout."`
+}
+
+type statusOut struct {
+	Client      *client.Status `json:"client,omitempty"`
+	ClientError string         `json:"client_error,omitempty"`
+	Backend     string         `json:"backend"`
+	Node        string         `json:"node,omitempty"`
+	NodeError   string         `json:"node_error,omitempty"`
+	RoutingOn   bool           `json:"routing_on"`
+	LocalProxy  []string       `json:"local_proxies,omitempty"`
+	AutoOff     string         `json:"auto_off,omitempty"`
+}
+
+// Run prints status. It exits 0 whatever it finds: a missing client is a fact to report, not a failure.
+func (s *StatusCmd) Run(a *App) error {
+	cfg, err := a.load(nil)
+	if err != nil {
+		return err
+	}
+	var o statusOut
+	o.Backend = cfg.Get("backend")
+	if st, err := fetchStatus(cfg); err == nil {
+		o.Client = &st
+	} else {
+		o.ClientError = err.Error()
+	}
+	be, err := a.buildBackend(cfg)
+	if err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+		defer cancel()
+		if n, err := be.Status(ctx); err != nil {
+			o.NodeError = err.Error()
+		} else {
+			o.Node = n
+		}
+	}
+	o.RoutingOn = router(cfg, a).Active()
+	o.LocalProxy, _ = route.LocalProxies()
+	if dl := readInt(stPath(cfg, "deadline")); dl > 0 {
+		left := time.Until(time.Unix(dl, 0))
+		o.AutoOff = fmt.Sprintf("%s (%s left)", time.Unix(dl, 0).Format("2006-01-02 15:04 MST"), left.Round(time.Second))
+	}
+	if s.JSON {
+		enc := json.NewEncoder(a.Out)
+		enc.SetIndent("", "  ")
+		return enc.Encode(o)
+	}
+	w := a.Out
+	if o.Client != nil {
+		c := o.Client
+		var rtts []string
+		for _, cs := range c.Carriers {
+			if cs.Up {
+				rtts = append(rtts, fmt.Sprintf("%.0fms", cs.RTTms))
+			} else {
+				rtts = append(rtts, "down")
+			}
+		}
+		fmt.Fprintf(w, "client:   UP, relay %s, carriers %d/%d (%s), saved %.0f%% of bytes, %d fetches %d tunnels %d errors\n",
+			c.Relay, c.CarriersUp, len(c.Carriers), strings.Join(rtts, " "), c.SavedPercent, c.Fetches, c.Tunnels, c.Errors)
+	} else {
+		fmt.Fprintln(w, "client:   DOWN (start it with `satmux-flight up`)")
+	}
+	switch {
+	case o.NodeError != "":
+		fmt.Fprintf(w, "node:     could not read: %s\n", o.NodeError)
+	case o.Node != "":
+		fmt.Fprintf(w, "%s: %s\n", o.Backend, strings.ReplaceAll(o.Node, "\n", "\n          "))
+	}
+	state := "off"
+	if o.RoutingOn {
+		state = "ON (settings saved; `satmux-flight off` restores them)"
+	}
+	fmt.Fprintf(w, "routing:  %s\n", state)
+	if len(o.LocalProxy) > 0 && o.Client == nil {
+		fmt.Fprintf(w, "warning:  a proxy points at this Mac but the client is not running: %s\n          run `satmux-flight off`\n", strings.Join(o.LocalProxy, "; "))
+	}
+	if o.AutoOff != "" {
+		fmt.Fprintf(w, "auto-off: %s\n", o.AutoOff)
+	} else {
+		fmt.Fprintln(w, "auto-off: none armed")
+	}
+	return nil
+}

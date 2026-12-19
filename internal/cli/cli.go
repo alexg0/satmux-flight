@@ -1,0 +1,187 @@
+// Package cli wires the satmux-flight commands.
+package cli
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/alecthomas/kong"
+
+	"github.com/alexg0/satmux-flight/internal/backend"
+	"github.com/alexg0/satmux-flight/internal/config"
+	"github.com/alexg0/satmux-flight/internal/fly"
+)
+
+// Globals are settings every command accepts. Each overrides the config file and SATMUX_* variables.
+type Globals struct {
+	Backend string           `help:"Backend: fly (default), ssh, manual, or a plugin name." name:"backend"`
+	Region  string           `help:"Fly region: auto or a code such as lhr." name:"region"`
+	Version kong.VersionFlag `help:"Print the version and exit."`
+}
+
+// CLI is the command tree.
+type CLI struct {
+	Globals
+
+	Up     UpCmd     `cmd:"" help:"Get a relay, start the local client and route this Mac through it."`
+	Off    OffCmd    `cmd:"" help:"Restore the Mac's settings, stop the client and delete the relay after a delay."`
+	Status StatusCmd `cmd:"" help:"Show the client, the relay node, the proxies and the auto-off time."`
+	Doctor DoctorCmd `cmd:"" help:"Check everything flights depend on, with a fix for each problem."`
+	Config ConfigCmd `cmd:"" help:"Show, create or change the config file."`
+	Nodes  NodesCmd  `cmd:"" help:"List the Fly relay nodes in your account; --delete removes leftovers."`
+	Bench  BenchCmd  `cmd:"" help:"Time a few URLs direct and through the running client."`
+
+	Relay  RelayCmd  `cmd:"" help:"Run the relay (the same binary runs on Fly or your own server)." group:"internal"`
+	Daemon DaemonCmd `cmd:"" name:"_daemon" hidden:""`
+	Client ClientCmd `cmd:"" name:"_client" hidden:""`
+	Reap   ReapCmd   `cmd:"" name:"_reap" hidden:""`
+}
+
+// exitError carries an exit code.
+type exitError struct {
+	code int
+	err  error
+}
+
+func (e *exitError) Error() string { return e.err.Error() }
+func (e *exitError) Unwrap() error { return e.err }
+
+func usageErr(format string, a ...any) error {
+	return &exitError{backend.ExitUsage, fmt.Errorf(format, a...)}
+}
+
+// App is what commands share.
+type App struct {
+	Version string
+	Globals *Globals
+	Out     io.Writer
+	Err     io.Writer
+	In      *os.File
+	Self    string // path of this executable
+}
+
+// Run parses args and runs the selected command, returning the process exit code.
+func Run(version string, args []string, out, errw io.Writer) int {
+	var c CLI
+	self, _ := os.Executable()
+	app := &App{Version: version, Globals: &c.Globals, Out: out, Err: errw, In: os.Stdin, Self: self}
+	exited := -1
+	parser, err := kong.New(&c,
+		kong.Name("satmux-flight"),
+		kong.Description("Run a throwaway satmux relay on Fly.io, route your Mac through it on a flight, and delete it after you land."),
+		kong.UsageOnError(),
+		kong.Vars{"version": version},
+		kong.Writers(out, errw),
+		kong.Exit(func(code int) { exited = code }),
+	)
+	if err != nil {
+		fmt.Fprintln(errw, err)
+		return 1
+	}
+	kctx, err := parser.Parse(args)
+	if exited >= 0 { // --help or --version
+		return exited
+	}
+	if err != nil {
+		fmt.Fprintln(errw, "satmux-flight:", err)
+		return backend.ExitUsage
+	}
+	if err := kctx.Run(app); err != nil {
+		var ee *exitError
+		var be *backend.Error
+		switch {
+		case errors.As(err, &ee):
+			if ee.err != nil && ee.err.Error() != "" {
+				fmt.Fprintln(errw, "satmux-flight:", ee.err)
+			}
+			return ee.code
+		case errors.As(err, &be):
+			fmt.Fprintln(errw, "satmux-flight:", be)
+			return be.Code
+		}
+		fmt.Fprintln(errw, "satmux-flight:", err)
+		return backend.ExitBackend
+	}
+	return 0
+}
+
+// flags maps the global flags to config keys.
+func (a *App) flags(extra map[string]string) map[string]string {
+	m := map[string]string{}
+	if a.Globals.Backend != "" {
+		m["backend"] = a.Globals.Backend
+	}
+	if a.Globals.Region != "" {
+		m["fly.region"] = a.Globals.Region
+	}
+	for k, v := range extra {
+		m[k] = v
+	}
+	return m
+}
+
+// load resolves the config. A broken file is an error only when strict.
+func (a *App) load(extra map[string]string) (*config.Config, error) {
+	paths := config.FindPaths(os.Getenv)
+	cfg, err := config.Load(paths, os.Getenv, a.flags(extra))
+	if err != nil && cfg != nil && cfg.FileErr == err {
+		return cfg, usageErr("%v (fix or remove the file, or run `satmux-flight doctor`)", err)
+	}
+	if err != nil {
+		return cfg, usageErr("%v", err)
+	}
+	return cfg, nil
+}
+
+func (a *App) printf(format string, v ...any) { fmt.Fprintf(a.Err, format+"\n", v...) }
+
+// eventLog appends to the state folder's events.log.
+func (a *App) eventLog(cfg *config.Config, msg string) {
+	_ = os.MkdirAll(cfg.Paths.State, 0o700)
+	f, err := os.OpenFile(filepath.Join(cfg.Paths.State, "events.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	fmt.Fprintf(f, "%s %s\n", time.Now().Format("2006-01-02 15:04:05"), msg)
+}
+
+// say prints to the user and records it.
+func (a *App) say(cfg *config.Config, format string, v ...any) {
+	msg := fmt.Sprintf(format, v...)
+	fmt.Fprintln(a.Err, msg)
+	a.eventLog(cfg, msg)
+}
+
+// buildBackend makes the backend named by the config.
+func (a *App) buildBackend(cfg *config.Config) (backend.Backend, error) {
+	switch name := cfg.Get("backend"); name {
+	case "fly":
+		return &fly.Fly{
+			Org: cfg.Get("fly.org"), Region: cfg.Get("fly.region"), Image: cfg.Get("fly.image"),
+			Version: a.Version, MemoryMB: cfg.Int("fly.memory_mb"), Port: cfg.Int("port"),
+			StateDir: cfg.Paths.State, LinuxBinary: os.Getenv("SATMUX_FLIGHT_LINUX_BINARY"),
+			Spawn: func(d time.Duration) error { return a.spawnReaper(cfg) },
+			Log:   func(f string, v ...any) { a.say(cfg, f, v...) },
+		}, nil
+	case "ssh":
+		return &backend.SSH{Host: cfg.Get("ssh.host"), Dir: cfg.Get("ssh.dir"), Binary: cfg.Get("ssh.binary"),
+			Port: cfg.Int("port"), SSHBin: os.Getenv("SATMUX_FLIGHT_SSH"), Self: a.Self}, nil
+	case "manual":
+		return &backend.Manual{Host: cfg.Get("manual.host"), Port: cfg.Int("manual.port")}, nil
+	default:
+		if name == "" || strings.ContainsAny(name, "/ \t") {
+			return nil, usageErr("backend %q is not a valid name", name)
+		}
+		dir := filepath.Join(cfg.Paths.State, "plugin-"+name)
+		_ = os.MkdirAll(dir, 0o700)
+		return &backend.Plugin{PluginName: name, Env: []string{
+			"SATMUX_FLIGHT_PORT=" + cfg.Get("port"), "SATMUX_FLIGHT_STATE=" + dir, "SATMUX_FLIGHT_REGION=" + cfg.Get("fly.region"),
+		}}, nil
+	}
+}

@@ -1,0 +1,56 @@
+# Third-party code
+
+## voska/satmux (MIT)
+
+The relay and the local client are [voska/satmux](https://github.com/voska/satmux), copied at commit
+`6c5ff0dc1620d568b8ae3352e61885c59b94610f` (Dec 14, 2026). These packages are copied unchanged, except that
+the module path in their import lines is `github.com/alexg0/satmux-flight` instead of `github.com/voska/satmux`:
+
+| Here | Upstream |
+| --- | --- |
+| `internal/client` | `internal/client` |
+| `internal/relay` | `internal/relay` |
+| `internal/wire` | `internal/wire` |
+| `internal/sysproxy` | `internal/sysproxy` |
+
+Their tests came along (`internal/client/e2e_test.go`, `internal/wire/wire_test.go`). Everything else in this
+repository (commands, backends, config, doctor, routing, packaging) is new code.
+
+To check the copy: clone voska/satmux at the commit above, replace the module path in each file with sed, and
+diff against the four folders. Nothing else differs.
+
+```
+MIT License
+
+Copyright (c) 2026 voska
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## Th0rgal/satmux (MIT)
+
+The idea, and the first working relay for airplane Wi-Fi, come from
+[Th0rgal/satmux](https://github.com/Th0rgal/satmux). satmux-flight does not include its code; voska/satmux is a
+Go rewrite of it, and this project runs that rewrite.
+
+## Go modules
+
+[kong](https://github.com/alecthomas/kong) (MIT), [brotli](https://github.com/andybalholm/brotli) (MIT),
+[go-toml](https://github.com/pelletier/go-toml) (MIT), and `golang.org/x/term` (BSD-3-Clause). Their
+licenses are in the module cache and in each module's repository.

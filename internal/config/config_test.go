@@ -1,0 +1,157 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func env(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+
+func scratch(t *testing.T) (Paths, map[string]string) {
+	home := t.TempDir()
+	e := map[string]string{"HOME": home}
+	return FindPaths(env(e)), e
+}
+
+// Intent (spec): flags, then SATMUX_* variables, then the file, then defaults.
+func TestPrecedence(t *testing.T) {
+	p, e := scratch(t)
+	if err := Set(p.Config, "fly.region", "lhr"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Set(p.Config, "duration", "2h"); err != nil {
+		t.Fatal(err)
+	}
+	e["SATMUX_FLY_REGION"] = "fra"
+	flags := map[string]string{"fly.region": "sin"}
+	c, err := Load(p, env(e), flags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []struct {
+		key, val string
+		src      Source
+	}{
+		{"fly.region", "sin", SourceFlag},
+		{"duration", "2h", SourceFile},
+		{"delete_after", "30m", SourceDefault},
+		{"carriers", "4", SourceDefault},
+	} {
+		if c.Get(w.key) != w.val || c.Source(w.key) != w.src {
+			t.Errorf("%s = %q from %s; want %q from %s", w.key, c.Get(w.key), c.Source(w.key), w.val, w.src)
+		}
+	}
+	c, _ = Load(p, env(e), nil)
+	if c.Get("fly.region") != "fra" || c.Source("fly.region") != SourceEnv {
+		t.Errorf("without the flag the variable must win over the file, got %q from %s", c.Get("fly.region"), c.Source("fly.region"))
+	}
+	delete(e, "SATMUX_FLY_REGION")
+	c, _ = Load(p, env(e), nil)
+	if c.Get("fly.region") != "lhr" || c.Source("fly.region") != SourceFile {
+		t.Errorf("without the variable the file must win over the default, got %q from %s", c.Get("fly.region"), c.Source("fly.region"))
+	}
+}
+
+// Intent (captain): the file is written only by config init or config set; loading never creates it.
+func TestLoadNeverWrites(t *testing.T) {
+	p, e := scratch(t)
+	c, err := Load(p, env(e), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Get("backend") != "fly" || c.Get("port") != "8443" {
+		t.Errorf("defaults wrong: backend=%q port=%q", c.Get("backend"), c.Get("port"))
+	}
+	if _, err := os.Stat(filepath.Dir(p.Config)); !os.IsNotExist(err) {
+		t.Errorf("Load created the config folder: %v", err)
+	}
+}
+
+// Intent (captain): set records only the keys changed from their defaults; setting a default removes the key.
+func TestSetRecordsOnlyChanges(t *testing.T) {
+	p, _ := scratch(t)
+	if err := Set(p.Config, "fly.region", "lhr"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Set(p.Config, "duration", "5h"); err != nil { // equals the default
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(p.Config)
+	s := string(b)
+	if !strings.Contains(s, "[fly]") || !strings.Contains(s, `region = "lhr"`) {
+		t.Errorf("fly.region not recorded:\n%s", s)
+	}
+	if strings.Contains(s, "duration") || strings.Contains(s, "carriers") {
+		t.Errorf("default-valued keys were written:\n%s", s)
+	}
+	if err := Set(p.Config, "fly.region", "auto"); err != nil {
+		t.Fatal(err)
+	}
+	b, _ = os.ReadFile(p.Config)
+	if strings.Contains(string(b), "region") {
+		t.Errorf("setting a key back to its default should remove it:\n%s", b)
+	}
+	if fi, _ := os.Stat(p.Config); fi.Mode().Perm() != 0o600 {
+		t.Errorf("config mode %v", fi.Mode().Perm())
+	}
+}
+
+func TestInitWritesAllDefaultsAndRefusesOverwrite(t *testing.T) {
+	p, e := scratch(t)
+	if err := Init(p.Config, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := Init(p.Config, false); err == nil {
+		t.Error("second init without --force must fail")
+	}
+	c, err := Load(p, env(e), nil)
+	if err != nil {
+		t.Fatalf("a freshly written init file must load: %v", err)
+	}
+	for _, k := range Keys {
+		if c.Source(k.Name) != SourceFile {
+			t.Errorf("%s not read from the init file (source %s)", k.Name, c.Source(k.Name))
+		}
+		if c.Get(k.Name) != k.Default {
+			t.Errorf("%s = %q, want default %q", k.Name, c.Get(k.Name), k.Default)
+		}
+	}
+}
+
+func TestRejectsBadValuesAndUnknownKeys(t *testing.T) {
+	p, e := scratch(t)
+	if err := Set(p.Config, "carriers", "many"); err == nil {
+		t.Error("non-numeric carriers accepted")
+	}
+	if err := Set(p.Config, "nope", "1"); err == nil {
+		t.Error("unknown key accepted")
+	}
+	e["SATMUX_CARRIERS"] = "x"
+	if _, err := Load(p, env(e), nil); err == nil {
+		t.Error("bad env value accepted")
+	}
+	os.MkdirAll(filepath.Dir(p.Config), 0o700)
+	os.WriteFile(p.Config, []byte("bogus = 1\n[fly]\nregion = \"lhr\"\n"), 0o600)
+	delete(e, "SATMUX_CARRIERS")
+	c, err := Load(p, env(e), nil)
+	if err != nil || len(c.Unknown) != 1 || c.Unknown[0] != "bogus" {
+		t.Errorf("unknown key not reported: %v %v", err, c.Unknown)
+	}
+}
+
+func TestPaths(t *testing.T) {
+	p := FindPaths(env(map[string]string{"HOME": "/h"}))
+	if p.Config != "/h/.config/satmux-flight/config.toml" || p.Key != "/h/.config/satmux-flight/psk" || p.State != "/h/.local/state/satmux-flight" {
+		t.Errorf("%+v", p)
+	}
+	p = FindPaths(env(map[string]string{"HOME": "/h", "XDG_CONFIG_HOME": "/x", "SATMUX_FLIGHT_STATE": "/s"}))
+	if p.Config != "/x/satmux-flight/config.toml" || p.State != "/s" {
+		t.Errorf("%+v", p)
+	}
+	p = FindPaths(env(map[string]string{"HOME": "/h", "SATMUX_FLIGHT_CONFIG": "/c/my.toml"}))
+	if p.Config != "/c/my.toml" || p.Key != "/c/psk" {
+		t.Errorf("%+v", p)
+	}
+}

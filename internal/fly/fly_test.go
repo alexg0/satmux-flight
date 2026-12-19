@@ -1,0 +1,261 @@
+package fly
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/alexg0/satmux-flight/internal/backend"
+	"github.com/alexg0/satmux-flight/internal/netinfo"
+)
+
+const testKey = "S0ME-SECRET-KEY-VALUE"
+
+type rig struct {
+	t     *testing.T
+	f     *Fly
+	fake  string
+	now   time.Time
+	spawn int
+}
+
+func newRig(t *testing.T) *rig {
+	t.Helper()
+	abs, _ := filepath.Abs("testdata/fakefly.sh")
+	r := &rig{t: t, fake: t.TempDir(), now: time.Unix(1_800_000_000, 0)}
+	t.Setenv("FAKE_DIR", r.fake)
+	r.f = &Fly{
+		Bin: abs, Org: "personal", Region: "auto", Version: "0.1.0", MemoryMB: 256, Port: 8443,
+		StateDir: t.TempDir(),
+		Now:      func() time.Time { return r.now },
+		Spawn:    func(time.Duration) error { r.spawn++; return nil },
+		Exit: func(context.Context) (netinfo.Info, error) {
+			return netinfo.Info{Lat: 48.85, Lon: 2.35, HasLoc: true, Org: "AS206433 SITA"}, nil // Paris
+		},
+	}
+	return r
+}
+
+func (r *rig) calls() []string {
+	b, _ := os.ReadFile(filepath.Join(r.fake, "calls.log"))
+	return strings.Split(strings.TrimSpace(string(b)), "\n")
+}
+
+func (r *rig) count(prefix string) int {
+	n := 0
+	for _, c := range r.calls() {
+		if strings.HasPrefix(c, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+func (r *rig) apps() []string {
+	b, _ := os.ReadFile(filepath.Join(r.fake, "apps"))
+	return strings.Fields(string(b))
+}
+
+// Intent (spec): one app named satmux-temp-<region>-<6 hex>, region auto, key on stdin, dedicated IPv4,
+// never a second app while one exists.
+func TestUpCreatesOnceAndReuses(t *testing.T) {
+	r := newRig(t)
+	ep, err := r.f.Up(context.Background(), testKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !NameRE.MatchString(ep.ID) || !strings.HasPrefix(ep.ID, "satmux-temp-lhr-") {
+		t.Errorf("app name %q: want satmux-temp-lhr-<6 hex> (Paris exit -> lhr; fra is deprecated in the fake)", ep.ID)
+	}
+	if ep.Port != 8443 || !strings.HasPrefix(ep.Host, "203.0.113.") {
+		t.Errorf("endpoint %+v", ep)
+	}
+	secret, _ := os.ReadFile(filepath.Join(r.fake, "secrets-"+ep.ID))
+	if strings.TrimSpace(string(secret)) != "SATMUX_FLIGHT_KEY="+testKey {
+		t.Errorf("secrets import stdin = %q", secret)
+	}
+	if got := strings.Join(r.calls(), "\n"); strings.Contains(got, testKey) {
+		t.Errorf("the key appeared in a flyctl argument list:\n%s", got)
+	}
+	for _, want := range []string{"apps create " + ep.ID + " --org personal", "secrets import --stage", "ips allocate-v4 --yes", "deploy -a " + ep.ID} {
+		if r.count(want) != 1 {
+			t.Errorf("want exactly one %q call, calls:\n%s", want, strings.Join(r.calls(), "\n"))
+		}
+	}
+	deployCall := ""
+	for _, c := range r.calls() {
+		if strings.HasPrefix(c, "deploy") {
+			deployCall = c
+		}
+	}
+	if !strings.Contains(deployCall, "--image ghcr.io/alexg0/satmux-flight:v0.1.0") || !strings.Contains(deployCall, "--ha=false") {
+		t.Errorf("deploy call %q", deployCall)
+	}
+	toml, _ := os.ReadFile(filepath.Join(r.f.dir(), "fly.toml"))
+	for _, want := range []string{`size = "shared-cpu-1x"`, `memory = "256mb"`, `auto_stop_machines = "stop"`, "internal_port = 8443", `app = "` + ep.ID + `"`} {
+		if !strings.Contains(string(toml), want) {
+			t.Errorf("fly.toml lacks %s:\n%s", want, toml)
+		}
+	}
+
+	ep2, err := r.f.Up(context.Background(), testKey)
+	if err != nil || ep2.ID != ep.ID || ep2.Host != ep.Host {
+		t.Fatalf("second up: %+v %v", ep2, err)
+	}
+	if r.count("apps create") != 1 || r.count("deploy") != 1 || len(r.apps()) != 1 {
+		t.Errorf("second up created or deployed again; apps=%v", r.apps())
+	}
+}
+
+// Intent (spec): reuse a node only if its key matches. A new key re-keys the one app, never adds a second.
+func TestUpWithNewKeyRekeysSameApp(t *testing.T) {
+	r := newRig(t)
+	ep, _ := r.f.Up(context.Background(), testKey)
+	ep2, err := r.f.Up(context.Background(), "ANOTHER-KEY")
+	if err != nil || ep2.ID != ep.ID {
+		t.Fatalf("%+v %v", ep2, err)
+	}
+	if r.count("apps create") != 1 || r.count("secrets import") != 2 || r.count("deploy") != 2 {
+		t.Errorf("calls:\n%s", strings.Join(r.calls(), "\n"))
+	}
+}
+
+// Intent (SCR-594/spec): if Fly cannot be queried, up must not guess "no app" and create a duplicate.
+func TestUpDoesNotCreateWhenFlyListFails(t *testing.T) {
+	r := newRig(t)
+	t.Setenv("FAKE_APPS_FAIL", "1")
+	_, err := r.f.Up(context.Background(), testKey)
+	if err == nil || backend.CodeOf(err) != backend.ExitNetwork {
+		t.Fatalf("want a network error, got %v", err)
+	}
+	if r.count("apps create") != 0 {
+		t.Error("created an app after a failed list")
+	}
+}
+
+// Intent (spec): surface Fly's own error text, with a hint for a missing payment method.
+func TestCreateFailureShowsFlyTextAndPaymentHint(t *testing.T) {
+	r := newRig(t)
+	t.Setenv("FAKE_FAIL", "apps create")
+	_, err := r.f.Up(context.Background(), testKey)
+	be, ok := err.(*backend.Error)
+	if !ok || be.Code != backend.ExitBackend || !strings.Contains(be.Msg, "simulated apps create failure") || !strings.Contains(be.Hint, "payment method") {
+		t.Fatalf("%#v", err)
+	}
+}
+
+// Intent (spec): only apps this tool created are deleted automatically; nodes --delete is the explicit way for leftovers.
+func TestOwnershipAndLeftovers(t *testing.T) {
+	r := newRig(t)
+	ep, _ := r.f.Up(context.Background(), testKey)
+	os.WriteFile(filepath.Join(r.fake, "apps"), []byte(ep.ID+"\nsatmux-temp-lax-abcdef\nmy-production-app\nsatmux-temp-lhr-XYZ123\n"), 0o600)
+	ctx := context.Background()
+	if err := r.f.destroyApp(ctx, "satmux-temp-lax-abcdef", false); err == nil {
+		t.Error("deleted a satmux-named app this tool did not create")
+	}
+	if err := r.f.destroyApp(ctx, "my-production-app", true); err == nil {
+		t.Error("deleted an app whose name is not a node name, even when asked")
+	}
+	nodes, _ := r.f.Nodes(ctx)
+	if len(nodes) != 2 || !nodes[0].Current || !nodes[1].Leftover || nodes[1].Owned {
+		t.Errorf("nodes %+v", nodes)
+	}
+	gone, err := r.f.DeleteLeftovers(ctx)
+	if err != nil || len(gone) != 1 || gone[0] != "satmux-temp-lax-abcdef" {
+		t.Fatalf("gone=%v err=%v", gone, err)
+	}
+	left := strings.Join(r.apps(), " ")
+	if !strings.Contains(left, ep.ID) || !strings.Contains(left, "my-production-app") || strings.Contains(left, "lax-abcdef") {
+		t.Errorf("apps after delete: %s", left)
+	}
+}
+
+// Intent (spec): delayed delete with a retrying reaper; up cancels a pending delete; an overdue node is
+// deleted by the next run instead of being reused.
+func TestDelayedDeleteCancelAndOverdue(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	ep, _ := r.f.Up(ctx, testKey)
+	msg, err := r.f.Down(ctx, 30*time.Minute)
+	if err != nil || r.spawn != 1 || !strings.Contains(msg, ep.ID) {
+		t.Fatalf("down: %q %v spawn=%d", msg, err, r.spawn)
+	}
+	if pend, err := r.f.Reap(ctx); !pend || err != nil || len(r.apps()) != 1 {
+		t.Fatalf("reap before due: pending=%v err=%v apps=%v", pend, err, r.apps())
+	}
+	ep2, _ := r.f.Up(ctx, testKey) // inside the delay: cancels and reuses
+	if ep2.ID != ep.ID {
+		t.Errorf("up inside the delay made a new app")
+	}
+	if _, _, ok := r.f.pending(); ok {
+		t.Error("pending delete not cancelled by up")
+	}
+
+	r.f.Down(ctx, 30*time.Minute)
+	r.now = r.now.Add(time.Hour)
+	ep3, err := r.f.Up(ctx, testKey) // the laptop slept past the deadline
+	if err != nil || ep3.ID == ep.ID || len(r.apps()) != 1 || r.apps()[0] != ep3.ID {
+		t.Errorf("overdue node must be deleted and replaced: %+v %v apps=%v", ep3, err, r.apps())
+	}
+
+	r.f.Down(ctx, time.Minute)
+	r.now = r.now.Add(2 * time.Minute)
+	t.Setenv("FAKE_FAIL", "apps destroy")
+	if pend, err := r.f.Reap(ctx); !pend || err == nil || len(r.apps()) != 1 {
+		t.Errorf("a failed delete must stay pending and retry: pending=%v err=%v", pend, err)
+	}
+	t.Setenv("FAKE_FAIL", "")
+	r.now = r.now.Add(2 * time.Minute)
+	if pend, err := r.f.Reap(ctx); pend || err != nil || len(r.apps()) != 0 {
+		t.Errorf("retry should delete: pending=%v err=%v apps=%v", pend, err, r.apps())
+	}
+	if r.f.Current() != "" {
+		t.Error("current-app still recorded after delete")
+	}
+}
+
+func TestDownZeroDeletesNow(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	r.f.Up(ctx, testKey)
+	if _, err := r.f.Down(ctx, 0); err != nil || len(r.apps()) != 0 || r.spawn != 0 {
+		t.Errorf("err=%v apps=%v spawn=%d", err, r.apps(), r.spawn)
+	}
+}
+
+func TestRegionPinAndValidation(t *testing.T) {
+	r := newRig(t)
+	r.f.Region = "nrt"
+	ep, _ := r.f.Up(context.Background(), testKey)
+	if !strings.HasPrefix(ep.ID, "satmux-temp-nrt-") {
+		t.Errorf("pinned region ignored: %s", ep.ID)
+	}
+	r2 := newRig(t)
+	r2.f.Region = "Atlantis"
+	if _, err := r2.f.Up(context.Background(), testKey); backend.CodeOf(err) != backend.ExitUsage {
+		t.Errorf("bad region: %v", err)
+	}
+}
+
+// Intent (SCR-595 capture): Check sorts fly auth whoami and maps it to exit codes 3 and 4.
+func TestCheckExitCodes(t *testing.T) {
+	cases := map[string]int{"ok": 0, "notoken": backend.ExitLogin, "rejected": backend.ExitLogin, "proxy": backend.ExitNetwork}
+	for mode, want := range cases {
+		r := newRig(t)
+		t.Setenv("FAKE_WHOAMI", mode)
+		err := r.f.Check(context.Background())
+		got := 0
+		if err != nil {
+			got = backend.CodeOf(err)
+		}
+		if got != want {
+			t.Errorf("%s: code %d (%v), want %d", mode, got, err, want)
+		}
+		if mode == "proxy" && !strings.Contains(err.Error(), "stale") {
+			t.Errorf("unreachable message should name a stale proxy: %v", err)
+		}
+	}
+}

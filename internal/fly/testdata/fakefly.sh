@@ -1,0 +1,29 @@
+#!/bin/bash
+# Stand-in for flyctl used by the tests. State lives in $FAKE_DIR: apps (one name per line), calls.log
+# (every argument list), secrets-<app> (stdin of secrets import), machines-<app>, ips-<app>.
+# FAKE_WHOAMI picks the `auth whoami` answer: ok | notoken | rejected | proxy. FAKE_FAIL names a subcommand that fails.
+D="$FAKE_DIR"; mkdir -p "$D"; touch "$D/apps"
+echo "$*" >>"$D/calls.log"
+app=""; prev=""
+for a in "$@"; do [ "$prev" = "-a" ] && app="$a"; prev="$a"; done
+if [ -n "${FAKE_FAIL:-}" ] && [ "$1 $2" = "$FAKE_FAIL" ]; then echo "Error: simulated $FAKE_FAIL failure: card has no payment method" >&2; exit 1; fi
+case "$1 $2" in
+  "auth whoami")
+    case "${FAKE_WHOAMI:-ok}" in
+      ok) echo "me@example.com" ;;
+      notoken) echo "Error: no access token available. Please login with 'flyctl auth login'" >&2; exit 1 ;;
+      rejected) echo "Error: You must be authenticated to view this." >&2; exit 1 ;;
+      proxy) echo 'Error: Post "https://api.fly.io/graphql": proxyconnect tcp: dial tcp 127.0.0.1:8118: connect: connection refused' >&2; exit 1 ;;
+    esac ;;
+  "apps list")
+    if [ -n "${FAKE_APPS_FAIL:-}" ]; then echo 'Error: dial tcp: lookup api.fly.io: no such host' >&2; exit 1; fi
+    printf '['; sep=""; while read -r n; do [ -n "$n" ] && { printf '%s{"Name":"%s"}' "$sep" "$n"; sep=","; }; done <"$D/apps"; printf ']\n' ;;
+  "apps create") echo "$3" >>"$D/apps" ;;
+  "apps destroy") grep -vx "$3" "$D/apps" >"$D/apps.new"; mv "$D/apps.new" "$D/apps"; rm -f "$D/machines-$3" "$D/ips-$3" ;;
+  "secrets import") cat >"$D/secrets-$app" ;;
+  "ips allocate-v4") echo "203.0.113.$((RANDOM % 200 + 1))" >"$D/ips-$app" ;;
+  "ips list") if [ -s "$D/ips-$app" ]; then echo "[{\"Type\":\"v4\",\"Address\":\"$(cat "$D/ips-$app")\"},{\"Type\":\"v6\",\"Address\":\"2001:db8::1\"}]"; else echo '[]'; fi ;;
+  "machine list") if [ -s "$D/machines-$app" ]; then echo "[{\"id\":\"m1\",\"state\":\"$(cat "$D/machines-$app")\"}]"; else echo '[]'; fi ;;
+  "platform regions") echo '[{"Code":"iad","Deprecated":false},{"Code":"sjc","Deprecated":false},{"Code":"lhr","Deprecated":false},{"Code":"fra","Deprecated":true},{"Code":"sin","Deprecated":false},{"Code":"nrt","Deprecated":false}]' ;;
+  *) case "$1" in deploy) echo stopped >"$D/machines-$app" ;; *) echo "fakefly: unhandled $*" >&2; exit 9 ;; esac ;;
+esac

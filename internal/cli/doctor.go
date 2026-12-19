@@ -1,0 +1,342 @@
+package cli
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/alexg0/satmux-flight/internal/backend"
+	"github.com/alexg0/satmux-flight/internal/config"
+	"github.com/alexg0/satmux-flight/internal/doctor"
+	"github.com/alexg0/satmux-flight/internal/fly"
+	"github.com/alexg0/satmux-flight/internal/netinfo"
+	"github.com/alexg0/satmux-flight/internal/route"
+)
+
+// DoctorCmd checks everything a flight depends on.
+type DoctorCmd struct {
+	JSON    bool `help:"Print JSON on stdout, for agents."`
+	Report  bool `help:"Print a copy with IP addresses, app names, emails and keys removed, for an issue."`
+	Offline bool `help:"Skip every check that needs the network."`
+	Fix     bool `help:"Offer each safe fix and ask before running it."`
+	Fetch   bool `help:"Also fetch a page through the running client."`
+}
+
+// Run exits 0 when nothing failed, 1 when a check failed.
+func (d *DoctorCmd) Run(a *App) error {
+	cfg, cfgErr := a.load(nil)
+	if cfg == nil {
+		return cfgErr
+	}
+	rep := doctor.Report{Version: a.Version}
+	add := func(l doctor.Level, name, detail, fix string, fixCmd ...string) {
+		rep.Results = append(rep.Results, doctor.Result{Level: l, Name: name, Detail: detail, Fix: fix, FixCmd: fixCmd})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	a.checkTools(cfg, add)
+	a.checkConfig(cfg, cfgErr, add)
+	a.checkKeyFile(cfg, add)
+
+	be, berr := a.buildBackend(cfg)
+	var login error
+	if berr != nil {
+		add(doctor.Fail, "backend", berr.Error(), "satmux-flight config set backend fly")
+	} else if d.Offline {
+		add(doctor.Skip, "backend login/reachability", "skipped (--offline)", "")
+	} else {
+		login = be.Check(ctx)
+		name := fmt.Sprintf("%s backend", be.Name())
+		switch {
+		case login == nil:
+			add(doctor.OK, name, "ready", "")
+		case backend.CodeOf(login) == backend.ExitLogin:
+			cmd := "fly auth login"
+			if li, ok := be.(interface{ LoginArgs() []string }); ok {
+				cmd = strings.Join(li.LoginArgs(), " ")
+			}
+			add(doctor.Fail, name, firstLine(login.Error()), "run `"+cmd+"` yourself; satmux-flight never logs in for you")
+		case backend.CodeOf(login) == backend.ExitNetwork:
+			add(doctor.Fail, name, firstLine(login.Error()), "check the Wi-Fi sign-in page below, and for a stale proxy with the proxies check")
+		default:
+			add(doctor.Fail, name, login.Error(), "")
+		}
+	}
+
+	var exit netinfo.Info
+	if d.Offline {
+		add(doctor.Skip, "Wi-Fi sign-in page and internet exit", "skipped (--offline)", "")
+	} else {
+		checkCaptive(add)
+		if info, err := netinfo.Lookup(ctx); err != nil {
+			add(doctor.Warn, "internet exit", "lookup failed: "+err.Error(), "needed only for fly.region = auto; pin a region with `satmux-flight config set fly.region lhr`")
+		} else {
+			exit = info
+			det := fmt.Sprintf("%s, %s, %s", info.Org, info.City, info.Country)
+			if info.HasLoc && cfg.Get("backend") == "fly" && cfg.Get("fly.region") == "auto" {
+				det += " -> Fly region " + netinfo.Nearest(netinfo.Provisionable, info.Lat, info.Lon).Code
+			}
+			add(doctor.OK, "internet exit", det, "")
+		}
+	}
+	_ = exit
+
+	clientUp := a.checkClient(cfg, add)
+	a.checkNode(cfg, be, berr, login, d.Offline, add)
+	a.checkProxies(cfg, clientUp, add)
+	checkTailscale(add)
+	if d.Fetch {
+		if !clientUp {
+			add(doctor.Fail, "test fetch", "the client is not running", "satmux-flight up")
+		} else if err := testFetch(ctx, cfg); err != nil {
+			add(doctor.Fail, "test fetch", err.Error(), "run `satmux-flight status`; the relay may be down")
+		} else {
+			add(doctor.OK, "test fetch", "a page came back through the relay", "")
+		}
+	}
+
+	if d.Fix {
+		a.offerFixes(rep)
+	}
+	switch {
+	case d.JSON:
+		if err := rep.JSON(a.Out); err != nil {
+			return err
+		}
+	case d.Report:
+		rep.RedactedText(a.Out)
+	default:
+		rep.Text(a.Out)
+		if f, w := rep.Counts(); f+w > 0 {
+			fmt.Fprintln(a.Out, "--json for agents, --report to share, --fix to repair")
+		}
+	}
+	if f, _ := rep.Counts(); f > 0 {
+		return &exitError{1, nil}
+	}
+	return nil
+}
+
+func firstLine(s string) string { l, _, _ := strings.Cut(s, "\n"); return l }
+
+func (a *App) checkTools(cfg *config.Config, add func(doctor.Level, string, string, string, ...string)) {
+	add(doctor.OK, "satmux-flight", a.Version, "")
+	if cfg.Get("backend") == "fly" {
+		if p, err := exec.LookPath("fly"); err == nil {
+			out, _ := exec.Command(p, "version").Output()
+			v := firstLine(strings.TrimSpace(string(out)))
+			if f := strings.Fields(v); len(f) >= 2 {
+				v = f[0] + " " + f[1]
+			}
+			add(doctor.OK, "flyctl", v, "")
+		} else if p, err := exec.LookPath("flyctl"); err == nil {
+			add(doctor.OK, "flyctl", p, "")
+		} else {
+			add(doctor.Fail, "flyctl", "not installed", "brew install flyctl")
+		}
+	}
+	for _, t := range []string{"git", "gh"} {
+		if _, err := exec.LookPath(t); err != nil {
+			add(doctor.Warn, t, "not installed: traffic from "+t+" will not be routed", "")
+		}
+	}
+	if runtime.GOOS == "darwin" {
+		if _, err := exec.LookPath("networksetup"); err != nil {
+			add(doctor.Fail, "networksetup", "not found: cannot change the Mac's proxies", "")
+		}
+	}
+}
+
+type adder = func(doctor.Level, string, string, string, ...string)
+
+func (a *App) checkConfig(cfg *config.Config, cfgErr error, add adder) {
+	switch {
+	case cfgErr != nil:
+		add(doctor.Fail, "config", cfgErr.Error(), "fix the file, or move it aside to use the defaults: "+cfg.Paths.Config)
+	case cfg.Source("backend") == config.SourceDefault && !fileExists(cfg.Paths.Config):
+		add(doctor.OK, "config", "no config file: built-in defaults ("+cfg.Paths.Config+" is written only by `config init` or `config set`)", "")
+	default:
+		det := cfg.Paths.Config
+		if len(cfg.Unknown) > 0 {
+			add(doctor.Warn, "config", det+": unknown keys ignored: "+strings.Join(cfg.Unknown, ", "), "satmux-flight config show lists the valid keys")
+			return
+		}
+		add(doctor.OK, "config", det, "")
+	}
+}
+
+func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
+
+func (a *App) checkKeyFile(cfg *config.Config, add adder) {
+	fi, err := os.Stat(cfg.Paths.Key)
+	if err != nil {
+		add(doctor.OK, "key file", "not made yet; the first `up` creates it with mode 0600", "")
+		return
+	}
+	if fi.Mode().Perm()&0o077 != 0 {
+		add(doctor.Fail, "key file", fmt.Sprintf("%s has mode %04o; anyone on this Mac can read the relay key", cfg.Paths.Key, fi.Mode().Perm()),
+			"chmod 600 "+cfg.Paths.Key, "chmod", "600", cfg.Paths.Key)
+		return
+	}
+	add(doctor.OK, "key file", fmt.Sprintf("%s mode %04o", cfg.Paths.Key, fi.Mode().Perm()), "")
+}
+
+// checkCaptive asks Apple's captive-portal test page directly (no proxy). Cabin Wi-Fi answers with its own
+// sign-in page until you pass it.
+func checkCaptive(add adder) {
+	hc := &http.Client{Timeout: 8 * time.Second, Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	target := "http://captive.apple.com/hotspot-detect.html"
+	if u := os.Getenv("SATMUX_FLIGHT_CAPTIVE_URL"); u != "" {
+		target = u
+	}
+	resp, err := hc.Get(target)
+	if err != nil {
+		add(doctor.Warn, "Wi-Fi sign-in page", "no direct internet: "+shortErr(err), "connect to the Wi-Fi; if a proxy is stuck on, run `satmux-flight off`")
+		return
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode == 200 && strings.Contains(string(b), "Success") {
+		add(doctor.OK, "Wi-Fi sign-in page", "passed (direct internet works)", "")
+		return
+	}
+	add(doctor.Warn, "Wi-Fi sign-in page", "not passed: the network answered with its own page", "open http://captive.apple.com in a browser and sign in to the Wi-Fi")
+}
+
+func shortErr(err error) string {
+	var ue *url.Error
+	if e, ok := err.(*url.Error); ok {
+		ue = e
+		return ue.Err.Error()
+	}
+	return err.Error()
+}
+
+// checkClient reports whether the local client answers, and returns that.
+func (a *App) checkClient(cfg *config.Config, add adder) bool {
+	st, err := fetchStatus(cfg)
+	expected := daemonPID(cfg) != 0 || router(cfg, a).Active() || fileExists(stPath(cfg, "deadline"))
+	if err != nil {
+		if expected {
+			add(doctor.Fail, "client", "expected to be running but does not answer on "+httpAddr(cfg), "satmux-flight up   (or satmux-flight off to stop cleanly)")
+		} else {
+			add(doctor.OK, "client", "not running (start it with `satmux-flight up`)", "")
+		}
+		return false
+	}
+	lvl := doctor.OK
+	fix := ""
+	if st.CarriersUp < len(st.Carriers) {
+		lvl, fix = doctor.Warn, "carriers reconnect by themselves; if this stays, run `satmux-flight up` again"
+	}
+	add(lvl, "client", fmt.Sprintf("%d/%d carriers up to %s", st.CarriersUp, len(st.Carriers), st.Relay), fix)
+	return true
+}
+
+func (a *App) checkNode(cfg *config.Config, be backend.Backend, berr, login error, offline bool, add adder) {
+	if berr != nil || offline || login != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	st, err := be.Status(ctx)
+	if err != nil {
+		add(doctor.Warn, "node", err.Error(), "")
+		return
+	}
+	add(doctor.OK, "node", strings.ReplaceAll(st, "\n", "; "), "")
+	if ep := strings.Fields(readFile(stPath(cfg, "endpoint"))); len(ep) >= 2 {
+		c, err := net.DialTimeout("tcp", net.JoinHostPort(ep[0], ep[1]), 6*time.Second)
+		if err != nil {
+			add(doctor.Warn, "relay port", ep[0]+":"+ep[1]+" does not answer (a stopped Fly machine wakes on the first connection)", "satmux-flight up")
+		} else {
+			c.Close()
+			add(doctor.OK, "relay port", ep[0]+":"+ep[1]+" open", "")
+		}
+	}
+	if f, ok := be.(*fly.Fly); ok {
+		if nodes, err := f.Nodes(ctx); err == nil {
+			left := 0
+			for _, n := range nodes {
+				if n.Leftover {
+					left++
+				}
+			}
+			if left > 0 {
+				add(doctor.Warn, "leftover nodes", fmt.Sprintf("%d old satmux node(s) on Fly; a forgotten node costs up to about $4 a month", left), "satmux-flight nodes --delete")
+			}
+		}
+	}
+}
+
+func (a *App) checkProxies(cfg *config.Config, clientUp bool, add adder) {
+	if runtime.GOOS != "darwin" {
+		return
+	}
+	local, err := route.LocalProxies()
+	if err != nil {
+		add(doctor.Warn, "Mac proxies", "could not read: "+err.Error(), "")
+		return
+	}
+	switch {
+	case len(local) == 0:
+		add(doctor.OK, "Mac proxies", "off on all services", "")
+	case clientUp:
+		add(doctor.OK, "Mac proxies", "on, pointing at the running client", "")
+	default:
+		add(doctor.Fail, "Mac proxies", "a proxy points at this Mac but no client answers: all traffic is blocked ("+strings.Join(local, "; ")+")",
+			"satmux-flight off", a.Self, "off", "--now")
+	}
+}
+
+func checkTailscale(add adder) {
+	bin, err := exec.LookPath("tailscale")
+	if err != nil {
+		if p := "/Applications/Tailscale.app/Contents/MacOS/Tailscale"; fileExists(p) {
+			bin = p
+		} else {
+			return
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin, "status", "--json").Output()
+	if err != nil {
+		return
+	}
+	var st struct{ BackendState string }
+	if json.Unmarshal(out, &st) == nil && st.BackendState == "Running" {
+		add(doctor.Warn, "Tailscale", "on: UDP VPNs slow the relay; pause it in flight", "tailscale down")
+	}
+}
+
+// offerFixes runs each safe fix after the user says yes.
+func (a *App) offerFixes(rep doctor.Report) {
+	in := bufio.NewReader(a.In)
+	for _, r := range rep.Results {
+		if len(r.FixCmd) == 0 || r.Level == doctor.OK {
+			continue
+		}
+		fmt.Fprintf(a.Err, "%s: run `%s`? [y/N] ", r.Name, strings.Join(r.FixCmd, " "))
+		ans, _ := in.ReadString('\n')
+		if s := strings.ToLower(strings.TrimSpace(ans)); s != "y" && s != "yes" {
+			continue
+		}
+		cmd := exec.Command(r.FixCmd[0], r.FixCmd[1:]...)
+		cmd.Stdout, cmd.Stderr = a.Err, a.Err
+		if err := cmd.Run(); err != nil {
+			fmt.Fprintf(a.Err, "fix failed: %v\n", err)
+		}
+	}
+}

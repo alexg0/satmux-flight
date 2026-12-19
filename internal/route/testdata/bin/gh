@@ -1,0 +1,7 @@
+#!/bin/bash
+# Stand-in for gh config get/set of http_unix_socket, kept in $FAKE_GH.
+case "$1 $2" in
+  "config get") [ -s "$FAKE_GH" ] && cat "$FAKE_GH" || true ;;
+  "config set") printf '%s\n' "$4" >"$FAKE_GH" ;;
+  *) exit 1 ;;
+esac

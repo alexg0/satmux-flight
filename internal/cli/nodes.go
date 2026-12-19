@@ -1,0 +1,79 @@
+package cli
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/alexg0/satmux-flight/internal/backend"
+	"github.com/alexg0/satmux-flight/internal/fly"
+)
+
+// NodesCmd lists Fly nodes.
+type NodesCmd struct {
+	Delete bool `help:"Delete every leftover node (all but the current one). Asks first."`
+	Yes    bool `short:"y" help:"Do not ask."`
+}
+
+// Run lists and optionally deletes.
+func (n *NodesCmd) Run(a *App) error {
+	cfg, err := a.load(map[string]string{"backend": "fly"})
+	if err != nil {
+		return err
+	}
+	be, _ := a.buildBackend(cfg)
+	f := be.(*fly.Fly)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	if err := f.Check(ctx); err != nil {
+		return err
+	}
+	nodes, err := f.Nodes(ctx)
+	if err != nil {
+		return err
+	}
+	if len(nodes) == 0 {
+		fmt.Fprintln(a.Out, "no satmux nodes on this Fly account")
+		return nil
+	}
+	var left []string
+	for _, nd := range nodes {
+		tag := "leftover"
+		switch {
+		case nd.Current:
+			tag = "current"
+		case nd.Owned:
+			tag = "leftover (made by this tool)"
+		default:
+			tag = "leftover (not made by this tool: an older script or another computer)"
+		}
+		fmt.Fprintf(a.Out, "%s  %s\n", nd.App, tag)
+		if nd.Leftover {
+			left = append(left, nd.App)
+		}
+	}
+	if !n.Delete {
+		if len(left) > 0 {
+			a.printf("%d leftover node(s) cost up to about $4 a month each; `satmux-flight nodes --delete` removes them", len(left))
+		}
+		return nil
+	}
+	if len(left) == 0 {
+		a.printf("nothing to delete")
+		return nil
+	}
+	if !n.Yes {
+		fmt.Fprintf(a.Err, "Delete %s? [y/N] ", strings.Join(left, ", "))
+		ans, _ := bufio.NewReader(a.In).ReadString('\n')
+		if s := strings.ToLower(strings.TrimSpace(ans)); s != "y" && s != "yes" {
+			return &exitError{backend.ExitUsage, fmt.Errorf("nothing deleted")}
+		}
+	}
+	gone, err := f.DeleteLeftovers(ctx)
+	for _, g := range gone {
+		a.printf("deleted %s", g)
+	}
+	return err
+}

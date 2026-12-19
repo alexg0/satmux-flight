@@ -1,0 +1,28 @@
+#!/bin/bash
+# Stand-in for macOS networksetup. Services come from $FAKE_NS/services; each setting is a file.
+D="$FAKE_NS"
+key() { printf '%s' "$1" | tr -c 'A-Za-z0-9' '_'; }
+get() { # kind svc
+  f="$D/$(key "$2").$1"
+  if [ -f "$f" ]; then IFS="|" read -r en srv port <"$f"; else en=No; srv=""; port=0; fi
+  printf 'Enabled: %s\nServer: %s\nPort: %s\nAuthenticated Proxy Enabled: 0\n' "$en" "$srv" "$port"
+}
+# like the real tool, setting a host also turns the proxy on
+set_host() { f="$D/$(key "$2").$1"; echo "Yes|$3|$4" >"$f"; }
+set_state() { f="$D/$(key "$2").$1"; en=No; srv=""; port=0; [ -f "$f" ] && IFS="|" read -r en srv port <"$f"; [ "$3" = on ] && en=Yes || en=No; echo "$en|$srv|$port" >"$f"; }
+echo "$*" >>"$D/calls.log"
+case "$1" in
+  -listallnetworkservices) echo "An asterisk (*) denotes that a network service is disabled."; cat "$D/services" ;;
+  -getwebproxy) get web "$2" ;;
+  -getsecurewebproxy) get secureweb "$2" ;;
+  -getsocksfirewallproxy) get socks "$2" ;;
+  -getproxybypassdomains) if [ -s "$D/$(key "$2").bypass" ]; then cat "$D/$(key "$2").bypass"; else echo "There aren't any bypass domains set on $2."; fi ;;
+  -setwebproxy) set_host web "$2" "$3" "$4" ;;
+  -setsecurewebproxy) set_host secureweb "$2" "$3" "$4" ;;
+  -setsocksfirewallproxy) set_host socks "$2" "$3" "$4" ;;
+  -setwebproxystate) set_state web "$2" "$3" ;;
+  -setsecurewebproxystate) set_state secureweb "$2" "$3" ;;
+  -setsocksfirewallproxystate) set_state socks "$2" "$3" ;;
+  -setproxybypassdomains) svc="$2"; shift 2; if [ "$1" = Empty ]; then : >"$D/$(key "$svc").bypass"; else printf '%s\n' "$@" >"$D/$(key "$svc").bypass"; fi ;;
+  *) echo "fake networksetup: unhandled $*" >&2; exit 1 ;;
+esac
