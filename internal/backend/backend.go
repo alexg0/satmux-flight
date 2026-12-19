@@ -24,6 +24,9 @@ type Error struct {
 	Hint string
 	// Untouched marks a refusal that left an existing resource exactly as it was; a caller must not undo it.
 	Untouched bool
+	// Acquired marks a failure that came after this very call confirmed a new resource, which a caller may then
+	// undo. An error without it says nothing about what exists: that node is kept, not ended, until reviewed.
+	Acquired bool
 }
 
 func (e *Error) Error() string {
@@ -47,11 +50,27 @@ func CodeOf(err error) int {
 	return ExitBackend
 }
 
+// MarkAcquired flags err as following a resource that this call confirmed it newly made.
+func MarkAcquired(err error) error {
+	if err == nil {
+		return nil
+	}
+	var e *Error
+	if errors.As(err, &e) {
+		e.Acquired = true
+		return err
+	}
+	return &Error{Code: ExitBackend, Msg: err.Error(), Acquired: true}
+}
+
 // Endpoint is where a running relay can be reached. ID names the node for status and delete.
 type Endpoint struct {
 	Host string
 	Port int
 	ID   string
+	// Created is true only when this Up call made the node (a new app, a relay it started) rather than finding
+	// one already there. A backend that cannot tell leaves it false, so a failed start never ends that node.
+	Created bool
 }
 
 // Backend is one place to run the relay. Key is the encoded relay identity (keys.Key.Encode); it is only

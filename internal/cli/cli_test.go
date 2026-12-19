@@ -11,6 +11,7 @@ import (
 	"github.com/alexg0/satmux-flight/internal/doctor"
 	"github.com/alexg0/satmux-flight/internal/keys"
 	"github.com/alexg0/satmux-flight/internal/route"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -191,22 +192,71 @@ func TestOffUsesTheBackendThatStartedTheSession(t *testing.T) {
 
 const backendExit5 = 5
 
-// Intent (spec, throwaway lifecycle): a start that fails after the node was acquired ends that node and leaves
-// no session record behind.
-func TestFailedUpEndsTheNodeItAcquired(t *testing.T) {
+// busyHTTPPort occupies a port and points http_port at it, so the client cannot start and up fails fast, after
+// the backend has already answered.
+func busyHTTPPort(t *testing.T) {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	_, port, _ := net.SplitHostPort(l.Addr().String())
+	if code, _, errOut := run("config", "set", "http_port", port); code != 0 {
+		t.Fatalf("config set: %d\n%s", code, errOut)
+	}
+}
+
+// Intent (captain's choice: clean up confirmed new resources, keep uncertain ones): a start that fails after
+// the backend said it made the node ends that node and leaves no session record behind.
+func TestFailedUpEndsTheNodeItConfirmedMaking(t *testing.T) {
 	home := setup(t)
-	calls := plugin(t, "flaky", `case "$1" in up) cat >/dev/null; echo "no endpoint here";; esac`)
+	calls := plugin(t, "flaky", `case "$1" in up) cat >/dev/null; echo "ENDPOINT 127.0.0.1 1 flaky-1 new";; esac`)
 	run("config", "set", "backend", "flaky")
+	busyHTTPPort(t)
 	code, _, errOut := run("up", "1h")
-	if code != 5 {
-		t.Fatalf("exit %d, want 5\n%s", code, errOut)
+	if code != 6 {
+		t.Fatalf("exit %d, want 6\n%s", code, errOut)
 	}
 	b, _ := os.ReadFile(calls)
 	if !strings.Contains(string(b), "down 0s") {
-		t.Errorf("the failed start left the node running; plugin calls:\n%s", b)
+		t.Errorf("the failed start left the node it made running; plugin calls:\n%s", b)
 	}
 	if readSession(stateDir(home)) != nil {
 		t.Error("session record left behind after a clean rollback")
+	}
+}
+
+// Intent (captain's choice): a failed start never ends a node it did not confirm making: a node the backend
+// merely found, and one whose creation is uncertain because the backend broke its contract, both stay, with
+// the session record so `off` can still end them.
+func TestFailedUpKeepsNodesItDidNotConfirmMaking(t *testing.T) {
+	for name, body := range map[string]string{
+		"found, not made": `case "$1" in up) cat >/dev/null; echo "ENDPOINT 127.0.0.1 1 flaky-1";; esac`,
+		"uncertain":       `case "$1" in up) cat >/dev/null; echo "no endpoint here";; esac`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			home := setup(t)
+			calls := plugin(t, "flaky", body)
+			run("config", "set", "backend", "flaky")
+			busyHTTPPort(t)
+			if code, _, errOut := run("up", "1h"); code == 0 {
+				t.Fatalf("up succeeded\n%s", errOut)
+			}
+			b, _ := os.ReadFile(calls)
+			if strings.Contains(string(b), "down") {
+				t.Errorf("a node this attempt did not confirm making was ended:\n%s", b)
+			}
+			if readSession(stateDir(home)) == nil {
+				t.Error("session record dropped, so off could no longer find the node")
+			}
+			if code, _, errOut := run("off", "0"); code != 0 {
+				t.Fatalf("off after the failed start: %d\n%s", code, errOut)
+			}
+			if b, _ := os.ReadFile(calls); !strings.Contains(string(b), "down 0s") {
+				t.Errorf("off did not end the kept node:\n%s", b)
+			}
+		})
 	}
 }
 
@@ -378,7 +428,7 @@ func TestRecoveryNeedsARecordedRoutedSession(t *testing.T) {
 			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 			t.Setenv("FAKE_NS", ns)
 			t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(t.TempDir(), "gitconfig"))
-			t.Setenv("FAKE_GH", filepath.Join(t.TempDir(), "gh"))
+			t.Setenv("GH_CONFIG_DIR", t.TempDir())
 			os.WriteFile(filepath.Join(ns, "services"), []byte("Wi-Fi\n"), 0o600)
 			os.WriteFile(filepath.Join(ns, "Wi_Fi.web"), []byte("Yes|127.0.0.1|8118\n"), 0o600)
 			st := stateDir(home)
@@ -535,7 +585,7 @@ func TestRetryAfterFailedNodeEndLeavesSamePortProxyAlone(t *testing.T) {
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("FAKE_NS", ns)
 	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(t.TempDir(), "gitconfig"))
-	t.Setenv("FAKE_GH", filepath.Join(t.TempDir(), "gh"))
+	t.Setenv("GH_CONFIG_DIR", t.TempDir())
 	fail := filepath.Join(t.TempDir(), "fail")
 	os.WriteFile(fail, nil, 0o600)
 	t.Setenv("FAIL_DOWN", fail)
@@ -574,7 +624,7 @@ func TestSavedRestoreThenFailedStopLeavesLaterProxyAlone(t *testing.T) {
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("FAKE_NS", ns)
 	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(t.TempDir(), "gitconfig"))
-	t.Setenv("FAKE_GH", filepath.Join(t.TempDir(), "gh"))
+	t.Setenv("GH_CONFIG_DIR", t.TempDir())
 	os.WriteFile(filepath.Join(ns, "services"), []byte("Wi-Fi\n"), 0o600)
 	web := filepath.Join(ns, "Wi_Fi.web")
 	os.WriteFile(web, []byte("No|127.0.0.1|8118\n"), 0o600)
@@ -694,7 +744,7 @@ func TestRecoveryClearsOnlyServicesTheSessionChanged(t *testing.T) {
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("FAKE_NS", ns)
 	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(t.TempDir(), "gitconfig"))
-	t.Setenv("FAKE_GH", filepath.Join(t.TempDir(), "gh"))
+	t.Setenv("GH_CONFIG_DIR", t.TempDir())
 	os.WriteFile(filepath.Join(ns, "services"), []byte("Wi-Fi\nEthernet\n"), 0o600)
 	os.WriteFile(filepath.Join(ns, "Wi_Fi.web"), []byte("Yes|127.0.0.1|8118\n"), 0o600)
 	os.WriteFile(filepath.Join(ns, "Ethernet.web"), []byte("Yes|127.0.0.1|8118\n"), 0o600)
@@ -1092,7 +1142,7 @@ func TestOffDoesNotClaimARestorationItDidNotDo(t *testing.T) {
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("FAKE_NS", ns)
 	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(t.TempDir(), "gitconfig"))
-	t.Setenv("FAKE_GH", filepath.Join(t.TempDir(), "gh"))
+	t.Setenv("GH_CONFIG_DIR", t.TempDir())
 	os.WriteFile(filepath.Join(ns, "services"), []byte("Wi-Fi\n"), 0o600)
 	os.WriteFile(filepath.Join(ns, "Wi_Fi.web"), []byte("Yes|127.0.0.1|8118\n"), 0o600)
 	plugin(t, "ok1", `exit 0`)
@@ -1122,7 +1172,7 @@ func TestOffKeepsRecoveryRecordWhenAServiceCannotBeRead(t *testing.T) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("FAKE_NS", ns)
 	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(t.TempDir(), "gitconfig"))
-	t.Setenv("FAKE_GH", filepath.Join(t.TempDir(), "gh"))
+	t.Setenv("GH_CONFIG_DIR", t.TempDir())
 	os.WriteFile(filepath.Join(ns, "services"), []byte("Wi-Fi\n"), 0o600)
 	web := filepath.Join(ns, "Wi_Fi.web")
 	os.WriteFile(web, []byte("Yes|127.0.0.1|8118\n"), 0o600)

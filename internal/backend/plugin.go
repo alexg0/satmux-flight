@@ -84,20 +84,21 @@ func (p *Plugin) Up(ctx context.Context, key string) (Endpoint, error) {
 	return ParseEndpoint(out)
 }
 
-// ParseEndpoint reads the contract's last line: ENDPOINT <host> <port> <id>, all three present. Earlier lines
-// are the backend's own chatter, so a stray ENDPOINT line before the final one does not count.
+// ParseEndpoint reads the contract's last line: ENDPOINT <host> <port> <id> [new], the first three present. The
+// optional last word "new" says this call made the node, which is the only thing a failed start may undo.
+// Earlier lines are the backend's own chatter, so a stray ENDPOINT line before the final one does not count.
 func ParseEndpoint(out string) (Endpoint, error) {
 	lines := strings.Split(strings.TrimSpace(out), "\n")
 	last := strings.TrimSpace(lines[len(lines)-1])
 	f := strings.Fields(last)
-	if len(f) != 4 || f[0] != "ENDPOINT" {
-		return Endpoint{}, Errf(ExitBackend, "", "the backend's last line must be ENDPOINT <host> <port> <id>; got %q", lastLines(last, 1))
+	if (len(f) != 4 && len(f) != 5) || f[0] != "ENDPOINT" || len(f) == 5 && f[4] != "new" {
+		return Endpoint{}, Errf(ExitBackend, "", "the backend's last line must be ENDPOINT <host> <port> <id> [new]; got %q", lastLines(last, 1))
 	}
 	port, err := strconv.Atoi(f[2])
 	if err != nil || port < 1 || port > 65535 {
 		return Endpoint{}, Errf(ExitBackend, "", "backend printed a bad port in %q", last)
 	}
-	return Endpoint{Host: f[1], Port: port, ID: f[3]}, nil
+	return Endpoint{Host: f[1], Port: port, ID: f[3], Created: len(f) == 5}, nil
 }
 
 func (p *Plugin) Status(ctx context.Context) (string, error) {

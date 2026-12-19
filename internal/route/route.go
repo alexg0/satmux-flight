@@ -8,6 +8,8 @@ package route
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -41,6 +43,7 @@ type Saved struct {
 	Services []sysproxy.Settings `json:"services,omitempty"`
 	Git      *Value              `json:"git,omitempty"`
 	Gh       *Value              `json:"gh,omitempty"`
+	GhFile   *ghFile             `json:"gh_file,omitempty"`
 	Launchd  map[string]Value    `json:"launchd,omitempty"`
 }
 
@@ -148,18 +151,86 @@ func gitGet() (Value, error) {
 	return Value{Set: true, Value: vals[0]}, nil
 }
 
-// ghGet reads gh's http_unix_socket. gh has a default of "" for it, so an unset key answers with exit 0 and
-// empty output; any failure therefore means the value is unknown. gh cannot unset a key, so "unset" and
-// "empty" are one state and restore writes the empty value back, which gh treats as unset.
-func ghGet() (Value, error) {
+// ghFile is gh's config file as it was before routing. gh answers "" both for an unset key and for one set to
+// empty, and writes a whole default file when none exists, so exact restoration works on the file: it keeps the
+// original bytes, and PostSum identifies the file as gh left it after routing wrote the socket.
+type ghFile struct {
+	Path    string `json:"path"`
+	Existed bool   `json:"existed"`
+	Mode    uint32 `json:"mode,omitempty"`
+	Bytes   []byte `json:"bytes,omitempty"`
+	PostSum string `json:"post_sum,omitempty"`
+}
+
+func ghConfigPath() (string, error) {
+	if d := os.Getenv("GH_CONFIG_DIR"); d != "" {
+		return filepath.Join(d, "config.yml"), nil
+	}
+	if d := os.Getenv("XDG_CONFIG_HOME"); d != "" {
+		return filepath.Join(d, "gh", "config.yml"), nil
+	}
+	h, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("cannot find gh's config file: %w", err)
+	}
+	return filepath.Join(h, ".config", "gh", "config.yml"), nil
+}
+
+// ghKeyLine finds gh's top-level http_unix_socket entry in config.yml text and returns its value.
+func ghKeyLine(text string) (value string, present bool, err error) {
+	n := 0
+	for _, l := range strings.Split(text, "\n") {
+		if rest, ok := strings.CutPrefix(l, "http_unix_socket:"); ok {
+			n++
+			value = strings.TrimSpace(rest)
+			if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') && value[len(value)-1] == value[0] {
+				value = value[1 : len(value)-1]
+			}
+		}
+	}
+	if n > 1 {
+		return "", false, errors.New("http_unix_socket appears more than once in gh's config file")
+	}
+	return value, n == 1, nil
+}
+
+// ghGet reads gh's http_unix_socket together with whether the key exists, and keeps the file for restoring it.
+// Routing is refused when the file and gh disagree, because the setting could then not be put back exactly.
+func ghGet() (Value, *ghFile, error) {
+	refuse := func(why string, err error) (Value, *ghFile, error) {
+		return Value{}, nil, fmt.Errorf("gh's http_unix_socket cannot be saved and restored exactly (%s); nothing was changed. Use --no-route or route.gh=false: %w", why, err)
+	}
+	path, err := ghConfigPath()
+	if err != nil {
+		return refuse("no config path", err)
+	}
+	f := &ghFile{Path: path}
+	var text string
+	if b, rerr := os.ReadFile(path); rerr == nil {
+		f.Existed, f.Bytes, text = true, b, string(b)
+		if fi, serr := os.Stat(path); serr == nil {
+			f.Mode = uint32(fi.Mode().Perm())
+		}
+	} else if !errors.Is(rerr, os.ErrNotExist) {
+		return refuse("config file unreadable", rerr)
+	}
+	raw, present, err := ghKeyLine(text)
+	if err != nil {
+		return refuse("config file ambiguous", err)
+	}
 	out, err := run("gh", "config", "get", "http_unix_socket")
 	if err != nil {
-		return Value{}, fmt.Errorf("cannot read gh's http_unix_socket: %w", err)
+		return refuse("gh could not read it", err)
 	}
-	if v := strings.TrimSpace(out); v != "" {
-		return Value{Set: true, Value: v}, nil
+	if strings.TrimSpace(out) != raw {
+		return refuse("gh and its config file disagree", fmt.Errorf("gh reports %q, file holds %q", strings.TrimSpace(out), raw))
 	}
-	return Value{}, nil
+	return Value{Set: present, Value: raw}, f, nil
+}
+
+func fileSum(b []byte) string {
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:])
 }
 
 // authenticated reports whether a service has a proxy with a password. networksetup cannot read the password
@@ -218,11 +289,11 @@ func (r *Router) Enable(o Options, t Target) error {
 			saved.Git = &v
 		}
 		if o.Gh && haveTool("gh") {
-			v, err := ghGet()
+			v, f, err := ghGet()
 			if err != nil {
 				return err
 			}
-			saved.Gh = &v
+			saved.Gh, saved.GhFile = &v, f
 		}
 		if o.Launchd {
 			saved.Launchd = map[string]Value{}
@@ -231,8 +302,9 @@ func (r *Router) Enable(o Options, t Target) error {
 				if err != nil {
 					return fmt.Errorf("cannot read launchd's %s: %w", k, err)
 				}
-				v := strings.TrimSpace(out)
-				saved.Launchd[k] = Value{Set: v != "", Value: v}
+				// getenv prints the value and a newline for a variable that is set, even to empty, and nothing at
+				// all for one that is not, so presence survives the round trip.
+				saved.Launchd[k] = Value{Set: out != "", Value: strings.TrimSuffix(out, "\n")}
 			}
 		}
 		if err := r.store(saved); err != nil {
@@ -259,6 +331,8 @@ func (r *Router) Enable(o Options, t Target) error {
 	}
 	if saved.Gh != nil && t.GhSocket != "" {
 		if _, err := run("gh", "config", "set", "http_unix_socket", t.GhSocket); err != nil {
+			errs = append(errs, err)
+		} else if err := r.markGhWritten(saved); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -302,6 +376,48 @@ func restoreService(s sysproxy.Settings) error {
 	return nil
 }
 
+// markGhWritten records the config file as gh left it, so restore can tell whether anyone changed it since.
+func (r *Router) markGhWritten(saved *Saved) error {
+	if saved.GhFile == nil {
+		return nil
+	}
+	b, err := os.ReadFile(saved.GhFile.Path)
+	if err != nil {
+		return fmt.Errorf("cannot read gh's config file after writing it: %w", err)
+	}
+	saved.GhFile.PostSum = fileSum(b)
+	return r.store(saved)
+}
+
+// restoreGh puts gh's config file back byte for byte (or removes the file gh created) when nothing else has
+// changed it since routing wrote it, and treats a file already in its original state as done, so a retry after
+// a later failed step does not write the key again. If someone else edited the file during the session, only
+// the one key goes back through gh, with its original value; a key that was absent is then left empty, which gh
+// reads as unset, because rewriting the whole file would discard their edit.
+func (r *Router) restoreGh(saved *Saved) error {
+	f := saved.GhFile
+	if f != nil && f.PostSum != "" {
+		cur, err := os.ReadFile(f.Path)
+		switch {
+		case err != nil && errors.Is(err, os.ErrNotExist) && !f.Existed:
+			return nil
+		case err == nil && f.Existed && bytes.Equal(cur, f.Bytes):
+			return nil
+		case err == nil && fileSum(cur) == f.PostSum:
+			if !f.Existed {
+				return os.Remove(f.Path)
+			}
+			if err := os.WriteFile(f.Path, f.Bytes, os.FileMode(f.Mode)); err != nil {
+				return err
+			}
+			return os.Chmod(f.Path, os.FileMode(f.Mode)) // WriteFile keeps whatever mode gh gave the rewritten file
+		}
+		r.logf("gh's config file changed during the session; only http_unix_socket was put back")
+	}
+	_, err := run("gh", "config", "set", "http_unix_socket", saved.Gh.Value)
+	return err
+}
+
 func haveTool(n string) bool { _, err := exec.LookPath(n); return err == nil }
 
 // Restore puts every saved value back and forgets the file. If any step fails the file stays, so a later
@@ -333,7 +449,7 @@ func (r *Router) Restore() error {
 		}
 	}
 	if saved.Gh != nil {
-		if _, err := run("gh", "config", "set", "http_unix_socket", saved.Gh.Value); err != nil {
+		if err := r.restoreGh(saved); err != nil {
 			errs = append(errs, err)
 		}
 	}

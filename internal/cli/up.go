@@ -122,10 +122,16 @@ func (u *UpCmd) Run(a *App) error {
 			return err
 		}
 	}
-	// rollback undoes this attempt after a failure. It never touches a session that was already working.
+	// rollback undoes this attempt after a failure. It never touches a session that was already working, and it
+	// ends a node only when this very attempt confirmed making it: one it merely found, or one whose creation is
+	// uncertain, stays for the person to review with `nodes` and end with `off`.
+	acquired := false
 	rollback := func(cause error) error {
 		var berr *backend.Error
-		if working || (errors.As(cause, &berr) && berr.Untouched) { // an existing node left as it was is not ours to undo
+		if errors.As(cause, &berr) && berr.Acquired {
+			acquired = true
+		}
+		if working || (berr != nil && berr.Untouched) { // an existing node left as it was is not ours to undo
 			return cause
 		}
 		bg, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -139,6 +145,13 @@ func (u *UpCmd) Run(a *App) error {
 		}
 		if err := stopDaemon(cfg); err != nil {
 			a.say(cfg, "could not stop the client (%v); run `satmux-flight off`", err)
+			return cause
+		}
+		if !acquired {
+			for _, n := range []string{"deadline", "client.endpoint"} {
+				_ = os.Remove(stPath(cfg, n))
+			}
+			a.say(cfg, "this attempt did not confirm making a new node, so any existing one was left running; `satmux-flight nodes` shows it and `satmux-flight off` ends it")
 			return cause
 		}
 		if _, err := be.Down(bg, 0); err != nil {
@@ -158,6 +171,7 @@ func (u *UpCmd) Run(a *App) error {
 		// so every failure takes the same undo; it leaves the session for `off` when the node cannot be ended.
 		return rollback(err)
 	}
+	acquired = ep.Created
 	addr := relayAddr(ep.Host, ep.Port)
 	a.say(cfg, "node %s at %s", ep.ID, addr)
 	_ = os.WriteFile(stPath(cfg, "endpoint"), []byte(fmt.Sprintf("%s %d %s\n", ep.Host, ep.Port, ep.ID)), 0o600)

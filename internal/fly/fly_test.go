@@ -2,6 +2,7 @@ package fly
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -104,6 +105,9 @@ func TestUpCreatesOnceAndReuses(t *testing.T) {
 	ep2, err := r.f.Up(context.Background(), testKey)
 	if err != nil || ep2.ID != ep.ID || ep2.Host != ep.Host {
 		t.Fatalf("second up: %+v %v", ep2, err)
+	}
+	if !ep.Created || ep2.Created {
+		t.Errorf("created flags: first %v (want true), reuse %v (want false)", ep.Created, ep2.Created)
 	}
 	if r.count("apps create") != 1 || r.count("deploy") != 1 || len(r.apps()) != 1 {
 		t.Errorf("second up created or deployed again; apps=%v", r.apps())
@@ -559,5 +563,35 @@ func TestExpiredProposalIsReadOnlyUntilForgotten(t *testing.T) {
 	r.now = r.now.Add(settleWindow + time.Minute)
 	if n, _ := r.f.ExpiredProposal(ctx); n == "" || r.f.readFile("create-proposal") == "" {
 		t.Fatalf("lookup must offer it and leave it in place: %q", n)
+	}
+}
+
+func acquiredFlag(err error) bool {
+	var be *backend.Error
+	return errors.As(err, &be) && be.Acquired
+}
+
+// Intent (captain's choice: clean up confirmed new resources, keep uncertain ones): a failure after this call
+// made and recorded the app is marked acquired, so the caller may end it; the same failure on an app it merely
+// found, or before any app exists, is not.
+func TestUpFailureIsMarkedAcquiredOnlyForAnAppThisCallMade(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	t.Setenv("FAKE_FAIL", "ips list")
+	if _, err := r.f.Up(ctx, testKey); err == nil || !acquiredFlag(err) {
+		t.Fatalf("a failure after creating the app must be marked acquired: %v", err)
+	}
+	t.Setenv("FAKE_FAIL", "")
+	if _, err := r.f.Up(ctx, testKey); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FAKE_FAIL", "ips list")
+	if _, err := r.f.Up(ctx, testKey); err == nil || acquiredFlag(err) {
+		t.Fatalf("a failure on an app that already existed must not be marked acquired: %v", err)
+	}
+	r2 := newRig(t)
+	t.Setenv("FAKE_FAIL", "apps list")
+	if _, err := r2.f.Up(ctx, testKey); err == nil || acquiredFlag(err) {
+		t.Fatalf("a failure before anything was made must not be marked acquired: %v", err)
 	}
 }

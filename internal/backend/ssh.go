@@ -159,6 +159,17 @@ func stopCmd(d, port string) string {
 func sha(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:8]) }
 
 func (s *SSH) Up(ctx context.Context, key string) (Endpoint, error) {
+	started := false
+	ep, err := s.up(ctx, key, &started)
+	if err != nil && started {
+		return ep, MarkAcquired(err)
+	}
+	ep.Created = started
+	return ep, err
+}
+
+// up does the work of Up and sets started once this call has started the relay, as opposed to finding one running.
+func (s *SSH) up(ctx context.Context, key string, started *bool) (Endpoint, error) {
 	if err := s.configured(); err != nil {
 		return Endpoint{}, err
 	}
@@ -191,6 +202,7 @@ func (s *SSH) Up(ctx context.Context, key string) (Endpoint, error) {
 		if _, err := s.run(ctx, nil, start); err != nil {
 			return Endpoint{}, err
 		}
+		*started = true
 	}
 	host := s.remoteHost(ctx)
 	deadline := time.Now().Add(25 * time.Second)

@@ -1,6 +1,7 @@
 package route
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,11 +26,13 @@ func newEnv(t *testing.T) *env {
 		t.Skip("system proxy control (sysproxy) is macOS only")
 	}
 	bin, _ := filepath.Abs("testdata/bin")
-	e := &env{t: t, ns: t.TempDir(), gh: filepath.Join(t.TempDir(), "gh-socket"), gitConf: filepath.Join(t.TempDir(), "gitconfig")}
+	ghDir := t.TempDir()
+	e := &env{t: t, ns: t.TempDir(), gh: filepath.Join(ghDir, "config.yml"), gitConf: filepath.Join(t.TempDir(), "gitconfig")}
 	e.saved = filepath.Join(t.TempDir(), "state", "saved.json")
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("FAKE_NS", e.ns)
-	t.Setenv("FAKE_GH", e.gh)
+	t.Setenv("GH_CONFIG_DIR", ghDir)
+	t.Setenv("FAKE_LD", t.TempDir())
 	t.Setenv("GIT_CONFIG_GLOBAL", e.gitConf)
 	return e
 }
@@ -76,7 +79,7 @@ func TestEnableThenRestoreRoundTrip(t *testing.T) {
 	e.ns1("-setsocksfirewallproxy", "USB 10/100/1000 LAN", "10.1.1.1", "9050") // server kept, state off
 	e.ns1("-setproxybypassdomains", "Wi-Fi", "*.corp.example", "10.9.0.0/16")
 	e.ns1("-setwebproxy", "Tailscale", "100.100.100.100", "1") // must never be touched
-	os.WriteFile(e.gh, []byte("/old/gh.sock\n"), 0o600)
+	os.WriteFile(e.gh, []byte("version: 1\nhttp_unix_socket: /old/gh.sock\neditor: vim\n"), 0o600)
 	exec.Command("git", "config", "--global", "http.proxy", "http://old.example:8080").Run()
 	before := e.snapshot()
 	r := &Router{SavedPath: e.saved}
@@ -101,7 +104,7 @@ func TestEnableThenRestoreRoundTrip(t *testing.T) {
 	if mid["Tailscale-getwebproxy"] != before["Tailscale-getwebproxy"] {
 		t.Error("Tailscale's settings were touched")
 	}
-	if mid["gh"] != "/tmp/gh.sock\n" || mid["git"] != "http://127.0.0.1:8118\n" {
+	if !strings.Contains(mid["gh"], "http_unix_socket: /tmp/gh.sock\n") || mid["git"] != "http://127.0.0.1:8118\n" {
 		t.Errorf("gh=%q git=%q", mid["gh"], mid["git"])
 	}
 	if fi, err := os.Stat(e.saved); err != nil || fi.Mode().Perm() != 0o600 {
@@ -145,8 +148,8 @@ func TestRestoreUnsetValues(t *testing.T) {
 	if out, _ := exec.Command("git", "config", "--global", "--get", "http.proxy").Output(); len(out) != 0 {
 		t.Errorf("git http.proxy still set: %q", out)
 	}
-	if b, _ := os.ReadFile(e.gh); strings.TrimSpace(string(b)) != "" {
-		t.Errorf("gh http_unix_socket still set: %q", b)
+	if _, err := os.Stat(e.gh); !os.IsNotExist(err) {
+		t.Errorf("the config file gh created was left behind: %v", err)
 	}
 }
 
@@ -358,5 +361,173 @@ func TestClearStaleReportsAnUnreadablePasswordFlagAndRetries(t *testing.T) {
 	}
 	if n, err := ClearStale(ports, []string{"Wi-Fi"}); err != nil || n != 1 {
 		t.Fatalf("retry: %d %v", n, err)
+	}
+}
+
+func (e *env) gh1(content string) {
+	e.t.Helper()
+	if err := os.WriteFile(e.gh, []byte(content), 0o640); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// ldFile is where the launchctl stand-in keeps one variable.
+func ldFile(name string) string {
+	return filepath.Join(os.Getenv("FAKE_LD"), fmt.Sprintf("%x", name))
+}
+
+func (e *env) ghBytes() string { b, _ := os.ReadFile(e.gh); return string(b) }
+
+// Intent (captain's choice: exact restoration): a gh config file that had no http_unix_socket key goes back
+// byte for byte, so the key is absent again rather than empty; one that had the key empty keeps it empty; a
+// real value comes back unchanged. The stand-in writes a bare key for an empty value, as gh does.
+func TestGhConfigRestoredExactlyWhetherKeyAbsentEmptyOrSet(t *testing.T) {
+	for name, orig := range map[string]string{
+		"key absent":         "version: 1\neditor: vim\n",
+		"key present, empty": "version: 1\nhttp_unix_socket:\neditor: vim\n",
+		"key set":            "version: 1\nhttp_unix_socket: /old/gh.sock\neditor: vim\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.services("Wi-Fi")
+			e.gh1(orig)
+			r := &Router{SavedPath: e.saved}
+			if err := r.Enable(Options{Gh: true}, target); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(e.ghBytes(), "http_unix_socket: /tmp/gh.sock") {
+				t.Fatalf("not routed: %q", e.ghBytes())
+			}
+			if err := r.Restore(); err != nil {
+				t.Fatal(err)
+			}
+			if got := e.ghBytes(); got != orig {
+				t.Errorf("gh config differs after restore:\n before %q\n after  %q", orig, got)
+			}
+			if fi, _ := os.Stat(e.gh); fi == nil || fi.Mode().Perm() != 0o640 {
+				t.Errorf("mode not kept: %v", fi)
+			}
+		})
+	}
+}
+
+// Intent (captain's choice: refuse what cannot be undone): a gh config whose key is written twice cannot be
+// restored with one write, so up refuses before changing anything.
+func TestEnableRefusesAnAmbiguousGhConfig(t *testing.T) {
+	e := newEnv(t)
+	e.services("Wi-Fi")
+	orig := "http_unix_socket: /a.sock\nhttp_unix_socket: /a.sock\n"
+	e.gh1(orig)
+	r := &Router{SavedPath: e.saved}
+	err := r.Enable(all, target)
+	if err == nil || !strings.Contains(err.Error(), "nothing was changed") {
+		t.Fatalf("expected a refusal, got %v", err)
+	}
+	if e.ghBytes() != orig || r.Active() {
+		t.Errorf("a refused enable changed something: %q active=%v", e.ghBytes(), r.Active())
+	}
+	if got := e.ns1("-getwebproxy", "Wi-Fi"); strings.Contains(got, "127.0.0.1") {
+		t.Errorf("system proxy changed: %s", got)
+	}
+}
+
+// Intent (captain's choice: exact restoration, and never discard someone's edit): when the user edits gh's
+// config during the session, restore puts back only the one key and keeps the edit.
+func TestGhRestoreKeepsAnEditMadeDuringTheSession(t *testing.T) {
+	e := newEnv(t)
+	e.services("Wi-Fi")
+	e.gh1("editor: vim\nhttp_unix_socket: /old/gh.sock\n")
+	r := &Router{SavedPath: e.saved}
+	if err := r.Enable(Options{Gh: true}, target); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(e.gh, append([]byte(e.ghBytes()), []byte("pager: less\n")...), 0o640)
+	if err := r.Restore(); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := e.ghBytes(), "editor: vim\nhttp_unix_socket: /old/gh.sock\npager: less\n"; got != want {
+		t.Errorf("got %q want %q", got, want)
+	}
+}
+
+// Intent (captain's choice: exact restoration): a restore that fails on another setting and is retried does
+// not write the gh key a second time, so a config file gh created stays removed.
+func TestGhRestoreRetryDoesNotRecreateTheKey(t *testing.T) {
+	e := newEnv(t)
+	e.services("Wi-Fi")
+	r := &Router{SavedPath: e.saved}
+	if err := r.Enable(Options{System: true, Gh: true}, target); err != nil {
+		t.Fatal(err)
+	}
+	real, err := exec.LookPath("networksetup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	flag := filepath.Join(dir, "fail")
+	os.WriteFile(flag, nil, 0o600)
+	os.WriteFile(filepath.Join(dir, "networksetup"), []byte("#!/bin/sh\ncase \"$1\" in -set*) [ -f '"+flag+"' ] && exit 1;; esac\nexec '"+real+"' \"$@\"\n"), 0o700)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := r.Restore(); err == nil {
+		t.Fatal("restore should fail while networksetup writes fail")
+	}
+	if _, err := os.Stat(e.gh); !os.IsNotExist(err) {
+		t.Fatalf("gh's file should be gone after the first pass: %v", err)
+	}
+	os.Remove(flag)
+	if err := r.Restore(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(e.gh); !os.IsNotExist(err) {
+		t.Errorf("the retry recreated gh's config file: %v", err)
+	}
+}
+
+// Intent (captain's choice: exact restoration): launchd variables that were unset stay unset, ones set to the
+// empty string stay empty, and ones with a value get it back.
+func TestLaunchdPresenceIsRestored(t *testing.T) {
+	e := newEnv(t)
+	e.services("Wi-Fi")
+	os.WriteFile(ldFile("HTTP_PROXY"), nil, 0o600)
+	os.WriteFile(ldFile("https_proxy"), []byte("http://old.example:3128"), 0o600)
+	r := &Router{SavedPath: e.saved}
+	if err := r.Enable(Options{Launchd: true}, target); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(ldFile("ALL_PROXY")); string(b) != "socks5h://127.0.0.1:1080" {
+		t.Fatalf("not routed: %q", b)
+	}
+	if err := r.Restore(); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(ldFile("HTTP_PROXY")); err != nil || len(b) != 0 {
+		t.Errorf("explicitly empty variable: %q %v", b, err)
+	}
+	if b, _ := os.ReadFile(ldFile("https_proxy")); string(b) != "http://old.example:3128" {
+		t.Errorf("valued variable: %q", b)
+	}
+	for _, k := range []string{"ALL_PROXY", "HTTPS_PROXY", "http_proxy", "all_proxy"} {
+		if _, err := os.Stat(ldFile(k)); !os.IsNotExist(err) {
+			t.Errorf("%s was unset before and should be unset again: %v", k, err)
+		}
+	}
+}
+
+// Intent (captain's choice: refuse what cannot be undone): when gh reports a value its config file does not
+// hold (so the file is not the source of the setting), up refuses before changing anything.
+func TestEnableRefusesWhenGhAndItsFileDisagree(t *testing.T) {
+	e := newEnv(t)
+	e.services("Wi-Fi")
+	e.gh1("editor: vim\n")
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "gh"), []byte("#!/bin/sh\necho /from-elsewhere.sock\n"), 0o700)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	r := &Router{SavedPath: e.saved}
+	err := r.Enable(all, target)
+	if err == nil || !strings.Contains(err.Error(), "disagree") {
+		t.Fatalf("expected a refusal, got %v", err)
+	}
+	if e.ghBytes() != "editor: vim\n" || r.Active() {
+		t.Errorf("a refused enable changed something: %q active=%v", e.ghBytes(), r.Active())
 	}
 }

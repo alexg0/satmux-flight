@@ -41,8 +41,8 @@ func TestSSHLifecycleOnStandIn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ep.Host != "127.0.0.1" || ep.Port != s.Port {
-		t.Errorf("endpoint %+v", ep)
+	if ep.Host != "127.0.0.1" || ep.Port != s.Port || !ep.Created {
+		t.Errorf("endpoint %+v (a relay this call started is Created)", ep)
 	}
 	fi, err := os.Stat(filepath.Join(home, ".satmux-flight", "key"))
 	if err != nil || fi.Mode().Perm() != 0o600 {
@@ -56,8 +56,8 @@ func TestSSHLifecycleOnStandIn(t *testing.T) {
 		t.Errorf("status %q", st)
 	}
 	pid1, _ := os.ReadFile(filepath.Join(home, ".satmux-flight", "pid"))
-	if _, err := s.Up(ctx, key); err != nil {
-		t.Fatal(err)
+	if ep2, err := s.Up(ctx, key); err != nil || ep2.Created {
+		t.Fatalf("reusing the running relay: %+v %v (Created must be false)", ep2, err)
 	}
 	if pid2, _ := os.ReadFile(filepath.Join(home, ".satmux-flight", "pid")); string(pid1) != string(pid2) {
 		t.Errorf("second up with the same key restarted the relay")
@@ -138,7 +138,7 @@ esac`)
 		t.Fatal(err)
 	}
 	ep, err := p.Up(ctx, "THE-KEY")
-	if err != nil || ep != (Endpoint{"198.51.100.7", 8443, "demo-1"}) {
+	if err != nil || ep != (Endpoint{Host: "198.51.100.7", Port: 8443, ID: "demo-1"}) {
 		t.Fatalf("%+v %v", ep, err)
 	}
 	if b, _ := os.ReadFile(keyOut); strings.TrimSpace(string(b)) != "THE-KEY" {
@@ -166,8 +166,14 @@ func TestParseEndpointFollowsTheContract(t *testing.T) {
 			t.Errorf("ParseEndpoint(%q) accepted", s)
 		}
 	}
-	if e, err := ParseEndpoint("log\nENDPOINT h 8443 id-1\n"); err != nil || e != (Endpoint{"h", 8443, "id-1"}) {
+	if e, err := ParseEndpoint("log\nENDPOINT h 8443 id-1\n"); err != nil || e != (Endpoint{Host: "h", Port: 8443, ID: "id-1"}) {
 		t.Errorf("%+v %v", e, err)
+	}
+	if e, err := ParseEndpoint("ENDPOINT h 8443 id-1 new\n"); err != nil || !e.Created || e.ID != "id-1" {
+		t.Errorf("a trailing new marks the node as made by this call: %+v %v", e, err)
+	}
+	if _, err := ParseEndpoint("ENDPOINT h 8443 id-1 maybe\n"); err == nil {
+		t.Error("an unknown fifth word was accepted")
 	}
 }
 

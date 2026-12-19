@@ -635,6 +635,18 @@ func (f *Fly) deploy(ctx context.Context, app, region string) error {
 
 // Up finds or creates the node. See the package comment for the invariants.
 func (f *Fly) Up(ctx context.Context, key string) (backend.Endpoint, error) {
+	created := false
+	ep, err := f.up(ctx, key, &created)
+	if err != nil && created {
+		return ep, backend.MarkAcquired(err)
+	}
+	ep.Created = created
+	return ep, err
+}
+
+// up does the work of Up. It sets created once this call has confirmed a new app that is recorded as ours, so
+// the caller can undo exactly that and nothing it merely found.
+func (f *Fly) up(ctx context.Context, key string, created *bool) (backend.Endpoint, error) {
 	unlock, err := f.lock()
 	if err != nil {
 		return backend.Endpoint{}, err
@@ -741,6 +753,7 @@ func (f *Fly) Up(ctx context.Context, key string) (backend.Endpoint, error) {
 			return backend.Endpoint{}, err
 		}
 		_ = os.Remove(filepath.Join(f.dir(), "create-proposal"))
+		*created = true
 	} else {
 		f.logf("reusing %s", app)
 		region = regionOf(app)

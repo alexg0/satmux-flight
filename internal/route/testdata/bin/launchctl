@@ -1,0 +1,11 @@
+#!/bin/bash
+# Stand-in for launchctl getenv/setenv/unsetenv, one file per variable in $FAKE_LD. Like the real tool,
+# getenv prints value and newline for a variable set (even to empty) and nothing for one that is not set.
+# File names are hex of the variable name because the Mac volume ignores case and HTTP_PROXY differs from http_proxy.
+f="$FAKE_LD/$(printf %s "$2" | od -An -tx1 | tr -d ' \n')"
+case "$1" in
+  getenv) [ -f "$f" ] && { cat "$f"; echo; } || true ;;
+  setenv) printf '%s' "$3" >"$f" ;;
+  unsetenv) rm -f "$f" ;;
+  *) exit 1 ;;
+esac

@@ -104,7 +104,11 @@ On macOS, changing the system proxies uses `networksetup`, which can ask for you
 locked-down Mac. If it cannot change them, or you would rather not, use `satmux-flight up --env` (it starts the client
 and prints `HTTPS_PROXY` export lines for the shell) or `--no-route`. A network service whose proxy has a password
 cannot be saved and restored exactly, so `up` refuses to route that Mac and says which service; use `--env` there.
-One limit: `gh` cannot unset a setting, so if `http_unix_socket` was unset before, `off` writes it back empty, which `gh` treats as unset; `launchctl` likewise cannot tell an empty variable from a missing one.
+Routing is undone exactly. For `gh`, which cannot tell an unset setting from an empty one, `up` keeps a copy of its
+config file and `off` puts the file back byte for byte (or removes a file `gh` created), so an unset `http_unix_socket`
+stays unset; if you edited that file during the session, only the one key goes back and your edit stays. `launchctl`
+tells an empty variable from a missing one, and each comes back as it was. If `gh` and its file disagree, or the file
+holds the setting twice, `up` refuses before changing anything; use `--no-route` or set `route.gh = false`.
 
 ## In the air
 
@@ -145,8 +149,9 @@ satmux-flight off 0        # ... or delete it now
 the Mac's settings before it stops the client, so the Mac is never pointed at a dead proxy; if the node cannot be ended
 it says so, keeps what it needs, and running `off` again retries. The 30
 minute delay lets you run `up` again without making a new node. If the laptop sleeps through the delete, the next `up`
-or `nodes --delete` removes the old node. If an `up` fails after it made a node, it deletes that node again before
-exiting; if it cannot, `off` finishes the job.
+or `nodes --delete` removes the old node. If an `up` fails after it confirmed making a node, it deletes that node again before
+exiting; if it cannot, `off` finishes the job. A node `up` only found (a reused Fly app or relay), or one it cannot
+confirm making, is left running with its record: `satmux-flight nodes` shows it and `off` ends it.
 
 ## Commands
 
@@ -227,8 +232,9 @@ Every backend answers five verbs: `check`, `up` (prints `ENDPOINT <host> <port> 
   `satmux-flight config key` to get the key and start your relay with `SATMUX_FLIGHT_KEY=<key> satmux-flight relay`.
 - **plugins**: any executable named `satmux-flight-backend-<name>` on your PATH, selected with `backend = "<name>"`. It is
   run as `satmux-flight-backend-<name> <verb>`; `up` receives the key on stdin and must print a last line
-  `ENDPOINT <host> <port> <id>`; `down` receives a delay such as `1800s`. Exit `3` means the user must log in, `4` means
-  unreachable, `2` a usage problem, `5` a failure, `6` the client did not connect; any other exit means failure (`5`).
+  `ENDPOINT <host> <port> <id>`, with a final word `new` (`ENDPOINT <host> <port> <id> new`) when this call made the
+  node, which lets a failed start end it; without `new` a failed start leaves the node for you to review. `down`
+  receives a delay such as `1800s`. Exit `3` means the user must log in, `4` means unreachable, `2` a usage problem, `5` a failure, `6` the client did not connect; any other exit means failure (`5`).
   stderr is shown to the user, with the relay key removed from it. `up` is accepted only when the last line has all of
   host, port and id.
 
