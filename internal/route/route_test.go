@@ -560,9 +560,8 @@ func TestGhAbsentKeyStaysAbsentAfterAnEditAndAChangedConfigDir(t *testing.T) {
 	}
 }
 
-// Intent (review: interrupted write): if the process dies after gh wrote the socket but before the record of
-// the written file was made, restore still removes just that key from the saved file; and if gh's write failed
-// without any effect, restore creates nothing.
+// Intent (review: interrupted write): if the saved checksum of the written file is lost, restore still removes just
+// that key from the saved file; and a stop before the write itself leaves nothing to create.
 func TestGhRestoreAfterAnInterruptedOrFailedWrite(t *testing.T) {
 	e := newEnv(t)
 	e.services("Wi-Fi")
@@ -586,18 +585,66 @@ func TestGhRestoreAfterAnInterruptedOrFailedWrite(t *testing.T) {
 		t.Errorf("interrupted write not undone: %q", got)
 	}
 
-	// A write that failed without effect, with no config file at all.
+	// No config file at all, and the process stopped after the record was made but before the write.
 	os.Remove(e.gh)
-	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, "gh"), []byte("#!/bin/sh\n[ \"$2\" = set ] && exit 1\nexit 0\n"), 0o700)
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	if err := r.Enable(Options{Gh: true}, target); err == nil {
-		t.Fatal("a failing gh write was reported as done")
+	if err := r.Enable(Options{Gh: true}, target); err != nil {
+		t.Fatal(err)
 	}
+	os.Remove(e.gh)
 	if err := r.Restore(); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(e.gh); !os.IsNotExist(err) {
-		t.Errorf("restore created a config file after a write that changed nothing: %v", err)
+		t.Errorf("restore created a config file after a write that never happened: %v", err)
+	}
+}
+
+// Intent (review: first use creates the file): with no gh config at all, routing makes the file and its
+// directory, records the checksum of what it wrote before writing, and restore removes both again, so nothing
+// of the first write is left behind.
+func TestGhFirstWriteCreatingTheFileAndDirectoryIsUndone(t *testing.T) {
+	e := newEnv(t)
+	e.services("Wi-Fi")
+	root := t.TempDir()
+	t.Setenv("GH_CONFIG_DIR", filepath.Join(root, "new", "gh"))
+	r := &Router{SavedPath: e.saved}
+	if err := r.Enable(Options{Gh: true}, target); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := r.load()
+	if err != nil || saved.GhFile.PostSum == "" || saved.GhFile.NewDir != filepath.Join(root, "new") {
+		t.Fatalf("record %+v %v", saved.GhFile, err)
+	}
+	if err := r.Restore(); err != nil {
+		t.Fatal(err)
+	}
+	if ents, _ := os.ReadDir(root); len(ents) != 0 {
+		t.Errorf("the first write left %v behind", ents)
+	}
+}
+
+// Intent (review: stable file): a relative GH_CONFIG_DIR is bound to the absolute file when routing starts, so
+// an off run from another directory restores that file and writes nothing in its own directory.
+func TestGhRestoreFromAnotherWorkingDirectory(t *testing.T) {
+	e := newEnv(t)
+	e.services("Wi-Fi")
+	a, b := t.TempDir(), t.TempDir()
+	t.Chdir(a)
+	os.Mkdir("cfg", 0o700)
+	os.WriteFile("cfg/config.yml", []byte("editor: vim\n"), 0o600)
+	t.Setenv("GH_CONFIG_DIR", "cfg")
+	r := &Router{SavedPath: e.saved}
+	if err := r.Enable(Options{Gh: true}, target); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(b)
+	if err := r.Restore(); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(a, "cfg", "config.yml")); string(got) != "editor: vim\n" {
+		t.Errorf("original file not restored: %q", got)
+	}
+	if ents, _ := os.ReadDir(b); len(ents) != 0 {
+		t.Errorf("restore wrote into the other directory: %v", ents)
 	}
 }

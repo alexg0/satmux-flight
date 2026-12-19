@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -162,21 +163,34 @@ type ghFile struct {
 	// KeyLine is the http_unix_socket line exactly as it was ("" when the key was absent), so an edited file can
 	// still get that one line back, or lose it, without touching the rest.
 	KeyLine string `json:"key_line,omitempty"`
+	// PostSum is the checksum of the bytes routing writes, recorded before the write, so a file that matches it
+	// is known to be ours and a file that does not has been edited since.
 	PostSum string `json:"post_sum,omitempty"`
+	// NewDir is the highest directory routing had to create for a file that did not exist.
+	NewDir string `json:"new_dir,omitempty"`
 }
 
+// ghConfigPath names gh's config file as an absolute path. A relative GH_CONFIG_DIR or XDG_CONFIG_HOME would
+// name a different file when `off` later runs from another directory.
 func ghConfigPath() (string, error) {
-	if d := os.Getenv("GH_CONFIG_DIR"); d != "" {
-		return filepath.Join(d, "config.yml"), nil
+	var p string
+	switch {
+	case os.Getenv("GH_CONFIG_DIR") != "":
+		p = filepath.Join(os.Getenv("GH_CONFIG_DIR"), "config.yml")
+	case os.Getenv("XDG_CONFIG_HOME") != "":
+		p = filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "gh", "config.yml")
+	default:
+		h, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("cannot find gh's config file: %w", err)
+		}
+		p = filepath.Join(h, ".config", "gh", "config.yml")
 	}
-	if d := os.Getenv("XDG_CONFIG_HOME"); d != "" {
-		return filepath.Join(d, "gh", "config.yml"), nil
-	}
-	h, err := os.UserHomeDir()
+	abs, err := filepath.Abs(p)
 	if err != nil {
-		return "", fmt.Errorf("cannot find gh's config file: %w", err)
+		return "", fmt.Errorf("cannot make gh's config path absolute: %w", err)
 	}
-	return filepath.Join(h, ".config", "gh", "config.yml"), nil
+	return abs, nil
 }
 
 // ghKeyLines returns the indexes of gh's top-level http_unix_socket lines in config.yml text.
@@ -221,6 +235,9 @@ func ghGet() (Value, *ghFile, error) {
 	path, err := ghConfigPath()
 	if err != nil {
 		return refuse("no config path", err)
+	}
+	if fi, lerr := os.Lstat(path); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return refuse("config file is a symbolic link", errors.New(path))
 	}
 	f := &ghFile{Path: path}
 	var text string
@@ -355,11 +372,7 @@ func (r *Router) Enable(o Options, t Target) error {
 		}
 	}
 	if saved.Gh != nil && t.GhSocket != "" {
-		if saved.GhFile == nil {
-			errs = append(errs, errors.New("gh's saved config file record is missing; its setting was not changed"))
-		} else if _, err := runGh(filepath.Dir(saved.GhFile.Path), "config", "set", "http_unix_socket", t.GhSocket); err != nil {
-			errs = append(errs, err)
-		} else if err := r.markGhWritten(saved); err != nil {
+		if err := r.writeGhSocket(saved, t.GhSocket); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -403,17 +416,119 @@ func restoreService(s sysproxy.Settings) error {
 	return nil
 }
 
-// markGhWritten records the config file as gh left it, so restore can tell whether anyone changed it since.
-func (r *Router) markGhWritten(saved *Saved) error {
-	if saved.GhFile == nil {
+var plainYAML = regexp.MustCompile(`^[A-Za-z0-9_./-]+$`)
+
+// socketLine is the config line routing installs, quoted unless the path is plain, so any path survives.
+func socketLine(sock string) string {
+	if plainYAML.MatchString(sock) {
+		return "http_unix_socket: " + sock
+	}
+	return "http_unix_socket: '" + strings.ReplaceAll(sock, "'", "''") + "'"
+}
+
+// withKeyLine returns config text with the http_unix_socket line set to line, or removed when line is "".
+func withKeyLine(text, line string) (string, error) {
+	lines := strings.Split(text, "\n")
+	idx := ghKeyLines(lines)
+	if len(idx) > 1 {
+		return "", errors.New("http_unix_socket appears more than once in gh's config file")
+	}
+	switch {
+	case len(idx) == 1 && line == "":
+		lines = append(lines[:idx[0]], lines[idx[0]+1:]...)
+	case len(idx) == 1:
+		lines[idx[0]] = line
+	case line == "":
+	case text == "":
+		return line + "\n", nil
+	default:
+		if n := len(lines); lines[n-1] == "" {
+			lines = append(lines[:n-1], line, "")
+		} else {
+			lines = append(lines, line)
+		}
+	}
+	return strings.Join(lines, "\n"), nil
+}
+
+// replaceFile writes data beside path and renames it over, so an interrupted write never leaves a truncated
+// config file.
+func replaceFile(path string, data []byte, mode os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".satmux-flight-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	_, werr := tmp.Write(data)
+	cerr := tmp.Close()
+	if err := errors.Join(werr, cerr, os.Chmod(name, mode)); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	if err := os.Rename(name, path); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	return nil
+}
+
+// writeGhSocket sets gh's http_unix_socket in the saved config file. The file is written here, not by gh, so
+// the bytes are known before the write and their checksum is recorded first: whatever stops the process
+// afterwards, restore can tell the file is routing's own, or that the write never happened.
+func (r *Router) writeGhSocket(saved *Saved, sock string) error {
+	f := saved.GhFile
+	if f == nil || !filepath.IsAbs(f.Path) {
+		return errors.New("gh's saved config file record is missing or not absolute; its setting was not changed")
+	}
+	cur, err := os.ReadFile(f.Path)
+	missing := errors.Is(err, os.ErrNotExist)
+	if err != nil && !missing {
+		return fmt.Errorf("cannot read gh's config file %s: %w", f.Path, err)
+	}
+	next, err := withKeyLine(string(cur), socketLine(sock))
+	if err != nil {
+		return err
+	}
+	if !missing && next == string(cur) {
 		return nil
 	}
-	b, err := os.ReadFile(saved.GhFile.Path)
-	if err != nil {
-		return fmt.Errorf("cannot read gh's config file after writing it: %w", err)
+	if !missing && f.PostSum != "" && fileSum(cur) != f.PostSum {
+		f.PostSum = "" // edited since the last write: restore puts back the one line only
+	} else {
+		f.PostSum = fileSum([]byte(next))
 	}
-	saved.GhFile.PostSum = fileSum(b)
-	return r.store(saved)
+	if missing {
+		// gh would create the directory too; remember what to take away again.
+		for d := filepath.Dir(f.Path); ; d = filepath.Dir(d) {
+			if _, serr := os.Stat(d); serr == nil || filepath.Dir(d) == d {
+				break
+			}
+			f.NewDir = d
+		}
+		if f.NewDir != "" {
+			if err := r.store(saved); err != nil {
+				return err
+			}
+			if err := os.MkdirAll(filepath.Dir(f.Path), 0o755); err != nil {
+				return err
+			}
+		}
+	}
+	if err := r.store(saved); err != nil {
+		return fmt.Errorf("cannot record gh's config change, so it was not made: %w", err)
+	}
+	mode := os.FileMode(0o600)
+	if f.Existed {
+		mode = os.FileMode(f.Mode)
+	}
+	if err := replaceFile(f.Path, []byte(next), mode); err != nil {
+		return err
+	}
+	out, err := runGh(filepath.Dir(f.Path), "config", "get", "http_unix_socket")
+	if err != nil || strings.TrimSpace(out) != sock {
+		return fmt.Errorf("gh does not read the socket that was written to %s (it reports %q)", f.Path, strings.TrimSpace(out))
+	}
+	return nil
 }
 
 // restoreGh puts gh's setting back in the config file that was saved, never in whatever file the environment
@@ -424,8 +539,8 @@ func (r *Router) markGhWritten(saved *Saved) error {
 // which keeps the saved record for a retry.
 func (r *Router) restoreGh(saved *Saved) error {
 	f := saved.GhFile
-	if f == nil || f.Path == "" {
-		return errors.New("gh's saved config file record is missing, so its setting cannot be restored exactly")
+	if f == nil || !filepath.IsAbs(f.Path) {
+		return errors.New("gh's saved config file record is missing or not an absolute path, so its setting cannot be restored exactly")
 	}
 	cur, err := os.ReadFile(f.Path)
 	missing := errors.Is(err, os.ErrNotExist)
@@ -439,45 +554,38 @@ func (r *Router) restoreGh(saved *Saved) error {
 		return writeGhFile(f)
 	case f.PostSum != "" && fileSum(cur) == f.PostSum:
 		if !f.Existed {
-			return os.Remove(f.Path)
+			return removeGhFile(f)
 		}
 		return writeGhFile(f)
 	}
 	r.logf("gh's config file changed during the session; only its http_unix_socket line was put back")
-	lines := strings.Split(string(cur), "\n")
-	idx := ghKeyLines(lines)
-	if len(idx) > 1 {
-		return errors.New("gh's config file now holds http_unix_socket more than once, so it cannot be restored exactly; fix it by hand and run `satmux-flight off` again")
+	next, err := withKeyLine(string(cur), f.KeyLine)
+	if err != nil {
+		return fmt.Errorf("gh's config file cannot be restored exactly (%v); fix it by hand and run `satmux-flight off` again", err)
 	}
-	switch {
-	case f.KeyLine == "" && len(idx) == 1:
-		lines = append(lines[:idx[0]], lines[idx[0]+1:]...)
-	case f.KeyLine != "" && len(idx) == 1:
-		lines[idx[0]] = f.KeyLine
-	case f.KeyLine != "":
-		if n := len(lines); n > 0 && lines[n-1] == "" {
-			lines = append(lines[:n-1], f.KeyLine, "")
-		} else {
-			lines = append(lines, f.KeyLine)
-		}
-	default:
-		return nil
+	mode := os.FileMode(0o600)
+	if f.Existed {
+		mode = os.FileMode(f.Mode)
 	}
-	if err := os.WriteFile(f.Path, []byte(strings.Join(lines, "\n")), 0o600); err != nil { // an existing file keeps its mode
+	return replaceFile(f.Path, []byte(next), mode)
+}
+
+// removeGhFile deletes the file routing created and any directory it had to make, when they are empty.
+func removeGhFile(f *ghFile) error {
+	if err := os.Remove(f.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if f.Existed {
-		return os.Chmod(f.Path, os.FileMode(f.Mode))
+	for d := filepath.Dir(f.Path); f.NewDir != "" && strings.HasPrefix(d, f.NewDir); d = filepath.Dir(d) {
+		if err := os.Remove(d); err != nil || d == f.NewDir {
+			break
+		}
 	}
 	return nil
 }
 
-// writeGhFile puts the original bytes and mode back; WriteFile alone keeps the mode gh gave the rewritten file.
+// writeGhFile puts the original bytes and mode back in one atomic replacement.
 func writeGhFile(f *ghFile) error {
-	if err := os.WriteFile(f.Path, f.Bytes, os.FileMode(f.Mode)); err != nil {
-		return err
-	}
-	return os.Chmod(f.Path, os.FileMode(f.Mode))
+	return replaceFile(f.Path, f.Bytes, os.FileMode(f.Mode))
 }
 
 func haveTool(n string) bool { _, err := exec.LookPath(n); return err == nil }
