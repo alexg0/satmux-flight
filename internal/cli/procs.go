@@ -154,15 +154,33 @@ var targetKeys = []string{"backend", "port", "ssh.host", "ssh.dir", "manual.host
 func sessionPath(state string) string { return filepath.Join(state, "session.json") }
 
 func readSession(state string) *session {
+	s, _ := readSessionStrict(state)
+	return s
+}
+
+// readSessionStrict tells a missing session record (nil, nil) from one that exists and cannot be read or
+// understood (nil, error): the second says nothing about what was started, so nothing may be ended on the
+// strength of it.
+func readSessionStrict(state string) (*session, error) {
 	b, err := os.ReadFile(sessionPath(state))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("the session record cannot be read: %w", err)
 	}
 	var s session
-	if json.Unmarshal(b, &s) != nil || s.Pins == nil {
-		return nil
+	if err := json.Unmarshal(b, &s); err != nil || s.Pins == nil {
+		return nil, fmt.Errorf("the session record %s is not a valid session", sessionPath(state))
 	}
-	return &s
+	return &s, nil
+}
+
+// sessionHeld is true while a node is held for review, and also when the record cannot be read, because then
+// it cannot be known that nothing is.
+func sessionHeld(state string) bool {
+	s, err := readSessionStrict(state)
+	return err != nil || s != nil && s.Keep
 }
 
 func writeSession(state string, s *session) error {

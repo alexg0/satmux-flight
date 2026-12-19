@@ -49,6 +49,11 @@ type Fly struct {
 	StateDir string // the backend keeps its files under StateDir/fly
 	// LinuxBinary is copied into the image when Image is "build".
 	LinuxBinary string
+	// Held reports that the caller holds the node for review, so a delayed delete must leave it alone.
+	Held func() bool
+	// KeepOverdue makes Up reuse an app whose scheduled delete has come due instead of deleting it first, for a
+	// start that follows a hold.
+	KeepOverdue bool
 	// Spawn starts the delayed-delete process; it must outlive this process.
 	Spawn func() error
 	// Exit looks up the internet exit for region auto.
@@ -693,7 +698,7 @@ func (f *Fly) up(ctx context.Context, key string, created *bool) (backend.Endpoi
 		}
 	}
 	if at, pendApp, ok := f.pending(); ok {
-		if !at.After(f.now()) && pendApp == app {
+		if !at.After(f.now()) && pendApp == app && !f.KeepOverdue {
 			f.logf("%s was due for deletion at %s; deleting it and starting fresh", app, at.Format("15:04"))
 			if err := f.destroyApp(ctx, app, "", false); err != nil {
 				return backend.Endpoint{}, err
@@ -1001,6 +1006,11 @@ func (f *Fly) Reap(ctx context.Context) (pending bool, err error) {
 	}
 	if at.After(f.now()) {
 		return true, nil
+	}
+	if f.Held != nil && f.Held() {
+		// The schedule stays on file; the hold, not the clock, decides until it is released or an up succeeds.
+		f.logf("%s is held for review, so its scheduled delete was not run", app)
+		return false, nil
 	}
 	if err := f.destroyApp(ctx, app, "", false); err != nil {
 		_ = f.writeFile("destroy-at", fmt.Sprintf("%d %s", f.now().Add(time.Minute).Unix(), app))

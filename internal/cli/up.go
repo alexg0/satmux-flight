@@ -75,7 +75,10 @@ func (u *UpCmd) Run(a *App) error {
 
 	routing := !u.Env && !u.NoRoute && runtime.GOOS == "darwin"
 	pins := pinsOf(cfg)
-	old := readSession(cfg.Paths.State)
+	old, oldErr := readSessionStrict(cfg.Paths.State)
+	if oldErr != nil {
+		return usageErr("%v; fix or remove it, then run `satmux-flight off` before `up`", oldErr)
+	}
 	if old != nil && !sameTarget(old.Pins, pins) {
 		return usageErr("a session on the %q backend is still recorded; run `satmux-flight off` before starting one on %q", old.Pins["backend"], pins["backend"])
 	}
@@ -175,6 +178,10 @@ func (u *UpCmd) Run(a *App) error {
 		return cause
 	}
 
+	if f, ok := be.(*fly.Fly); ok {
+		// After a hold, an overdue scheduled delete is not run: the app is reused or left for review.
+		f.KeepOverdue = old != nil && old.Keep
+	}
 	a.say(cfg, "getting a relay node (%s)...", be.Name())
 	ep, err := be.Up(ctx, key.Encode())
 	if err != nil {

@@ -878,6 +878,68 @@ func TestTwoOffsAfterAFailedFlyReuseNeverDeleteTheApp(t *testing.T) {
 	}
 }
 
+// heldFlyApp sets up a verified, running Fly app that this tool made earlier, with the stand-in fly on PATH.
+func heldFlyApp(t *testing.T) (home, fake, app string) {
+	home = setup(t)
+	fakeFly(t, "ok")
+	fake = os.Getenv("FAKE_DIR")
+	app = "satmux-temp-lhr-abc123"
+	os.WriteFile(filepath.Join(fake, "apps"), []byte(app+"\n"), 0o600)
+	os.WriteFile(filepath.Join(fake, "machines-"+app), []byte("started\n"), 0o600)
+	os.WriteFile(filepath.Join(fake, "ips-"+app), []byte("203.0.113.9\n"), 0o600)
+	fd := filepath.Join(stateDir(home), "fly")
+	os.MkdirAll(fd, 0o700)
+	for f, v := range map[string]string{"current-app": app, "owned-apps": app, "id-" + app: "id-" + app} {
+		os.WriteFile(filepath.Join(fd, f), []byte(v+"\n"), 0o600)
+	}
+	return
+}
+
+func destroyed(fake string) bool {
+	b, _ := os.ReadFile(filepath.Join(fake, "calls.log"))
+	return strings.Contains(string(b), "apps destroy")
+}
+
+// Intent (review: unknown state is not no state): a session record that exists but cannot be read says nothing
+// about what was started, so off never takes the default Fly path to end the app; the record stays for repair.
+func TestOffWithAnUnreadableSessionRecordLeavesTheFlyAppAlone(t *testing.T) {
+	home, fake, _ := heldFlyApp(t)
+	st := stateDir(home)
+	os.WriteFile(filepath.Join(st, "session.json"), []byte("{not json"), 0o600)
+	code, _, errOut := run("off", "--now")
+	if code == 0 || !strings.Contains(errOut, "session record") {
+		t.Errorf("an unreadable record was treated as no session: exit %d\n%s", code, errOut)
+	}
+	if destroyed(fake) {
+		t.Error("the Fly app was deleted on the authority of an unreadable record")
+	}
+	if b, _ := os.ReadFile(filepath.Join(st, "session.json")); string(b) != "{not json" {
+		t.Errorf("the record was overwritten or removed: %q", b)
+	}
+	if code, _, _ := run("up", "1h"); code != 2 {
+		t.Errorf("up started over an unreadable record: exit %d", code)
+	}
+}
+
+// Intent (review: a hold covers delayed deletes): a delete scheduled by an earlier off that has come due is not
+// run by the reaper while a hold is on record, and is run once there is none.
+func TestReaperLeavesAHeldAppWhoseScheduledDeleteCameDue(t *testing.T) {
+	home, fake, app := heldFlyApp(t)
+	st := stateDir(home)
+	os.WriteFile(filepath.Join(st, "fly", "destroy-at"), []byte("1 "+app+"\n"), 0o600)
+	writeSession(st, &session{Pins: map[string]string{"backend": "fly"}, Keep: true})
+	if code, _, errOut := run("_reap"); code != 0 || destroyed(fake) {
+		t.Fatalf("reaper: exit %d destroyed=%v\n%s", code, destroyed(fake), errOut)
+	}
+	if _, err := os.Stat(filepath.Join(st, "fly", "destroy-at")); err != nil {
+		t.Error("the held app's schedule was dropped")
+	}
+	os.Remove(filepath.Join(st, "session.json"))
+	if code, _, errOut := run("_reap"); code != 0 || !destroyed(fake) {
+		t.Fatalf("without a hold the due delete must run: exit %d destroyed=%v\n%s", code, destroyed(fake), errOut)
+	}
+}
+
 // statusStandIn answers the client's status path like a client would and counts every other request, which
 // is what a page fetched through the proxy looks like to it.
 func statusStandIn(t *testing.T) (port string, proxied *atomic.Int64) {

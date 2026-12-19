@@ -595,3 +595,34 @@ func TestUpFailureIsMarkedAcquiredOnlyForAnAppThisCallMade(t *testing.T) {
 		t.Fatalf("a failure before anything was made must not be marked acquired: %v", err)
 	}
 }
+
+// Intent (review: a hold covers delayed deletes): an app whose delete was scheduled earlier and has come due is
+// neither reaped while the caller holds the node, nor deleted by a following up that knows of the hold; both
+// leave the app, and the schedule stays on file. Once the hold is lifted the reaper deletes as before.
+func TestAHeldAppSurvivesAScheduledDeleteThatCameDue(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	ep, _ := r.f.Up(ctx, testKey)
+	r.f.Down(ctx, time.Minute)
+	r.now = r.now.Add(time.Hour)
+	held := true
+	r.f.Held = func() bool { return held }
+	if pend, err := r.f.Reap(ctx); pend || err != nil || len(r.apps()) != 1 {
+		t.Fatalf("a held app was reaped or looped: pending=%v err=%v apps=%v", pend, err, r.apps())
+	}
+	if _, _, ok := r.f.pending(); !ok {
+		t.Error("the held app's schedule was dropped")
+	}
+	r.f.KeepOverdue = true
+	ep2, err := r.f.Up(ctx, testKey)
+	if err != nil || ep2.ID != ep.ID || len(r.apps()) != 1 || r.apps()[0] != ep.ID {
+		t.Fatalf("a held, overdue app was replaced: %+v %v apps=%v", ep2, err, r.apps())
+	}
+	r.f.KeepOverdue = false
+	r.f.Down(ctx, time.Minute)
+	r.now = r.now.Add(time.Hour)
+	held = false
+	if pend, err := r.f.Reap(ctx); pend || err != nil || len(r.apps()) != 0 {
+		t.Errorf("without a hold the due delete must run: pending=%v err=%v apps=%v", pend, err, r.apps())
+	}
+}

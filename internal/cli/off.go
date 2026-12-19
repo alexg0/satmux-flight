@@ -67,7 +67,7 @@ func (a *App) teardown(ctx context.Context, cfg *config.Config, delay time.Durat
 	}
 	// The recorded session is read under the lock, and the backend is rebuilt from it: a session that an
 	// `up` replaced while this waited is the one that gets ended.
-	sess := readSession(cfg.Paths.State)
+	sess, sessErr := readSessionStrict(cfg.Paths.State)
 	degraded := false
 	if fresh, err := a.loadForCleanup(nil); err == nil {
 		cfg, degraded = fresh, a.degraded
@@ -140,6 +140,11 @@ func (a *App) teardown(ctx context.Context, cfg *config.Config, delay time.Durat
 	}
 	// A Fly session ends through the delayed-delete state even when nothing was recorded; any other backend
 	// with no session has nothing of ours to end.
+	if sessErr != nil {
+		// What was started is unknown, so the backend is never asked to end anything; the record stays to be fixed.
+		return true, backend.Errf(backend.ExitBackend, "fix or remove "+sessionPath(cfg.Paths.State)+" and run `satmux-flight off` again",
+			"%s; %s. The node was left alone", sessErr, done)
+	}
 	if sess != nil && sess.Keep {
 		// A failed start that did not confirm making this node left it for review; no teardown ends it.
 		a.say(cfg, "the node was kept: this tool did not confirm making it. %s", a.reviewHint(cfg))
