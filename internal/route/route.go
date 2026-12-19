@@ -113,20 +113,50 @@ func (r *Router) store(s *Saved) error {
 	return os.Rename(tmp, r.SavedPath)
 }
 
-func gitGet() Value {
+// gitGet reads git's http.proxy. `git config --get` exits 1 when the key is simply unset; any other failure
+// means the value is unknown, and routing must not guess "unset" because restore would then delete it.
+func gitGet() (Value, error) {
 	out, err := run("git", "config", "--global", "--get", "http.proxy")
 	if err != nil {
-		return Value{}
+		var ee *exec.ExitError
+		if errors.As(err, &ee) && ee.ExitCode() == 1 {
+			return Value{}, nil
+		}
+		return Value{}, fmt.Errorf("cannot read git's http.proxy: %w", err)
 	}
-	return Value{Set: true, Value: strings.TrimSpace(out)}
+	return Value{Set: true, Value: strings.TrimSpace(out)}, nil
 }
 
-func ghGet() Value {
+func ghGet() (Value, error) {
 	out, err := run("gh", "config", "get", "http_unix_socket")
-	if v := strings.TrimSpace(out); err == nil && v != "" {
-		return Value{Set: true, Value: v}
+	if err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) && ee.ExitCode() == 1 && strings.TrimSpace(out) == "" {
+			return Value{}, nil
+		}
+		return Value{}, fmt.Errorf("cannot read gh's http_unix_socket: %w", err)
 	}
-	return Value{}
+	if v := strings.TrimSpace(out); v != "" {
+		return Value{Set: true, Value: v}, nil
+	}
+	return Value{}, nil
+}
+
+// authenticated reports whether a service has a proxy with a password. networksetup cannot read the password
+// back, so such a proxy cannot be restored exactly and must not be overwritten.
+func authenticated(service string) (bool, error) {
+	for _, kind := range []string{"webproxy", "securewebproxy", "socksfirewallproxy"} {
+		out, err := run("networksetup", "-get"+kind, service)
+		if err != nil {
+			return false, err
+		}
+		for _, l := range strings.Split(out, "\n") {
+			if k, v, ok := strings.Cut(l, ":"); ok && strings.TrimSpace(k) == "Authenticated Proxy Enabled" && strings.TrimSpace(v) == "1" {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 func launchdVars() []string {
@@ -148,6 +178,11 @@ func (r *Router) Enable(o Options, t Target) error {
 				return err
 			}
 			for _, s := range svcs {
+				if auth, err := authenticated(s); err != nil {
+					return err
+				} else if auth {
+					return fmt.Errorf("the proxy on %q uses a password, which cannot be saved and restored; nothing was changed. Use --no-route or --env, or remove that service's proxy password first", s)
+				}
 				snap, err := sysproxy.Snapshot(s)
 				if err != nil {
 					return err //nolint:wrapcheck // descriptive
@@ -156,19 +191,28 @@ func (r *Router) Enable(o Options, t Target) error {
 			}
 		}
 		if o.Git {
-			v := gitGet()
+			v, err := gitGet()
+			if err != nil {
+				return err
+			}
 			saved.Git = &v
 		}
 		if o.Gh && haveTool("gh") {
-			v := ghGet()
+			v, err := ghGet()
+			if err != nil {
+				return err
+			}
 			saved.Gh = &v
 		}
 		if o.Launchd {
 			saved.Launchd = map[string]Value{}
 			for _, k := range launchdVars() {
 				out, err := run("launchctl", "getenv", k)
+				if err != nil {
+					return fmt.Errorf("cannot read launchd's %s: %w", k, err)
+				}
 				v := strings.TrimSpace(out)
-				saved.Launchd[k] = Value{Set: err == nil && v != "", Value: v}
+				saved.Launchd[k] = Value{Set: v != "", Value: v}
 			}
 		}
 		if err := r.store(saved); err != nil {
@@ -224,7 +268,9 @@ func restoreService(s sysproxy.Settings) error {
 		if k.p.Host != "" {
 			continue
 		}
-		_, _ = run("networksetup", "-set"+k.kind, s.Service, "", "0")
+		if _, err := run("networksetup", "-set"+k.kind, s.Service, "", "0"); err != nil {
+			return err
+		}
 		state := "off"
 		if k.p.Enabled {
 			state = "on"
@@ -257,7 +303,9 @@ func (r *Router) Restore() error {
 	if saved.Git != nil {
 		if saved.Git.Set {
 			_, err = run("git", "config", "--global", "http.proxy", saved.Git.Value)
-		} else if cur := gitGet(); cur.Set {
+		} else if cur, gerr := gitGet(); gerr != nil {
+			err = gerr
+		} else if cur.Set {
 			_, err = run("git", "config", "--global", "--unset", "http.proxy")
 		}
 		if err != nil {
@@ -287,9 +335,23 @@ func (r *Router) Restore() error {
 	return os.Remove(r.SavedPath)
 }
 
-// LocalProxies lists network services whose proxy points at this machine, whether or not satmux-flight put
-// it there: the cause of "everything is down" when the client is not running.
-func LocalProxies() ([]string, error) {
+// ours reports whether a proxy points at one of the ports satmux-flight's client listens on. A loopback
+// proxy on any other port belongs to something else (a corporate agent, a debugging proxy) and is never touched.
+func ours(p sysproxy.Proxy, ports []int) bool {
+	if !p.Enabled || (p.Host != "127.0.0.1" && p.Host != "localhost") {
+		return false
+	}
+	for _, q := range ports {
+		if p.Port == q {
+			return true
+		}
+	}
+	return false
+}
+
+// LocalProxies lists network services whose proxy points at one of ports on this machine, whether or not
+// satmux-flight put it there: the cause of "everything is down" when the client is not running.
+func LocalProxies(ports []int) ([]string, error) {
 	svcs, err := Services()
 	if err != nil {
 		return nil, err
@@ -304,7 +366,7 @@ func LocalProxies() ([]string, error) {
 			kind string
 			p    sysproxy.Proxy
 		}{{"http", snap.Web}, {"https", snap.Secure}, {"socks", snap.SOCKS}} {
-			if p.p.Enabled && (p.p.Host == "127.0.0.1" || p.p.Host == "localhost") {
+			if ours(p.p, ports) {
 				out = append(out, fmt.Sprintf("%s %s %s:%d", s, p.kind, p.p.Host, p.p.Port))
 			}
 		}
@@ -312,10 +374,10 @@ func LocalProxies() ([]string, error) {
 	return out, nil
 }
 
-// ClearStale switches off every proxy that points at this machine on the enabled services, for the case
-// where satmux-flight's saved settings are gone but a proxy still points at a client that is not running.
-// It leaves proxies that point anywhere else alone.
-func ClearStale() (int, error) {
+// ClearStale switches off every proxy that points at one of ports on this machine, for the case where
+// satmux-flight's saved settings are gone but a proxy still points at a client that is not running. The
+// caller must have checked that no client answers. It leaves proxies that point anywhere else alone.
+func ClearStale(ports []int) (int, error) {
 	svcs, err := Services()
 	if err != nil {
 		return 0, err
@@ -332,7 +394,7 @@ func ClearStale() (int, error) {
 			kind string
 			p    sysproxy.Proxy
 		}{{"webproxy", snap.Web}, {"securewebproxy", snap.Secure}, {"socksfirewallproxy", snap.SOCKS}} {
-			if k.p.Enabled && (k.p.Host == "127.0.0.1" || k.p.Host == "localhost") {
+			if ours(k.p, ports) {
 				if _, err := run("networksetup", "-set"+k.kind+"state", s, "off"); err != nil {
 					errs = append(errs, err)
 					continue

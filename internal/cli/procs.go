@@ -30,13 +30,91 @@ func readPID(path string) int {
 	return n
 }
 
-func pidAlive(pid int) bool { return pid > 0 && syscall.Kill(pid, 0) == nil }
+// pidAlive is true for a running process. A zombie (dead, but not yet collected by its parent) answers
+// signal 0 and must not count as running.
+func pidAlive(pid int) bool {
+	if pid <= 0 || syscall.Kill(pid, 0) != nil {
+		return false
+	}
+	out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "stat=").Output()
+	return err == nil && !strings.HasPrefix(strings.TrimSpace(string(out)), "Z")
+}
 
+// pidIs is true only for a live process whose command line holds marker. A pid file can outlive its process,
+// and the number may since belong to an unrelated program that must never be signaled or trusted.
+func pidIs(pid int, marker string) bool {
+	if !pidAlive(pid) {
+		return false
+	}
+	out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "command=").Output()
+	return err == nil && strings.Contains(string(out), marker)
+}
+
+// daemonPID is the supervisor's pid, or 0 when none is running.
 func daemonPID(cfg *config.Config) int {
-	if p := readPID(stPath(cfg, "client.pid")); pidAlive(p) {
+	if p := readPID(stPath(cfg, "client.pid")); pidIs(p, "_daemon") {
 		return p
 	}
 	return 0
+}
+
+// session is what `up` started, kept so `off`, `status` and the supervisor act on the target that was really
+// used, whatever the config or flags say later.
+type session struct {
+	Pins   map[string]string `json:"pins"`
+	Addr   string            `json:"addr,omitempty"`
+	ID     string            `json:"id,omitempty"`
+	Routed bool              `json:"routed"` // `up` was allowed to change this Mac's settings
+}
+
+// pinKeys are the settings that decide which node a session lives on and how its client listens.
+var pinKeys = []string{"backend", "port", "ssh.host", "ssh.dir", "ssh.binary", "manual.host", "manual.port",
+	"fly.org", "fly.image", "fly.memory_mb", "http_port", "socks_port", "carriers"}
+
+// targetKeys are the pins that name the node itself; two sessions with different values here are different nodes.
+var targetKeys = []string{"backend", "port", "ssh.host", "ssh.dir", "manual.host", "manual.port"}
+
+func sessionPath(state string) string { return filepath.Join(state, "session.json") }
+
+func readSession(state string) *session {
+	b, err := os.ReadFile(sessionPath(state))
+	if err != nil {
+		return nil
+	}
+	var s session
+	if json.Unmarshal(b, &s) != nil || s.Pins == nil {
+		return nil
+	}
+	return &s
+}
+
+func writeSession(state string, s *session) error {
+	if err := os.MkdirAll(state, 0o700); err != nil {
+		return err
+	}
+	b, _ := json.MarshalIndent(s, "", "  ")
+	tmp := sessionPath(state) + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, sessionPath(state))
+}
+
+func pinsOf(cfg *config.Config) map[string]string {
+	m := map[string]string{}
+	for _, k := range pinKeys {
+		m[k] = cfg.Get(k)
+	}
+	return m
+}
+
+func sameTarget(a, b map[string]string) bool {
+	for _, k := range targetKeys {
+		if a[k] != b[k] {
+			return false
+		}
+	}
+	return true
 }
 
 // lockState takes the state folder's lock, so up, off and the deadline watcher never interleave.
@@ -74,7 +152,9 @@ func (a *App) spawn(cfg *config.Config, logName string, args ...string) (int, er
 		return 0, err
 	}
 	pid := cmd.Process.Pid
-	_ = cmd.Process.Release()
+	// Collect the child's exit if it dies while this process is still running (a failed `up` stops it before
+	// returning); otherwise it would linger as a zombie that still answers signal 0.
+	go func() { _ = cmd.Wait() }()
 	return pid, nil
 }
 
@@ -91,7 +171,7 @@ func (a *App) globalArgs() []string {
 
 // spawnReaper starts the delayed-delete process unless one is already running.
 func (a *App) spawnReaper(cfg *config.Config) error {
-	if pidAlive(readPID(stPath(cfg, "reaper.pid"))) {
+	if pidIs(readPID(stPath(cfg, "reaper.pid")), "_reap") {
 		return nil
 	}
 	pid, err := a.spawn(cfg, "events.log", "_reap")
@@ -101,12 +181,13 @@ func (a *App) spawnReaper(cfg *config.Config) error {
 	return os.WriteFile(stPath(cfg, "reaper.pid"), []byte(strconv.Itoa(pid)+"\n"), 0o600)
 }
 
-// stopDaemon asks the supervisor to stop (it stops the client too) and waits up to 5 s.
-func stopDaemon(cfg *config.Config) {
+// stopDaemon asks the supervisor to stop (it stops the client too) and waits up to 5 s, then kills it. It
+// reports a supervisor that is still running afterwards, so `off` never claims a stop that failed.
+func stopDaemon(cfg *config.Config) error {
 	pid := daemonPID(cfg)
 	if pid == 0 {
 		_ = os.Remove(stPath(cfg, "client.pid"))
-		return
+		return nil
 	}
 	_ = syscall.Kill(pid, syscall.SIGTERM)
 	for i := 0; i < 25 && pidAlive(pid); i++ {
@@ -114,16 +195,21 @@ func stopDaemon(cfg *config.Config) {
 	}
 	if pidAlive(pid) {
 		_ = syscall.Kill(pid, syscall.SIGKILL)
+		time.Sleep(500 * time.Millisecond)
+	}
+	if pidAlive(pid) {
+		return fmt.Errorf("process %d did not stop", pid)
 	}
 	_ = os.Remove(stPath(cfg, "client.pid"))
+	return nil
 }
 
 func httpAddr(cfg *config.Config) string  { return fmt.Sprintf("127.0.0.1:%d", cfg.Int("http_port")) }
 func socksAddr(cfg *config.Config) string { return fmt.Sprintf("127.0.0.1:%d", cfg.Int("socks_port")) }
 
-// ghSock lives under /tmp, not the state folder: a unix socket path is limited to about 100 bytes, which a
+// ghSockPath lives under /tmp, not the state folder: a unix socket path is limited to about 100 bytes, which a
 // long home folder name exceeds.
-func ghSock(*config.Config) string {
+func ghSockPath() string {
 	return filepath.Join("/tmp", fmt.Sprintf("satmux-flight-%d", os.Getuid()), "gh.sock")
 }
 

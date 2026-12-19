@@ -18,12 +18,14 @@ case "$1 $2" in
   "apps list")
     if [ -n "${FAKE_APPS_FAIL:-}" ]; then echo 'Error: dial tcp: lookup api.fly.io: no such host' >&2; exit 1; fi
     printf '['; sep=""; while read -r n; do [ -n "$n" ] && { printf '%s{"Name":"%s"}' "$sep" "$n"; sep=","; }; done <"$D/apps"; printf ']\n' ;;
-  "apps create") echo "$3" >>"$D/apps" ;;
+  "apps create") echo "$3" >>"$D/apps"; if [ -n "${FAKE_CREATE_AMBIG:-}" ]; then echo "Error: context deadline exceeded" >&2; exit 1; fi ;;
   "apps destroy") grep -vx "$3" "$D/apps" >"$D/apps.new"; mv "$D/apps.new" "$D/apps"; rm -f "$D/machines-$3" "$D/ips-$3" ;;
   "secrets import") cat >"$D/secrets-$app" ;;
   "ips allocate-v4") echo "203.0.113.$((RANDOM % 200 + 1))" >"$D/ips-$app" ;;
   "ips list") if [ -s "$D/ips-$app" ]; then echo "[{\"Type\":\"v4\",\"Address\":\"$(cat "$D/ips-$app")\"},{\"Type\":\"v6\",\"Address\":\"2001:db8::1\"}]"; else echo '[]'; fi ;;
   "machine list") if [ -s "$D/machines-$app" ]; then echo "[{\"id\":\"m1\",\"state\":\"$(cat "$D/machines-$app")\"}]"; else echo '[]'; fi ;;
-  "platform regions") echo '[{"Code":"iad","Deprecated":false},{"Code":"sjc","Deprecated":false},{"Code":"lhr","Deprecated":false},{"Code":"fra","Deprecated":true},{"Code":"sin","Deprecated":false},{"Code":"nrt","Deprecated":false}]' ;;
+  "platform regions")
+    if [ -n "${FAKE_REGIONS:-}" ]; then printf '['; sep=""; for c in $FAKE_REGIONS; do printf '%s{"Code":"%s","Deprecated":false}' "$sep" "$c"; sep=","; done; printf ']\n'; exit 0; fi
+    echo '[{"Code":"iad","Deprecated":false},{"Code":"sjc","Deprecated":false},{"Code":"lhr","Deprecated":false},{"Code":"fra","Deprecated":true},{"Code":"sin","Deprecated":false},{"Code":"nrt","Deprecated":false}]' ;;
   *) case "$1" in deploy) echo stopped >"$D/machines-$app" ;; *) echo "fakefly: unhandled $*" >&2; exit 9 ;; esac ;;
 esac

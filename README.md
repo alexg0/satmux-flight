@@ -25,11 +25,12 @@ It does:
 
 It does not:
 
-- log in to Fly for you (it prints the command; you type it);
+- log in to Fly without your say-so: with no terminal it prints the login command and exits; in a terminal it offers to
+  run `fly auth login` and runs it only if you answer yes;
 - hide your traffic from the relay or from Fly. The relay sees what a VPN provider would see; see [Privacy](#privacy);
 - speed up streaming video or large downloads. A satellite link limits those, not the relay;
 - run on Windows (v0.1: macOS and Linux). On Linux it starts the client and prints `export` lines; it does not change
-  system settings.
+  system settings. On a Mac, `up --env` does the same without touching settings.
 
 ## Measured gains
 
@@ -55,10 +56,10 @@ You need a [Fly.io](https://fly.io) account with a payment method, and `flyctl` 
 | Homebrew | `brew install alexg0/tap/satmux-flight` | Homebrew (installs `flyctl` too) |
 | npm | `npm i -g satmux-flight`, or try it with `npx satmux-flight doctor` | Node |
 | curl | `curl -fsSL https://raw.githubusercontent.com/alexg0/satmux-flight/main/install.sh \| sh` | nothing |
-| Go | `go install github.com/alexg0/satmux-flight/cmd/satmux-flight@latest` | Go 1.26 |
 
 Install before you board. `npx` checks the npm registry every time it runs, and cabin Wi-Fi is the wrong place for that.
-The brew, npm and curl channels start working with the first tagged release.
+Each channel is published as its own release step, so a channel works only once it has been published; the README does
+not promise one until then.
 
 ### The `satmux` alias
 
@@ -91,11 +92,18 @@ warn  Tailscale: on: UDP VPNs slow the relay; pause it in flight
 0 problems, 1 warning
 ```
 
-Each problem comes with the fix. `--json` is for scripts and agents, `--report` prints a copy with IP addresses, app
-names, emails, keys and your home folder name removed, for pasting into an issue, `--offline` skips every network check,
+Each problem comes with the fix. `--json` is for scripts and agents, `--report` prints a copy (also with `--json`) with IP
+addresses, app names, emails, keys and your home folder name removed and the raw output of backends left out, for pasting
+into an issue, `--offline` skips every network check, including `--fetch`,
 `--fix` offers each safe fix and asks before running it, and `--fetch` also fetches a page through a running client.
 
-Log in to Fly once, on the ground: `fly auth login`. `FLY_API_TOKEN` works too, for scripts.
+Log in to Fly once, on the ground: `fly auth login`. `FLY_API_TOKEN` works too, for scripts. If you run `up` in a
+terminal while logged out, it offers to run that command for you; any other answer than yes exits with code 3.
+
+On macOS, changing the system proxies uses `networksetup`, which can ask for your password or Touch ID on a managed or
+locked-down Mac. If it cannot change them, or you would rather not, use `satmux-flight up --env` (it starts the client
+and prints `HTTPS_PROXY` export lines for the shell) or `--no-route`. A network service whose proxy has a password
+cannot be saved and restored exactly, so `up` refuses to route that Mac and says which service; use `--env` there.
 
 ## In the air
 
@@ -109,8 +117,8 @@ satmux-flight up 90m       # or any length: 90m, 3h, 2h30m, 45s
 1. check the Fly login (`fly auth whoami`; it never logs in for you);
 2. find the relay node, or create it (about 20 s to a minute);
 3. start the client with 4 carriers (parallel connections) to the relay;
-4. fetch `example.com` through it, up to three times;
-5. only then change the Mac's settings, saving the old ones first;
+4. fetch `example.com` through it, up to three times, and require a successful answer;
+5. only then change the Mac's settings, saving the old ones first (the `gh` socket is started only when routing `gh`);
 6. arm the auto-off.
 
 Join the Wi-Fi and pass its sign-in page first. Running `up` again in the air reuses the node and cancels a pending
@@ -121,9 +129,12 @@ satmux-flight off          # restore settings, stop the client, delete the node 
 satmux-flight off 0        # ... or delete it now
 ```
 
-`off` restores the Mac's settings before it stops the client, so the Mac is never pointed at a dead proxy. The 30
+`off` ends the session that `up` started, on the same backend, even if you changed the config or flags since. It restores
+the Mac's settings before it stops the client, so the Mac is never pointed at a dead proxy; if the node cannot be ended
+it says so, keeps what it needs, and running `off` again retries. The 30
 minute delay lets you run `up` again without making a new node. If the laptop sleeps through the delete, the next `up`
-or `nodes --delete` removes the old node.
+or `nodes --delete` removes the old node. If an `up` fails after it made a node, it deletes that node again before
+exiting; if it cannot, `off` finishes the job.
 
 ## Commands
 
@@ -134,7 +145,7 @@ or `nodes --delete` removes the old node.
 | `status [--json]` | Client carriers, node state, proxies, auto-off time. |
 | `doctor` | Checks and fixes, as above. |
 | `config [show\|init\|set\|unset\|path\|edit\|key]` | See below. |
-| `nodes [--delete]` | List satmux nodes on your Fly account; delete every leftover after asking. |
+| `nodes [--delete]` | List satmux nodes on your Fly account; `--delete` shows the leftovers and deletes exactly those you confirm. |
 | `bench` | Time a few URLs directly and through the client. |
 | `--version` | Print the version. |
 
@@ -152,7 +163,9 @@ satmux-flight config show                  # every value, and whether it came fr
 satmux-flight config unset fly.region
 ```
 
-`up`, `doctor`, `status` and the installers never write it. The file is `~/.config/satmux-flight/config.toml`
+`up`, `doctor`, `status`, `config edit` and the installers never create or change it; `config edit` opens a file that
+already exists. `config set` and `config unset` change only the one key and leave the rest of the file, comments
+included, as it was. The file is `~/.config/satmux-flight/config.toml`
 (`XDG_CONFIG_HOME` and `SATMUX_FLIGHT_CONFIG` are honored). A flag beats a `SATMUX_*` variable (`fly.region` is
 `SATMUX_FLY_REGION`), which beats the file, which beats the default.
 
@@ -203,7 +216,9 @@ Every backend answers five verbs: `check`, `up` (prints `ENDPOINT <host> <port> 
 - **plugins**: any executable named `satmux-flight-backend-<name>` on your PATH, selected with `backend = "<name>"`. It is
   run as `satmux-flight-backend-<name> <verb>`; `up` receives the key on stdin and must print a last line
   `ENDPOINT <host> <port> <id>`; `down` receives a delay such as `1800s`. Exit `3` means the user must log in, `4` means
-  unreachable, anything else is a failure; stderr is shown to the user.
+  unreachable, `2` a usage problem, `5` a failure, `6` the client did not connect; any other exit means failure (`5`).
+  stderr is shown to the user, with the relay key removed from it. `up` is accepted only when the last line has all of
+  host, port and id.
 
 The relay itself is this same binary: `satmux-flight relay --listen :8443` with the key in `SATMUX_FLIGHT_KEY`. On Fly it
 runs from an image built from the same release; set `fly.image = "build"` and `SATMUX_FLIGHT_LINUX_BINARY` to build one
@@ -228,7 +243,7 @@ Start with `satmux-flight doctor`. Common cases:
 | --- | --- |
 | Exit 3, "not logged in" or "rejected" | Run `fly auth login` yourself, then `up` again. |
 | Exit 4, "Fly is unreachable" | Often a stale proxy pointing at a client that is not running: `satmux-flight off`. Or the Wi-Fi sign-in page has not been passed: open `http://captive.apple.com`. |
-| Pages fail after the client crashed | `satmux-flight off` restores your settings, and switches off any proxy still pointing at this Mac. |
+| Pages fail after the client crashed | `satmux-flight off` restores your settings. If the saved settings are gone, it switches off a proxy still pointing at this tool's own client ports (8118 and 1080 by default), and never any other proxy. |
 | Exit 6 | The client could not reach the relay, or the test fetch failed. Check `~/.local/state/satmux-flight/client.log`. UDP VPNs such as Tailscale slow it; pause them. |
 | An old node on your Fly account | `satmux-flight nodes --delete`. |
 

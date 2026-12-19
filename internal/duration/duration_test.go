@@ -20,7 +20,7 @@ func TestParse(t *testing.T) {
 		{"30", false, 30 * time.Minute},
 		{" 5h ", false, 5 * time.Hour},
 		{"0", true, 0},
-		{"0m", true, 0},
+		{"0m", true, 0}, {"720h", false, 720 * time.Hour},
 	}
 	for _, c := range ok {
 		got, err := Parse(c.in, c.allowZero)
@@ -34,6 +34,7 @@ func TestParse(t *testing.T) {
 	}{
 		{"", false}, {"0", false}, {"0h", false}, {"-5m", true}, {"1h-5m", true}, {"5x", true},
 		{"m", true}, {"1.5h", true}, {"30m2h", true}, {"99999999999", true},
+		{"4000000000h", true}, {"4000000000", true}, {"721h", true}, {"719h120m", true}, // past 30 days, or large enough to overflow
 	}
 	for _, c := range bad {
 		if got, err := Parse(c.in, c.allowZero); err == nil {

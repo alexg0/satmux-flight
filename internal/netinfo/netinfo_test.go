@@ -1,6 +1,9 @@
 package netinfo
 
-import "testing"
+import (
+	"context"
+	"testing"
+)
 
 // Intent (spec): region auto picks the provisionable region nearest the current internet exit.
 func TestNearest(t *testing.T) {
@@ -21,5 +24,13 @@ func TestNearest(t *testing.T) {
 		if got := Nearest(Provisionable, c.lat, c.lon).Code; got != c.want {
 			t.Errorf("%s: %s, want %s", c.name, got, c.want)
 		}
+	}
+}
+
+// Intent: a malformed lookup URL is an error, not a crash.
+func TestLookupBadURLIsAnError(t *testing.T) {
+	t.Setenv("SATMUX_FLIGHT_IPINFO_URL", "http://bad host/\x7f")
+	if _, err := Lookup(context.Background()); err == nil {
+		t.Error("a malformed URL was accepted")
 	}
 }

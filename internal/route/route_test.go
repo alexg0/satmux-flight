@@ -167,15 +167,17 @@ func TestOptionsAreHonored(t *testing.T) {
 	r.Restore()
 }
 
+var ports = []int{8118, 1080}
+
 func TestLocalProxiesFlagsStaleProxy(t *testing.T) {
 	e := newEnv(t)
 	e.services("Wi-Fi", "Tailscale")
-	if l, _ := LocalProxies(); len(l) != 0 {
+	if l, _ := LocalProxies(ports); len(l) != 0 {
 		t.Errorf("clean Mac reported %v", l)
 	}
 	e.ns1("-setwebproxy", "Wi-Fi", "127.0.0.1", "8118")
 	e.ns1("-setwebproxystate", "Wi-Fi", "on")
-	l, _ := LocalProxies()
+	l, _ := LocalProxies(ports)
 	if len(l) != 1 || !strings.Contains(l[0], "Wi-Fi http 127.0.0.1:8118") {
 		t.Errorf("stale proxy not flagged: %v", l)
 	}
@@ -188,7 +190,7 @@ func TestClearStaleOnlyLocalProxies(t *testing.T) {
 	e.services("Wi-Fi", "Ethernet")
 	e.ns1("-setwebproxy", "Wi-Fi", "127.0.0.1", "8118")
 	e.ns1("-setsecurewebproxy", "Ethernet", "corp-proxy.example", "3128")
-	n, err := ClearStale()
+	n, err := ClearStale(ports)
 	if err != nil || n != 1 {
 		t.Fatalf("cleared %d, %v", n, err)
 	}
@@ -197,5 +199,60 @@ func TestClearStaleOnlyLocalProxies(t *testing.T) {
 	}
 	if got := e.ns1("-getsecurewebproxy", "Ethernet"); !strings.Contains(got, "Enabled: Yes") {
 		t.Errorf("a proxy pointing elsewhere was switched off: %s", got)
+	}
+}
+
+// Intent: off must restore the originals exactly, so a loopback proxy that belongs to something else
+// (here a debugging proxy on 9000) is never switched off.
+func TestClearStaleLeavesOtherLoopbackProxies(t *testing.T) {
+	e := newEnv(t)
+	e.services("Wi-Fi")
+	e.ns1("-setwebproxy", "Wi-Fi", "127.0.0.1", "9000")
+	n, err := ClearStale(ports)
+	if err != nil || n != 0 {
+		t.Fatalf("cleared %d, %v", n, err)
+	}
+	if got := e.ns1("-getwebproxy", "Wi-Fi"); !strings.Contains(got, "Enabled: Yes") {
+		t.Errorf("an unrelated loopback proxy was switched off: %s", got)
+	}
+	if l, _ := LocalProxies(ports); len(l) != 0 {
+		t.Errorf("unrelated proxy reported as ours: %v", l)
+	}
+}
+
+// Intent: a proxy with a password cannot be restored exactly, so routing refuses before changing anything.
+func TestEnableRefusesAuthenticatedProxy(t *testing.T) {
+	e := newEnv(t)
+	e.services("Wi-Fi")
+	if err := os.WriteFile(filepath.Join(e.ns, "Wi_Fi.auth"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := &Router{SavedPath: e.saved}
+	err := r.Enable(Options{System: true}, target)
+	if err == nil || !strings.Contains(err.Error(), "password") {
+		t.Fatalf("want a refusal naming the password, got %v", err)
+	}
+	if r.Active() {
+		t.Errorf("saved settings were written for a refused change")
+	}
+	if got := e.ns1("-getwebproxy", "Wi-Fi"); !strings.Contains(got, "Enabled: No") {
+		t.Errorf("proxy changed despite refusal: %s", got)
+	}
+}
+
+// Intent: when git's current proxy cannot be read, routing must not assume "unset" (restore would then
+// delete the user's value); it refuses and saves nothing.
+func TestEnableRefusesWhenGitSettingUnreadable(t *testing.T) {
+	e := newEnv(t)
+	e.services("Wi-Fi")
+	bad := filepath.Join(t.TempDir(), "gitconfig")
+	os.WriteFile(bad, []byte("[http\n"), 0o600) // malformed: git exits 128, not 1
+	t.Setenv("GIT_CONFIG_GLOBAL", bad)
+	r := &Router{SavedPath: e.saved}
+	if err := r.Enable(Options{System: true, Git: true}, target); err == nil || !strings.Contains(err.Error(), "http.proxy") {
+		t.Fatalf("want a refusal about http.proxy, got %v", err)
+	}
+	if r.Active() {
+		t.Errorf("saved settings written for a refused change")
 	}
 }

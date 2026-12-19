@@ -29,7 +29,7 @@ type statusOut struct {
 
 // Run prints status. It exits 0 whatever it finds: a missing client is a fact to report, not a failure.
 func (s *StatusCmd) Run(a *App) error {
-	cfg, err := a.load(nil)
+	cfg, err := a.loadActive(nil)
 	if err != nil {
 		return err
 	}
@@ -51,7 +51,7 @@ func (s *StatusCmd) Run(a *App) error {
 		}
 	}
 	o.RoutingOn = router(cfg, a).Active()
-	o.LocalProxy, _ = route.LocalProxies()
+	o.LocalProxy, _ = route.LocalProxies(proxyPorts(cfg))
 	if dl := readInt(stPath(cfg, "deadline")); dl > 0 {
 		left := time.Until(time.Unix(dl, 0))
 		o.AutoOff = fmt.Sprintf("%s (%s left)", time.Unix(dl, 0).Format("2006-01-02 15:04 MST"), left.Round(time.Second))

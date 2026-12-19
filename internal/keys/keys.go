@@ -5,8 +5,10 @@
 package keys
 
 import (
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -130,4 +132,10 @@ func (k *Key) Materialize(dir string) error {
 		}
 	}
 	return nil
+}
+
+// Fingerprint names this key in logs and session records without revealing it.
+func (k *Key) Fingerprint() string {
+	h := sha256.Sum256([]byte(k.Encode()))
+	return hex.EncodeToString(h[:6])
 }

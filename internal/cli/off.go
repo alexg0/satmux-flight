@@ -25,7 +25,7 @@ func (o *OffCmd) Run(a *App) error {
 	if o.Delay != "" {
 		extra["delete_after"] = o.Delay
 	}
-	cfg, err := a.load(extra)
+	cfg, err := a.loadActive(extra)
 	if err != nil {
 		return err
 	}
@@ -36,43 +36,68 @@ func (o *OffCmd) Run(a *App) error {
 	if o.Now {
 		delay = 0
 	}
-	be, err := a.buildBackend(cfg)
-	if err != nil {
-		return err
-	}
-	return a.doOff(context.Background(), cfg, be, delay, "manual", true)
+	_, err = a.teardown(context.Background(), cfg, delay, "manual", func() error { return stopDaemon(cfg) }, nil)
+	return err
 }
 
-// doOff is shared by `off` and the auto-off deadline. The order matters: the Mac's settings come back
-// before the client stops, so the Mac is never left pointing at a dead proxy.
-func (a *App) doOff(ctx context.Context, cfg *config.Config, be backend.Backend, delay time.Duration, reason string, stopSelf bool) error {
+// teardown is the one shutdown sequence, shared by `off` and the supervisor's auto-off. It holds the state
+// lock throughout and every step is safe to repeat, so a failure part-way is finished by running it again:
+//
+//  1. restore this Mac's settings, so it is never left pointing at a client that is about to stop;
+//  2. stop the client;
+//  3. end the node. This step uses the backend recorded in the session, and a backend that cannot be built
+//     or reached never blocks steps 1 and 2.
+//
+// Session files are removed only after step 3 succeeds. guard, when set, is checked after the lock is held:
+// it returns false if the shutdown is no longer wanted (an `up` renewed the session while this waited).
+// ran reports whether a shutdown happened.
+func (a *App) teardown(ctx context.Context, cfg *config.Config, delay time.Duration, reason string, stopClient func() error, guard func() bool) (ran bool, err error) {
 	unlock, err := lockState(cfg)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer unlock()
+	if guard != nil && !guard() {
+		return false, nil
+	}
+	sess := readSession(cfg.Paths.State)
 	r := router(cfg, a)
+	hadSaved := r.Active()
 	if err := r.Restore(); err != nil {
-		return backend.Errf(backend.ExitBackend, "the client was left running so the Mac keeps working; fix the error and run off again",
+		return true, backend.Errf(backend.ExitBackend, "the client was left running so the Mac keeps working; fix the error and run off again",
 			"could not restore this Mac's settings: %v", err)
 	}
-	if stopSelf {
-		stopDaemon(cfg)
+	if err := stopClient(); err != nil {
+		return true, backend.Errf(backend.ExitBackend, "run `satmux-flight off` again", "could not stop the client: %v", err)
 	}
-	if runtime.GOOS == "darwin" && (!stopSelf || daemonPID(cfg) == 0) {
-		if l, _ := route.LocalProxies(); len(l) > 0 {
-			if n, err := route.ClearStale(); err == nil && n > 0 {
-				a.say(cfg, "switched off %d stale proxy settings that pointed at this Mac", n)
+	// Recovery from a lost saved-settings file: only when this tool routed the Mac (not --no-route or --env),
+	// no client answers, and only proxies on this tool's own ports, which are what a dead client leaves behind.
+	if runtime.GOOS == "darwin" && !hadSaved && (sess == nil || sess.Routed) && daemonPID(cfg) == 0 {
+		if _, err := fetchStatus(cfg); err != nil {
+			if n, err := route.ClearStale(proxyPorts(cfg)); err == nil && n > 0 {
+				a.say(cfg, "switched off %d stale proxy settings that pointed at this tool's client", n)
 			}
 		}
 	}
-	_ = os.Remove(stPath(cfg, "deadline"))
-	_ = os.Remove(stPath(cfg, "client.endpoint"))
 	a.say(cfg, "satmux OFF (%s): this Mac's settings restored, client stopped", reason)
-	msg, err := be.Down(ctx, delay)
-	if err != nil {
-		return fmt.Errorf("could not schedule the node's delete: %w", err)
+
+	// A Fly session ends through the delayed-delete state even when nothing was recorded; any other backend
+	// with no session has nothing of ours to end.
+	if sess != nil || cfg.Get("backend") == "fly" {
+		be, err := a.buildBackend(cfg)
+		if err != nil {
+			return true, fmt.Errorf("could not end the node (the Mac is back to normal): %w", err)
+		}
+		msg, err := be.Down(ctx, delay)
+		if err != nil {
+			return true, fmt.Errorf("could not end the node (the Mac is back to normal; run `satmux-flight off` again): %w", err)
+		}
+		a.say(cfg, "%s", msg)
 	}
-	a.say(cfg, "%s", msg)
-	return nil
+	for _, n := range []string{"deadline", "client.endpoint", "endpoint", "session.json"} {
+		_ = os.Remove(stPath(cfg, n))
+	}
+	return true, nil
 }
+
+func proxyPorts(cfg *config.Config) []int { return []int{cfg.Int("http_port"), cfg.Int("socks_port")} }

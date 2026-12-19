@@ -155,3 +155,62 @@ func TestPaths(t *testing.T) {
 		t.Errorf("%+v", p)
 	}
 }
+
+// Intent: setting one key must not damage the file's other content (comments, other keys, other tables), and
+// whatever it writes must be valid TOML that reads back as typed.
+func TestSetPreservesTheRestAndWritesValidTOML(t *testing.T) {
+	p, e := scratch(t)
+	original := "# my notes stay\nbackend = \"ssh\"\nport = 9000 # custom\n\n[ssh]\nhost = \"me@vps\"\n\n[route]\ngit = false\n"
+	os.MkdirAll(filepath.Dir(p.Config), 0o700)
+	os.WriteFile(p.Config, []byte(original), 0o600)
+
+	if err := Set(p.Config, "fly.region", "lhr"); err != nil { // new table
+		t.Fatal(err)
+	}
+	if err := Set(p.Config, "ssh.dir", `we"ird\dir`); err != nil { // quoting, existing table
+		t.Fatal(err)
+	}
+	if err := Set(p.Config, "carriers", "+08"); err != nil { // integer spelling is normalized
+		t.Fatal(err)
+	}
+	if err := Set(p.Config, "port", "9100"); err != nil { // replace an existing line in place
+		t.Fatal(err)
+	}
+	text, _ := os.ReadFile(p.Config)
+	for _, keep := range []string{"# my notes stay", `backend = "ssh"`, `host = "me@vps"`, "git = false"} {
+		if !strings.Contains(string(text), keep) {
+			t.Errorf("%q was lost:\n%s", keep, text)
+		}
+	}
+	c, err := Load(p, env(e), nil)
+	if err != nil {
+		t.Fatalf("the edited file does not load: %v\n%s", err, text)
+	}
+	for k, want := range map[string]string{"fly.region": "lhr", "ssh.dir": `we"ird\dir`, "carriers": "8", "port": "9100", "ssh.host": "me@vps", "route.git": "false"} {
+		if got := c.Get(k); got != want {
+			t.Errorf("%s = %q, want %q\n%s", k, got, want, text)
+		}
+	}
+	if err := Unset(p.Config, "port"); err != nil {
+		t.Fatal(err)
+	}
+	text, _ = os.ReadFile(p.Config)
+	if strings.Contains(string(text), "port = 9100") || !strings.Contains(string(text), "# my notes stay") {
+		t.Errorf("unset removed the wrong thing:\n%s", text)
+	}
+}
+
+// Intent: out-of-range numbers are rejected with a message, wherever they come from.
+func TestRejectsOutOfRangeNumbers(t *testing.T) {
+	p, e := scratch(t)
+	for k, v := range map[string]string{"http_port": "70000", "port": "0", "carriers": "500", "duration": "9999999999h", "delete_after": "banana"} {
+		if err := Set(p.Config, k, v); err == nil {
+			t.Errorf("Set %s=%s accepted", k, v)
+		}
+		e[EnvName(k)] = v
+		if _, err := Load(p, env(e), nil); err == nil {
+			t.Errorf("env %s=%s accepted", k, v)
+		}
+		delete(e, EnvName(k))
+	}
+}

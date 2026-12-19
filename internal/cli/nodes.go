@@ -71,7 +71,7 @@ func (n *NodesCmd) Run(a *App) error {
 			return &exitError{backend.ExitUsage, fmt.Errorf("nothing deleted")}
 		}
 	}
-	gone, err := f.DeleteLeftovers(ctx)
+	gone, err := f.DeleteLeftovers(ctx, left)
 	for _, g := range gone {
 		a.printf("deleted %s", g)
 	}

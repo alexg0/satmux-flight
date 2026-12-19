@@ -33,7 +33,10 @@ func Lookup(ctx context.Context) (Info, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, "GET", url, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	if err != nil {
+		return Info{}, fmt.Errorf("lookup URL %q: %w", url, err)
+	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return Info{}, err

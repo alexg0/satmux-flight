@@ -63,6 +63,7 @@ type App struct {
 	Err     io.Writer
 	In      *os.File
 	Self    string // path of this executable
+	pinned  map[string]string
 }
 
 // Run parses args and runs the selected command, returning the process exit code.
@@ -122,6 +123,9 @@ func (a *App) flags(extra map[string]string) map[string]string {
 	for k, v := range extra {
 		m[k] = v
 	}
+	for k, v := range a.pinned { // a running session's target beats flags and config
+		m[k] = v
+	}
 	return m
 }
 
@@ -136,6 +140,21 @@ func (a *App) load(extra map[string]string) (*config.Config, error) {
 		return cfg, usageErr("%v", err)
 	}
 	return cfg, nil
+}
+
+// loadActive is load for commands that act on a session already started: its pinned target wins over the
+// config file, the environment and flags, so off and status address what `up` really used.
+func (a *App) loadActive(extra map[string]string) (*config.Config, error) {
+	a.pinned = nil
+	cfg, err := a.load(extra)
+	if cfg == nil {
+		return cfg, err
+	}
+	if s := readSession(cfg.Paths.State); s != nil {
+		a.pinned = s.Pins
+		return a.load(extra)
+	}
+	return cfg, err
 }
 
 func (a *App) printf(format string, v ...any) { fmt.Fprintf(a.Err, format+"\n", v...) }
@@ -166,7 +185,7 @@ func (a *App) buildBackend(cfg *config.Config) (backend.Backend, error) {
 			Org: cfg.Get("fly.org"), Region: cfg.Get("fly.region"), Image: cfg.Get("fly.image"),
 			Version: a.Version, MemoryMB: cfg.Int("fly.memory_mb"), Port: cfg.Int("port"),
 			StateDir: cfg.Paths.State, LinuxBinary: os.Getenv("SATMUX_FLIGHT_LINUX_BINARY"),
-			Spawn: func(d time.Duration) error { return a.spawnReaper(cfg) },
+			Spawn: func() error { return a.spawnReaper(cfg) },
 			Log:   func(f string, v ...any) { a.say(cfg, f, v...) },
 		}, nil
 	case "ssh":

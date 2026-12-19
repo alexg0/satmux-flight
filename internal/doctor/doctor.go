@@ -27,6 +27,9 @@ type Result struct {
 	Fix    string `json:"fix,omitempty"`
 	// FixCmd is a command line `doctor --fix` may run after asking. Empty means the fix is manual.
 	FixCmd []string `json:"fix_command,omitempty"`
+	// Raw marks a Detail copied from a backend, plugin or flyctl, which can hold names, addresses or key material
+	// no pattern recognizes. A shareable report replaces it with a fixed sentence.
+	Raw bool `json:"-"`
 }
 
 // Report is a whole run.
@@ -105,9 +108,17 @@ func Redact(s string) string {
 	return email.ReplaceAllString(s, "[email]")
 }
 
-// RedactedText is what --report prints.
-func (r Report) RedactedText(w io.Writer) {
-	var sb strings.Builder
-	r.Text(&sb)
-	fmt.Fprint(w, Redact(sb.String()))
+// Shareable is the copy --report prints, in either format: raw tool output is dropped, and every remaining
+// word goes through Redact.
+func (r Report) Shareable() Report {
+	out := Report{Version: r.Version}
+	for _, x := range r.Results {
+		if x.Raw && x.Detail != "" {
+			x.Detail = "(output of the backend or tool left out of a shared report)"
+		}
+		x.Name, x.Detail, x.Fix = Redact(x.Name), Redact(x.Detail), Redact(x.Fix)
+		x.FixCmd = nil
+		out.Results = append(out.Results, x)
+	}
+	return out
 }

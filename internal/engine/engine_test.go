@@ -89,7 +89,12 @@ func TestServeGhRefusesForeignSocketFolder(t *testing.T) {
 	dir, _ := os.MkdirTemp("/tmp", "sf-gh-")
 	defer os.RemoveAll(dir)
 	os.Chmod(dir, 0o777)
-	if _, err := serveGh(filepath.Join(dir, "gh.sock"), "127.0.0.1:1", slog.Default()); err == nil {
+	victim := filepath.Join(dir, "gh.sock")
+	os.WriteFile(victim, []byte("not ours to delete"), 0o600)
+	if _, err := serveGh(victim, "127.0.0.1:1", slog.Default()); err == nil {
 		t.Error("accepted a world-writable socket folder")
+	}
+	if _, err := os.Stat(victim); err != nil {
+		t.Errorf("serveGh removed a path inside a folder it then refused: %v", err)
 	}
 }

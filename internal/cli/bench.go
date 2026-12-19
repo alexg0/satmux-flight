@@ -19,7 +19,15 @@ type BenchCmd struct {
 
 // Run prints medians. Direct fetches ignore any system proxy so the two columns are really different paths.
 func (b *BenchCmd) Run(a *App) error {
-	cfg, err := a.load(nil)
+	if b.Runs < 1 || b.Runs > 20 {
+		return usageErr("--runs must be between 1 and 20")
+	}
+	for _, u := range b.URL {
+		if p, err := url.Parse(u); err != nil || (p.Scheme != "http" && p.Scheme != "https") || p.Host == "" {
+			return usageErr("--url %q must be an http or https address", u)
+		}
+	}
+	cfg, err := a.loadActive(nil)
 	if err != nil {
 		return err
 	}

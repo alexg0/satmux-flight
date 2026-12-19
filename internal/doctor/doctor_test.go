@@ -39,3 +39,18 @@ func TestCountsAndText(t *testing.T) {
 		t.Errorf("%q", sb.String())
 	}
 }
+
+// Intent (spec): a shared report drops raw backend output, whatever it holds, and redacts the rest.
+func TestShareableDropsRawOutput(t *testing.T) {
+	r := Report{Version: "v", Results: []Result{
+		{Level: Fail, Name: "plugin backend", Detail: "node at 198.51.100.9 token=abc and a secret nobody pattern-matches", Raw: true},
+		{Level: OK, Name: "key file", Detail: "/Users/alice/.config/satmux-flight/psk mode 0600"},
+	}}
+	out := r.Shareable()
+	if strings.Contains(out.Results[0].Detail, "198.51.100.9") || strings.Contains(out.Results[0].Detail, "nobody") {
+		t.Errorf("raw output survived: %q", out.Results[0].Detail)
+	}
+	if strings.Contains(out.Results[1].Detail, "alice") || !strings.Contains(out.Results[1].Detail, "mode 0600") {
+		t.Errorf("ordinary detail not redacted properly: %q", out.Results[1].Detail)
+	}
+}

@@ -15,7 +15,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -51,13 +50,11 @@ type Fly struct {
 	// LinuxBinary is copied into the image when Image is "build".
 	LinuxBinary string
 	// Spawn starts the delayed-delete process; it must outlive this process.
-	Spawn func(delay time.Duration) error
+	Spawn func() error
 	// Exit looks up the internet exit for region auto.
 	Exit func(ctx context.Context) (netinfo.Info, error)
 	Now  func() time.Time
 	Log  func(format string, a ...any)
-	// Stderr receives flyctl's progress during a create; nil discards it.
-	Stderr io.Writer
 }
 
 func (f *Fly) Name() string { return "fly" }
@@ -118,12 +115,7 @@ func (f *Fly) runDir(ctx context.Context, timeout time.Duration, dir, stdin stri
 		cmd.Stdin = strings.NewReader(stdin)
 	}
 	var o, e bytes.Buffer
-	cmd.Stdout = &o
-	if f.Stderr != nil {
-		cmd.Stderr = io.MultiWriter(&e, f.Stderr)
-	} else {
-		cmd.Stderr = &e
-	}
+	cmd.Stdout, cmd.Stderr = &o, &e
 	err = cmd.Run()
 	if ctx.Err() != nil {
 		err = fmt.Errorf("%w (after %s)", ctx.Err(), timeout)
@@ -218,6 +210,22 @@ func (f *Fly) owned(app string) bool {
 	return false
 }
 
+// disown removes app from the journal once it is deleted, so a name never stays "ours" after the resource it
+// named is gone.
+func (f *Fly) disown(app string) {
+	var keep []string
+	for _, l := range strings.Split(f.readFile("owned-apps"), "\n") {
+		if l = strings.TrimSpace(l); l != "" && l != app {
+			keep = append(keep, l)
+		}
+	}
+	data := strings.Join(keep, "\n")
+	if data != "" {
+		data += "\n"
+	}
+	_ = os.WriteFile(filepath.Join(f.dir(), "owned-apps"), []byte(data), 0o600)
+}
+
 func (f *Fly) addOwned(app string) error {
 	if f.owned(app) {
 		return nil
@@ -285,9 +293,10 @@ func (f *Fly) jsonList(ctx context.Context, what string, args ...string) ([]map[
 	}
 	var raw []map[string]any
 	if err := json.Unmarshal([]byte(r.out), &raw); err != nil {
-		if strings.TrimSpace(r.out) == "" || strings.TrimSpace(r.out) == "null" {
+		if strings.TrimSpace(r.out) == "null" {
 			return nil, nil
 		}
+		// Blank output is not "no entries": flyctl prints [] or null for those, so blank means it failed quietly.
 		return nil, backend.Errf(backend.ExitBackend, "", "%s: could not read flyctl's JSON: %v", what, err)
 	}
 	for i := range raw {
@@ -322,17 +331,19 @@ func contains(l []string, s string) bool {
 	return false
 }
 
-func (f *Fly) ipv4(ctx context.Context, app string) string {
+// ipv4 returns the app's IPv4 address, or "" when it has none. An error means the list is unknown, and the
+// caller must not allocate: a second allocation would bill for a second address.
+func (f *Fly) ipv4(ctx context.Context, app string) (string, error) {
 	l, err := f.jsonList(ctx, "fly ips list", "ips", "list", "-a", app, "--json")
 	if err != nil {
-		return ""
+		return "", err
 	}
 	for _, ip := range l {
 		if str(ip, "type") == "v4" && str(ip, "address") != "" {
-			return str(ip, "address")
+			return str(ip, "address"), nil
 		}
 	}
-	return ""
+	return "", nil
 }
 
 func (f *Fly) machineStates(ctx context.Context, app string) ([]string, error) {
@@ -359,6 +370,32 @@ func healthy(states []string) bool {
 
 // ---- region
 
+// Candidates are the regions region auto may pick: the ones this tool provisions that Fly's own listing
+// still offers. flyctl omits retired regions from the listing, so absence counts as unavailable. When the
+// listing cannot be read, all of the provisionable regions stay candidates.
+func (f *Fly) Candidates(ctx context.Context) []netinfo.Region {
+	l, err := f.jsonList(ctx, "fly platform regions", "platform", "regions", "--json")
+	if err != nil || len(l) == 0 {
+		return netinfo.Provisionable
+	}
+	live := map[string]bool{}
+	for _, r := range l {
+		if d, _ := r["deprecated"].(bool); !d {
+			live[str(r, "code")] = true
+		}
+	}
+	var keep []netinfo.Region
+	for _, r := range netinfo.Provisionable {
+		if live[r.Code] {
+			keep = append(keep, r)
+		}
+	}
+	if len(keep) == 0 {
+		return netinfo.Provisionable
+	}
+	return keep
+}
+
 func (f *Fly) resolveRegion(ctx context.Context) (string, error) {
 	if r := strings.ToLower(f.Region); r != "" && r != "auto" {
 		if !regexp.MustCompile(`^[a-z]{3}$`).MatchString(r) {
@@ -366,24 +403,7 @@ func (f *Fly) resolveRegion(ctx context.Context) (string, error) {
 		}
 		return r, nil
 	}
-	regions := netinfo.Provisionable
-	if l, err := f.jsonList(ctx, "fly platform regions", "platform", "regions", "--json"); err == nil && len(l) > 0 {
-		dep := map[string]bool{}
-		for _, r := range l {
-			if d, _ := r["deprecated"].(bool); d {
-				dep[str(r, "code")] = true
-			}
-		}
-		var keep []netinfo.Region
-		for _, r := range regions {
-			if !dep[r.Code] {
-				keep = append(keep, r)
-			}
-		}
-		if len(keep) > 0 {
-			regions = keep
-		}
-	}
+	regions := f.Candidates(ctx)
 	lookup := f.Exit
 	if lookup == nil {
 		lookup = netinfo.Lookup
@@ -474,6 +494,7 @@ func (f *Fly) Up(ctx context.Context, key string) (backend.Endpoint, error) {
 	if app != "" && !contains(existing, app) {
 		f.logf("%s no longer exists on Fly", app)
 		_ = os.Remove(filepath.Join(f.dir(), "current-app"))
+		f.disown(app)
 		app = ""
 	}
 	if app == "" { // adopt a node of ours that the state lost track of, rather than make a second
@@ -509,14 +530,17 @@ func (f *Fly) Up(ctx context.Context, key string) (backend.Endpoint, error) {
 		}
 		app = fmt.Sprintf("satmux-temp-%s-%s", region, hex.EncodeToString(b[:]))
 		f.logf("creating %s", app)
-		if r := f.run(ctx, quick, "", "apps", "create", app, "--org", f.Org); r.err != nil {
-			return backend.Endpoint{}, f.fail("fly apps create", r)
-		}
+		// Recorded before the create: if flyctl dies or times out after Fly made the app, the name is
+		// still ours and still the current node, so `off` deletes it. If Fly never made it, the next up
+		// sees it missing and forgets the record.
 		if err := f.addOwned(app); err != nil {
 			return backend.Endpoint{}, err
 		}
 		if err := f.writeFile("current-app", app); err != nil {
 			return backend.Endpoint{}, err
+		}
+		if r := f.run(ctx, quick, "", "apps", "create", app, "--org", f.Org); r.err != nil {
+			return backend.Endpoint{}, f.fail("fly apps create", r)
 		}
 	} else {
 		f.logf("reusing %s", app)
@@ -531,7 +555,11 @@ func (f *Fly) Up(ctx context.Context, key string) (backend.Endpoint, error) {
 		}
 		needDeploy = true
 	}
-	if f.ipv4(ctx, app) == "" {
+	ip, err := f.ipv4(ctx, app)
+	if err != nil {
+		return backend.Endpoint{}, err
+	}
+	if ip == "" {
 		if r := f.run(ctx, quick, "", "ips", "allocate-v4", "--yes", "-a", app); r.err != nil {
 			return backend.Endpoint{}, f.fail("fly ips allocate-v4", r)
 		}
@@ -552,7 +580,10 @@ func (f *Fly) Up(ctx context.Context, key string) (backend.Endpoint, error) {
 			return backend.Endpoint{}, err
 		}
 	}
-	ip := f.ipv4(ctx, app)
+	ip, err = f.ipv4(ctx, app)
+	if err != nil {
+		return backend.Endpoint{}, err
+	}
 	if ip == "" {
 		return backend.Endpoint{}, backend.Errf(backend.ExitBackend, "run `satmux-flight nodes` to see it", "no IPv4 address on %s", app)
 	}
@@ -593,6 +624,7 @@ func (f *Fly) destroyApp(ctx context.Context, app string, explicit bool) error {
 		_ = os.Remove(filepath.Join(f.dir(), "current-app"))
 	}
 	_ = os.Remove(filepath.Join(f.dir(), "key-"+app))
+	f.disown(app)
 	f.logf("deleted %s", app)
 	return nil
 }
@@ -614,7 +646,8 @@ func (f *Fly) Status(ctx context.Context) (string, error) {
 			if len(st) == 0 {
 				st = []string{"no machine"}
 			}
-			fmt.Fprintf(&sb, "node: %s ipv4 %s port %d, machine %s", app, f.ipv4(ctx, app), f.Port, strings.Join(st, ","))
+			ip, _ := f.ipv4(ctx, app)
+			fmt.Fprintf(&sb, "node: %s ipv4 %s port %d, machine %s", app, ip, f.Port, strings.Join(st, ","))
 		}
 	}
 	if at, a, ok := f.pending(); ok {
@@ -650,7 +683,7 @@ func (f *Fly) Down(ctx context.Context, delay time.Duration) (string, error) {
 		return "", err
 	}
 	if f.Spawn != nil {
-		if err := f.Spawn(delay); err != nil {
+		if err := f.Spawn(); err != nil {
 			return "", err
 		}
 	}
@@ -717,8 +750,10 @@ func (f *Fly) Nodes(ctx context.Context) ([]Node, error) {
 	return out, nil
 }
 
-// DeleteLeftovers deletes every node that is not the current one. The user asked for it by name.
-func (f *Fly) DeleteLeftovers(ctx context.Context) ([]string, error) {
+// DeleteLeftovers deletes the named nodes, and only those. The caller lists leftovers, the user confirms that
+// exact list, and this call re-reads Fly and skips any name that is no longer a leftover (it became the current
+// node, or is already gone), so a node created between the listing and the confirmation is never deleted.
+func (f *Fly) DeleteLeftovers(ctx context.Context, confirmed []string) ([]string, error) {
 	unlock, err := f.lock()
 	if err != nil {
 		return nil, err
@@ -730,7 +765,7 @@ func (f *Fly) DeleteLeftovers(ctx context.Context) ([]string, error) {
 	}
 	var gone []string
 	for _, n := range nodes {
-		if !n.Leftover {
+		if !n.Leftover || !contains(confirmed, n.App) {
 			continue
 		}
 		if err := f.destroyApp(ctx, n.App, true); err != nil {

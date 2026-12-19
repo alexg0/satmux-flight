@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -68,65 +69,124 @@ func (u *UpCmd) Run(a *App) error {
 	}
 	defer unlock()
 
+	routing := !u.Env && !u.NoRoute && runtime.GOOS == "darwin"
+	pins := pinsOf(cfg)
+	old := readSession(cfg.Paths.State)
+	if old != nil && !sameTarget(old.Pins, pins) {
+		return usageErr("a session on the %q backend is still recorded; run `satmux-flight off` before starting one on %q", old.Pins["backend"], pins["backend"])
+	}
+	// A client that is already running belongs to a working session: a failed attempt now must not tear it down.
+	working := old != nil && daemonPID(cfg) != 0
+
 	if err := a.ensureLogin(ctx, cfg, be); err != nil {
 		return err
 	}
+	// The session is written before the node is acquired, so whatever the attempt acquires, `off` finds it.
+	if err := writeSession(cfg.Paths.State, &session{Pins: pins, Routed: routing}); err != nil {
+		return err
+	}
+	// rollback undoes this attempt after a failure. It never touches a session that was already working.
+	rollback := func(cause error) error {
+		if working {
+			return cause
+		}
+		bg, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		a.say(cfg, "start failed; undoing it")
+		if err := router(cfg, a).Restore(); err != nil {
+			a.say(cfg, "could not restore this Mac's settings (%v); run `satmux-flight off`", err)
+			return cause
+		}
+		if err := stopDaemon(cfg); err != nil {
+			a.say(cfg, "could not stop the client (%v); run `satmux-flight off`", err)
+			return cause
+		}
+		if _, err := be.Down(bg, 0); err != nil {
+			a.say(cfg, "could not end the node (%v); run `satmux-flight off` to finish", err)
+			return cause
+		}
+		for _, n := range []string{"deadline", "client.endpoint", "endpoint", "session.json"} {
+			_ = os.Remove(stPath(cfg, n))
+		}
+		return cause
+	}
+
 	a.say(cfg, "getting a relay node (%s)...", be.Name())
 	ep, err := be.Up(ctx, key.Encode())
 	if err != nil {
-		return err
+		if c := backend.CodeOf(err); c == backend.ExitUsage || c == backend.ExitLogin {
+			if !working {
+				_ = os.Remove(stPath(cfg, "session.json"))
+			}
+			return err
+		}
+		return rollback(err)
 	}
-	addr := fmt.Sprintf("%s:%d", ep.Host, ep.Port)
+	addr := relayAddr(ep.Host, ep.Port)
 	a.say(cfg, "node %s at %s", ep.ID, addr)
 	_ = os.WriteFile(stPath(cfg, "endpoint"), []byte(fmt.Sprintf("%s %d %s\n", ep.Host, ep.Port, ep.ID)), 0o600)
+	_ = writeSession(cfg.Paths.State, &session{Pins: pins, Addr: addr, ID: ep.ID, Routed: routing})
 
-	wantAddr := addr
-	if running := daemonPID(cfg) != 0; running && strings.TrimSpace(readFile(stPath(cfg, "client.endpoint"))) != wantAddr {
-		a.say(cfg, "relay address changed; restarting the client")
-		stopDaemon(cfg)
+	// gh's socket is served only when routing will point gh at it. The client is reused only when it was
+	// started for this exact relay, key and listener settings.
+	ghSock := ""
+	if routing && cfg.Bool("route.gh") {
+		if _, err := exec.LookPath("gh"); err == nil {
+			ghSock = ghSockPath()
+		}
+	}
+	ident := strings.Join([]string{addr, key.Fingerprint(), httpAddr(cfg), socksAddr(cfg), cfg.Get("carriers"), ghSock}, "|")
+	if daemonPID(cfg) != 0 && strings.TrimSpace(readFile(stPath(cfg, "client.endpoint"))) != ident {
+		a.say(cfg, "the client was started with other settings; restarting it")
+		if err := stopDaemon(cfg); err != nil {
+			return rollback(backend.Errf(backend.ExitClient, "run `satmux-flight off`", "could not stop the old client: %v", err))
+		}
 	}
 	if daemonPID(cfg) == 0 {
 		pid, err := a.spawn(cfg, "client.log", "_daemon", "--addr", addr,
-			"--carriers", cfg.Get("carriers"), "--http", httpAddr(cfg), "--socks", socksAddr(cfg), "--gh-sock", ghSock(cfg))
+			"--carriers", cfg.Get("carriers"), "--http", httpAddr(cfg), "--socks", socksAddr(cfg), "--gh-sock", ghSock)
 		if err != nil {
-			return backend.Errf(backend.ExitClient, "", "could not start the client: %v", err)
+			return rollback(backend.Errf(backend.ExitClient, "", "could not start the client: %v", err))
 		}
 		// Recorded here as well as by the daemon: waitReady must not see "no process" in the instant before
 		// the daemon writes its own pid file.
 		_ = os.WriteFile(stPath(cfg, "client.pid"), []byte(strconv.Itoa(pid)+"\n"), 0o600)
-		_ = os.WriteFile(stPath(cfg, "client.endpoint"), []byte(addr+"\n"), 0o600)
+		_ = os.WriteFile(stPath(cfg, "client.endpoint"), []byte(ident+"\n"), 0o600)
 	}
 	a.printf("waiting for carriers...")
-	if err := waitReady(ctx, cfg, cfg.Int("carriers")); err != nil {
-		stopDaemonIfUnrouted(cfg, a)
-		return backend.Errf(backend.ExitClient, "see "+stPath(cfg, "client.log")+" or run `satmux-flight doctor`; the Mac's settings were left unchanged",
-			"the client did not connect to %s: %v", addr, err)
+	if err := waitReady(ctx, cfg, addr, cfg.Int("carriers")); err != nil {
+		return rollback(backend.Errf(backend.ExitClient, "see "+stPath(cfg, "client.log")+" or run `satmux-flight doctor`; the Mac's settings were left unchanged",
+			"the client did not connect to %s: %v", addr, err))
 	}
 	if err := testFetch(ctx, cfg); err != nil {
-		stopDaemonIfUnrouted(cfg, a)
-		return backend.Errf(backend.ExitClient, "the Mac's settings were left unchanged; run `satmux-flight doctor`",
-			"test fetch through the relay failed: %v", err)
+		return rollback(backend.Errf(backend.ExitClient, "the Mac's settings were left unchanged; run `satmux-flight doctor`",
+			"test fetch through the relay failed: %v", err))
 	}
 
 	deadline := time.Now().Add(dur)
 	if err := os.WriteFile(stPath(cfg, "deadline"), []byte(strconv.FormatInt(deadline.Unix(), 10)+"\n"), 0o600); err != nil {
-		return err
+		return rollback(err)
 	}
 	st, _ := fetchStatus(cfg)
-	if u.Env || runtime.GOOS != "darwin" {
+	switch {
+	case u.Env || runtime.GOOS != "darwin":
 		a.say(cfg, "client up (%d/%d carriers). Export lines on stdout; satmux-flight off stops it.", st.CarriersUp, len(st.Carriers))
 		printEnv(a, cfg)
-	} else if u.NoRoute {
+	case u.NoRoute:
 		a.say(cfg, "client up (%d/%d carriers); this Mac's settings were left unchanged", st.CarriersUp, len(st.Carriers))
-	} else {
+	default:
 		opts := route.Options{
 			System: cfg.Bool("route.system"), Git: cfg.Bool("route.git"), Gh: cfg.Bool("route.gh"), Launchd: cfg.Bool("route.launchd"),
 		}
-		t := route.Target{HTTPAddr: httpAddr(cfg), SOCKSAddr: socksAddr(cfg), GhSocket: ghSock(cfg), RelayHost: ep.Host}
+		t := route.Target{HTTPAddr: httpAddr(cfg), SOCKSAddr: socksAddr(cfg), GhSocket: ghSock, RelayHost: ep.Host}
 		if err := router(cfg, a).Enable(opts, t); err != nil {
 			a.say(cfg, "routing failed; restoring: %v", err)
-			_ = router(cfg, a).Restore()
-			return backend.Errf(backend.ExitBackend, "run `satmux-flight doctor`", "could not change this Mac's settings: %v", err)
+			if rerr := router(cfg, a).Restore(); rerr != nil {
+				// Settings are only partly back and the saved originals are kept: leave the client and node so
+				// the Mac keeps working and `off` can finish the restore.
+				return backend.Errf(backend.ExitBackend, "run `satmux-flight off`", "could not change this Mac's settings: %v; restoring them also failed: %v", err, rerr)
+			}
+			return rollback(backend.Errf(backend.ExitBackend, "run `satmux-flight doctor`", "could not change this Mac's settings: %v", err))
 		}
 		a.say(cfg, "satmux ON: this Mac now goes through the relay (%d/%d carriers)", st.CarriersUp, len(st.Carriers))
 	}
@@ -134,14 +194,10 @@ func (u *UpCmd) Run(a *App) error {
 	return nil
 }
 
-func readFile(p string) string { b, _ := os.ReadFile(p); return string(b) }
+// relayAddr joins host and port so an IPv6 host gets its brackets and the client can dial it.
+func relayAddr(host string, port int) string { return net.JoinHostPort(host, strconv.Itoa(port)) }
 
-// stopDaemonIfUnrouted stops the client after a failed start, unless the Mac is already routed through it.
-func stopDaemonIfUnrouted(cfg *config.Config, a *App) {
-	if !router(cfg, a).Active() {
-		stopDaemon(cfg)
-	}
-}
+func readFile(p string) string { b, _ := os.ReadFile(p); return string(b) }
 
 func printEnv(a *App, cfg *config.Config) {
 	p := "http://" + httpAddr(cfg)
@@ -183,14 +239,15 @@ func (a *App) ensureLogin(ctx context.Context, cfg *config.Config, be backend.Ba
 	return be.Check(ctx)
 }
 
-// waitReady waits until all carriers are up, or at least one after 45 s; it gives up after 90 s.
-func waitReady(ctx context.Context, cfg *config.Config, want int) error {
+// waitReady waits until all carriers are up, or at least one after 45 s; it gives up after 90 s. The answering
+// client must be the supervisor this `up` started and must report this relay, not whatever else holds the port.
+func waitReady(ctx context.Context, cfg *config.Config, addr string, want int) error {
 	t0 := time.Now()
 	for {
-		if daemonPID(cfg) == 0 {
+		if daemonPID(cfg) == 0 && time.Since(t0) > 3*time.Second { // ps may not yet show the new command line
 			return errors.New("the client process exited")
 		}
-		if st, err := fetchStatus(cfg); err == nil {
+		if st, err := fetchStatus(cfg); err == nil && st.Relay == addr {
 			if st.CarriersUp >= want || (st.CarriersUp >= 1 && time.Since(t0) >= 45*time.Second) {
 				return nil
 			}
@@ -217,11 +274,14 @@ func testFetch(ctx context.Context, cfg *config.Config) error {
 	hc := &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(px)}}
 	var last error
 	for i := 0; i < 3; i++ {
-		req, _ := http.NewRequestWithContext(ctx, "GET", target, nil)
+		req, rerr := http.NewRequestWithContext(ctx, "GET", target, nil)
+		if rerr != nil {
+			return fmt.Errorf("test URL %q: %w", target, rerr)
+		}
 		resp, err := hc.Do(req)
 		if err == nil {
 			resp.Body.Close()
-			if resp.StatusCode < 500 {
+			if resp.StatusCode >= 200 && resp.StatusCode < 400 {
 				return nil
 			}
 			err = fmt.Errorf("status %s", resp.Status)

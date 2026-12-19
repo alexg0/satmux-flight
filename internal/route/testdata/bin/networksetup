@@ -5,7 +5,8 @@ key() { printf '%s' "$1" | tr -c 'A-Za-z0-9' '_'; }
 get() { # kind svc
   f="$D/$(key "$2").$1"
   if [ -f "$f" ]; then IFS="|" read -r en srv port <"$f"; else en=No; srv=""; port=0; fi
-  printf 'Enabled: %s\nServer: %s\nPort: %s\nAuthenticated Proxy Enabled: 0\n' "$en" "$srv" "$port"
+  a=0; [ -f "$D/$(key "$2").auth" ] && a=1
+  printf 'Enabled: %s\nServer: %s\nPort: %s\nAuthenticated Proxy Enabled: %s\n' "$en" "$srv" "$port" "$a"
 }
 # like the real tool, setting a host also turns the proxy on
 set_host() { f="$D/$(key "$2").$1"; echo "Yes|$3|$4" >"$f"; }

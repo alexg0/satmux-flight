@@ -8,11 +8,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 
 	toml "github.com/pelletier/go-toml/v2"
+
+	"github.com/alexg0/satmux-flight/internal/duration"
 )
 
 // Kind is the type of a setting.
@@ -140,26 +143,46 @@ func Load(paths Paths, getenv func(string) string, flags map[string]string) (*Co
 		if s, ok := flags[k.Name]; ok && s != "" {
 			v = Value{s, SourceFlag}
 		}
-		if err := validate(k, v.Raw); err != nil {
+		norm, err := validate(k, v.Raw)
+		if err != nil {
 			return c, fmt.Errorf("%s (from %s): %w", k.Name, v.Source, err)
 		}
+		v.Raw = norm
 		c.values[k.Name] = v
 	}
 	return c, c.FileErr
 }
 
-func validate(k Key, s string) error {
+// ranges bound the integer settings: ports must be usable, and the rest sensible.
+var ranges = map[string][2]int{
+	"port": {1, 65535}, "http_port": {1, 65535}, "socks_port": {1, 65535}, "manual.port": {1, 65535},
+	"carriers": {1, 64}, "fly.memory_mb": {128, 16384},
+}
+
+// validate checks s as a value of k, and returns it normalized (an integer without a sign or leading zeros).
+func validate(k Key, s string) (string, error) {
 	switch k.Kind {
 	case Int:
-		if _, err := strconv.Atoi(s); err != nil {
-			return fmt.Errorf("%q is not a whole number", s)
+		n, err := strconv.Atoi(s)
+		if err != nil {
+			return "", fmt.Errorf("%q is not a whole number", s)
 		}
+		if r, ok := ranges[k.Name]; ok && (n < r[0] || n > r[1]) {
+			return "", fmt.Errorf("%d is outside %d to %d", n, r[0], r[1])
+		}
+		return strconv.Itoa(n), nil
 	case Bool:
 		if s != "true" && s != "false" {
-			return fmt.Errorf("%q must be true or false", s)
+			return "", fmt.Errorf("%q must be true or false", s)
+		}
+	case String:
+		if k.Name == "duration" || k.Name == "delete_after" {
+			if _, err := duration.Parse(s, k.Name == "delete_after"); err != nil {
+				return "", err
+			}
 		}
 	}
-	return nil
+	return s, nil
 }
 
 // Get returns the raw value of key.
@@ -180,9 +203,19 @@ func readFile(path string) (map[string]string, []string, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	out, unknown, err := parse(b)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return out, unknown, nil
+}
+
+func readFile2(text string) (map[string]string, []string, error) { return parse([]byte(text)) }
+
+func parse(b []byte) (map[string]string, []string, error) {
 	var raw map[string]any
 	if err := toml.Unmarshal(b, &raw); err != nil {
-		return nil, nil, fmt.Errorf("%s: %w", path, err)
+		return nil, nil, err
 	}
 	out := map[string]string{}
 	var unknown []string
@@ -214,25 +247,45 @@ func Init(path string, force bool) error {
 	return write(path, nil, true)
 }
 
-// Set records key=value in the file, creating it if needed. Only keys that differ from their default
-// are kept, so setting a key back to its default removes it.
+// Set records key=value in the file, creating it if needed, and leaves every other line of an existing file
+// as it was, comments included. A value equal to the key's default removes the key, so the file only ever
+// lists what differs from the defaults.
 func Set(path, key, value string) error {
 	k, ok := byName[key]
 	if !ok {
 		return fmt.Errorf("unknown setting %q (see `satmux-flight config show`)", key)
 	}
-	if err := validate(*k, value); err != nil {
+	norm, err := validate(*k, value)
+	if err != nil {
 		return fmt.Errorf("%s: %w", key, err)
 	}
-	cur, _, err := readFile(path)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	text, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		var b bytes.Buffer
+		b.WriteString(header(false))
+		if norm != k.Default {
+			if sec, _, ok := strings.Cut(key, "."); ok {
+				fmt.Fprintf(&b, "\n[%s]\n", sec)
+			}
+			fmt.Fprintf(&b, "%s = %s\n", leafOf(key), tomlValue(*k, norm))
+		}
+		return writeFile(path, b.Bytes())
+	}
+	if err != nil {
 		return err
 	}
-	if cur == nil {
-		cur = map[string]string{}
+	if _, _, err := readFile(path); err != nil {
+		return err
 	}
-	cur[key] = value
-	return write(path, cur, false)
+	line := ""
+	if norm != k.Default {
+		line = fmt.Sprintf("%s = %s", leafOf(key), tomlValue(*k, norm))
+	}
+	out, err := editLines(string(text), key, line)
+	if err != nil {
+		return err
+	}
+	return writeFile(path, []byte(out))
 }
 
 // Unset removes key from the file. It does nothing when there is no file.
@@ -240,30 +293,141 @@ func Unset(path, key string) error {
 	if _, ok := byName[key]; !ok {
 		return fmt.Errorf("unknown setting %q", key)
 	}
-	cur, _, err := readFile(path)
+	text, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	delete(cur, key)
-	return write(path, cur, false)
-}
-
-func tomlValue(k Key, s string) string {
-	if k.Kind == String {
-		return strconv.Quote(s)
+	if _, _, err := readFile(path); err != nil {
+		return err
 	}
-	return s
+	out, err := editLines(string(text), key, "")
+	if err != nil {
+		return err
+	}
+	return writeFile(path, []byte(out))
 }
 
+func leafOf(key string) string {
+	_, leaf, ok := strings.Cut(key, ".")
+	if !ok {
+		return key
+	}
+	return leaf
+}
+
+var (
+	tableLine = regexp.MustCompile(`^\s*\[([^\[\]]+)\]\s*(#.*)?$`)
+	assignKey = regexp.MustCompile(`^\s*([A-Za-z0-9_.-]+)\s*=`)
+)
+
+// editLines replaces, removes or adds the line for key (newLine empty removes it) and keeps all other lines.
+// A key written in a form it cannot edit line by line (a dotted key or an inline table) is reported rather
+// than guessed at.
+func editLines(text, key, newLine string) (string, error) {
+	sec, leaf, dotted := strings.Cut(key, ".")
+	if !dotted {
+		sec, leaf = "", key
+	}
+	lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
+	cur := ""
+	found, lastInSec, firstTable := -1, -1, -1
+	for i, l := range lines {
+		if m := tableLine.FindStringSubmatch(l); m != nil {
+			cur = strings.TrimSpace(m[1])
+			if firstTable < 0 {
+				firstTable = i
+			}
+			if cur == sec {
+				lastInSec = i
+			}
+			continue
+		}
+		if m := assignKey.FindStringSubmatch(l); m != nil && cur == sec {
+			lastInSec = i
+			if m[1] == leaf {
+				found = i
+			}
+		}
+	}
+	if found < 0 {
+		if cur2, _, err := readFile2(strings.Join(lines, "\n")); err == nil {
+			if _, present := cur2[key]; present {
+				return "", fmt.Errorf("%s is written in a form `config set` cannot edit in place; change it by hand", key)
+			}
+		}
+	}
+	switch {
+	case found >= 0 && newLine != "":
+		lines[found] = newLine
+	case found >= 0:
+		lines = append(lines[:found], lines[found+1:]...)
+	case newLine == "":
+	case lastInSec >= 0:
+		lines = append(lines[:lastInSec+1], append([]string{newLine}, lines[lastInSec+1:]...)...)
+	case sec == "":
+		at := len(lines)
+		if firstTable >= 0 {
+			at = firstTable
+		}
+		lines = append(lines[:at], append([]string{newLine, ""}, lines[at:]...)...)
+	default:
+		lines = append(lines, "", "["+sec+"]", newLine)
+	}
+	return strings.Join(lines, "\n") + "\n", nil
+}
+
+func header(all bool) string {
+	h := "# satmux-flight config\n# Written only by `satmux-flight config init` and `satmux-flight config set`.\n"
+	if !all {
+		h += "# Keys not listed here use the built-in default (see `satmux-flight config show`).\n"
+	}
+	return h
+}
+
+// tomlValue writes s as a TOML value. Strings are escaped by TOML's own rules, not Go's.
+func tomlValue(k Key, s string) string {
+	if k.Kind != String {
+		return s
+	}
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		switch {
+		case r == '"' || r == '\\':
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		case r == '\n':
+			b.WriteString(`\n`)
+		case r == '\t':
+			b.WriteString(`\t`)
+		case r < 0x20 || r == 0x7f:
+			fmt.Fprintf(&b, `\u%04X`, r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func writeFile(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// write renders a whole file: Init writes every default, commented.
 func write(path string, vals map[string]string, all bool) error {
 	var b bytes.Buffer
-	fmt.Fprintf(&b, "# %s\n# Written only by `satmux-flight config init` and `satmux-flight config set`.\n", "satmux-flight config")
-	if !all {
-		b.WriteString("# Keys not listed here use the built-in default (see `satmux-flight config show`).\n")
-	}
+	b.WriteString(header(all))
 	section := ""
 	for _, k := range Keys {
 		v, set := vals[k.Name], false
@@ -292,12 +456,5 @@ func write(path string, vals map[string]string, all bool) error {
 		}
 		b.WriteString(line + "\n")
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b.Bytes(), 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return writeFile(path, b.Bytes())
 }

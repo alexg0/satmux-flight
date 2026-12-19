@@ -2,8 +2,11 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -113,5 +116,224 @@ func TestDoctorJSONAndKeyMode(t *testing.T) {
 	_, rep, _ := run("doctor", "--offline", "--report")
 	if strings.Contains(rep, "alice") || !strings.Contains(rep, "[user]") {
 		t.Errorf("--report leaked the home folder:\n%s", rep)
+	}
+}
+
+// plugin puts a satmux-flight-backend-<name> script on PATH whose body is sh; every call is logged to the
+// returned file as "<verb> <args>".
+func plugin(t *testing.T, name, body string) (logFile string) {
+	t.Helper()
+	dir := t.TempDir()
+	logFile = filepath.Join(t.TempDir(), "calls.log")
+	script := "#!/bin/sh\necho \"$*\" >>" + logFile + "\n" + body
+	if err := os.WriteFile(filepath.Join(dir, "satmux-flight-backend-"+name), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return logFile
+}
+
+func stateDir(home string) string { return filepath.Join(home, ".local", "state", "satmux-flight") }
+
+// Intent (spec): off undoes the session that up started. A session started on one backend is ended on that
+// backend even if the config now names another, and a failed end is retried by running off again.
+func TestOffUsesTheBackendThatStartedTheSession(t *testing.T) {
+	home := setup(t)
+	calls := plugin(t, "pinned", `if [ "$1" = down ] && [ -f "$FAIL_DOWN" ]; then echo "boom" >&2; exit 5; fi`)
+	fail := filepath.Join(t.TempDir(), "fail-down")
+	os.WriteFile(fail, nil, 0o600)
+	t.Setenv("FAIL_DOWN", fail)
+	fakeFly(t, "ok") // the config's own backend is fly; it must not be asked to end anything
+	st := stateDir(home)
+	os.MkdirAll(st, 0o700)
+	writeSession(st, &session{Pins: map[string]string{"backend": "pinned", "port": "8443"}})
+	os.WriteFile(filepath.Join(st, "deadline"), []byte("9999999999\n"), 0o600)
+
+	code, _, errOut := run("off", "0")
+	if code != backendExit5 {
+		t.Fatalf("a failing backend end must fail off with 5, got %d\n%s", code, errOut)
+	}
+	if readSession(st) == nil {
+		t.Fatal("session record dropped although the node was not ended; a retry could no longer find it")
+	}
+	if _, err := os.Stat(filepath.Join(st, "deadline")); err != nil {
+		t.Error("deadline dropped before the node was ended")
+	}
+	os.Remove(fail)
+	if code, _, errOut := run("off", "0"); code != 0 {
+		t.Fatalf("retry failed: %d\n%s", code, errOut)
+	}
+	if readSession(st) != nil {
+		t.Error("session record kept after a successful end")
+	}
+	b, _ := os.ReadFile(calls)
+	if got := strings.Count(string(b), "down 0s"); got != 2 {
+		t.Errorf("plugin saw %d down calls, want 2 (one failed, one retried):\n%s", got, b)
+	}
+	if fb, _ := os.ReadFile(filepath.Join(os.Getenv("FAKE_DIR"), "calls.log")); strings.Contains(string(fb), "apps") {
+		t.Errorf("the config's fly backend was used to end a plugin session:\n%s", fb)
+	}
+}
+
+const backendExit5 = 5
+
+// Intent (spec, throwaway lifecycle): a start that fails after the node was acquired ends that node and leaves
+// no session record behind.
+func TestFailedUpEndsTheNodeItAcquired(t *testing.T) {
+	home := setup(t)
+	calls := plugin(t, "flaky", `case "$1" in up) cat >/dev/null; echo "no endpoint here";; esac`)
+	run("config", "set", "backend", "flaky")
+	code, _, errOut := run("up", "1h")
+	if code != 5 {
+		t.Fatalf("exit %d, want 5\n%s", code, errOut)
+	}
+	b, _ := os.ReadFile(calls)
+	if !strings.Contains(string(b), "down 0s") {
+		t.Errorf("the failed start left the node running; plugin calls:\n%s", b)
+	}
+	if readSession(stateDir(home)) != nil {
+		t.Error("session record left behind after a clean rollback")
+	}
+}
+
+// Intent (spec): a different backend may not start while another session's node is still recorded.
+func TestUpRefusesToOrphanARecordedSession(t *testing.T) {
+	home := setup(t)
+	plugin(t, "other", "exit 0")
+	st := stateDir(home)
+	os.MkdirAll(st, 0o700)
+	writeSession(st, &session{Pins: map[string]string{"backend": "ssh", "ssh.host": "me@vps", "port": "8443"}})
+	run("config", "set", "backend", "other")
+	if code, _, errOut := run("up", "1h"); code != 2 || !strings.Contains(errOut, "satmux-flight off") {
+		t.Errorf("exit %d, want 2 telling the user to run off\n%s", code, errOut)
+	}
+}
+
+// Intent (captain): only init and set create the config file, so config edit refuses when there is none, and
+// an empty EDITOR does not crash.
+func TestConfigEditNeverCreatesTheFile(t *testing.T) {
+	home := setup(t)
+	t.Setenv("EDITOR", "   ")
+	if code, _, _ := run("config", "edit"); code != 2 {
+		t.Errorf("config edit without a file: exit %d, want 2", code)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".config", "satmux-flight", "config.toml")); !os.IsNotExist(err) {
+		t.Error("config edit created the file")
+	}
+}
+
+// Intent (spec): --report is shareable in every format: --json must not bypass it, and raw backend output is dropped.
+func TestDoctorReportJSONIsRedacted(t *testing.T) {
+	setup(t)
+	plugin(t, "leaky", `echo "node 198.51.100.9 token=SECRETVALUE for bob@example.com" >&2; exit 5`)
+	run("config", "set", "backend", "leaky")
+	code, out, _ := run("doctor", "--json", "--report")
+	if code != 1 {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	for _, bad := range []string{"198.51.100.9", "SECRETVALUE", "bob@example.com", "alice"} {
+		if strings.Contains(out, bad) {
+			t.Errorf("--json --report leaked %q:\n%s", bad, out)
+		}
+	}
+}
+
+// Intent (spec): doctor --offline makes no network request, whatever else is asked.
+func TestDoctorOfflineSkipsFetch(t *testing.T) {
+	setup(t)
+	_, out, _ := run("doctor", "--offline", "--fetch")
+	if !strings.Contains(out, "test fetch: skipped (--offline)") {
+		t.Errorf("--offline --fetch must skip the fetch:\n%s", out)
+	}
+}
+
+// Intent: bad numbers produce a usage error, not a crash.
+func TestBadInputsAreUsageErrors(t *testing.T) {
+	setup(t)
+	for _, args := range [][]string{{"bench", "--runs", "0"}, {"bench", "--url", "::nope"}, {"up", "99999999999999d"}, {"config", "set", "http_port", "70000"}, {"config", "set", "duration", "9999999999h"}} {
+		if code, _, errOut := run(args...); code != 2 {
+			t.Errorf("%v: exit %d, want 2\n%s", args, code, errOut)
+		}
+	}
+}
+
+// Intent: an IPv6 relay address is bracketed so the client can dial it.
+func TestRelayAddrBracketsIPv6(t *testing.T) {
+	for host, want := range map[string]string{"203.0.113.7": "203.0.113.7:8443", "relay.example.com": "relay.example.com:8443", "2001:db8::7": "[2001:db8::7]:8443"} {
+		if got := relayAddr(host, 8443); got != want {
+			t.Errorf("relayAddr(%q) = %q, want %q", host, got, want)
+		}
+	}
+}
+
+func testApp() *App {
+	var c CLI
+	return &App{Version: "test", Globals: &c.Globals, Out: &bytes.Buffer{}, Err: &bytes.Buffer{}}
+}
+
+// Intent (spec): shutdown restores the Mac, then stops the client, then ends the node; a renewed session is
+// not shut down; and a failed restore leaves the client and the node alone.
+func TestTeardownOrderRenewalAndRestoreFailure(t *testing.T) {
+	home := setup(t)
+	var order []string
+	calls := plugin(t, "order", `exit 0`)
+	st := stateDir(home)
+	os.MkdirAll(st, 0o700)
+	writeSession(st, &session{Pins: map[string]string{"backend": "order", "port": "8443"}})
+	a := testApp()
+	cfg, err := a.loadActive(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := func() error { order = append(order, "stop-client"); return nil }
+
+	if ran, err := a.teardown(context.Background(), cfg, 0, "test", stop, func() bool { return false }); ran || err != nil || len(order) != 0 {
+		t.Fatalf("a renewed session was shut down: ran=%v err=%v order=%v", ran, err, order)
+	}
+	if b, _ := os.ReadFile(calls); len(b) != 0 {
+		t.Fatalf("backend was called for a renewed session:\n%s", b)
+	}
+
+	os.WriteFile(filepath.Join(st, "saved-settings.json"), []byte("{not json"), 0o600) // restore cannot read it
+	if ran, err := a.teardown(context.Background(), cfg, 0, "test", stop, nil); !ran || err == nil || len(order) != 0 {
+		t.Fatalf("restore failure: ran=%v err=%v order=%v; the client must stay up", ran, err, order)
+	}
+	if b, _ := os.ReadFile(calls); len(b) != 0 {
+		t.Fatalf("the node was ended although the Mac's settings were not restored:\n%s", b)
+	}
+
+	os.Remove(filepath.Join(st, "saved-settings.json"))
+	if ran, err := a.teardown(context.Background(), cfg, 0, "test", stop, nil); !ran || err != nil || len(order) != 1 {
+		t.Fatalf("clean shutdown: ran=%v err=%v order=%v", ran, err, order)
+	}
+	if b, _ := os.ReadFile(calls); !strings.Contains(string(b), "down 0s") {
+		t.Errorf("node not ended:\n%s", b)
+	}
+}
+
+// Intent: a stale pid file whose number now belongs to another program is never trusted or signaled.
+func TestForeignPidIsNotTheSupervisor(t *testing.T) {
+	home := setup(t)
+	sleeper := exec.Command("sleep", "30")
+	if err := sleeper.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer sleeper.Process.Kill()
+	go sleeper.Wait()
+	st := stateDir(home)
+	os.MkdirAll(st, 0o700)
+	os.WriteFile(filepath.Join(st, "client.pid"), []byte(strconv.Itoa(sleeper.Process.Pid)+"\n"), 0o600)
+	cfg, err := testApp().load(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if daemonPID(cfg) != 0 {
+		t.Error("an unrelated process was taken for the supervisor")
+	}
+	if err := stopDaemon(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !pidAlive(sleeper.Process.Pid) {
+		t.Error("stopDaemon killed a process that is not the supervisor")
 	}
 }

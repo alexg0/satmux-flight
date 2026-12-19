@@ -25,7 +25,15 @@ type Plugin struct {
 
 func (p *Plugin) Name() string { return p.PluginName }
 
-func (p *Plugin) run(ctx context.Context, stdin string, verb string, args ...string) (string, error) {
+// run executes one verb. Output and errors have secret (the relay key, when one was sent) removed, so a
+// plugin that echoes its input cannot put the key into logs or reports.
+func (p *Plugin) run(ctx context.Context, stdin, secret string, verb string, args ...string) (string, error) {
+	clean := func(s string) string {
+		if t := strings.TrimSpace(secret); t != "" {
+			s = strings.ReplaceAll(s, t, "[key]")
+		}
+		return s
+	}
 	bin, err := exec.LookPath(PluginPrefix + p.PluginName)
 	if err != nil {
 		return "", Errf(ExitUsage, "install a "+PluginPrefix+p.PluginName+" executable on PATH, or set backend to fly, ssh or manual",
@@ -42,17 +50,17 @@ func (p *Plugin) run(ctx context.Context, stdin string, verb string, args ...str
 		code := ExitBackend
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
-			if c := ee.ExitCode(); c == ExitLogin || c == ExitNetwork {
+			if c := ee.ExitCode(); c >= ExitUsage && c <= ExitClient {
 				code = c
 			}
 		}
-		msg := strings.TrimSpace(errb.String())
+		msg := strings.TrimSpace(clean(errb.String()))
 		if msg == "" {
-			msg = strings.TrimSpace(out.String())
+			msg = strings.TrimSpace(clean(out.String()))
 		}
-		return out.String(), Errf(code, "", "backend %s %s failed: %s", p.PluginName, verb, lastLines(msg, 5))
+		return clean(out.String()), Errf(code, "", "backend %s %s failed: %s", p.PluginName, verb, lastLines(msg, 5))
 	}
-	return out.String(), nil
+	return clean(out.String()), nil
 }
 
 func lastLines(s string, n int) string {
@@ -63,44 +71,43 @@ func lastLines(s string, n int) string {
 	return strings.Join(l, "\n")
 }
 
-func (p *Plugin) Check(ctx context.Context) error { _, err := p.run(ctx, "", "check"); return err }
+func (p *Plugin) Check(ctx context.Context) error { _, err := p.run(ctx, "", "", "check"); return err }
 
 func (p *Plugin) Up(ctx context.Context, key string) (Endpoint, error) {
-	out, err := p.run(ctx, key+"\n", "up")
+	out, err := p.run(ctx, key+"\n", key, "up")
 	if err != nil {
 		return Endpoint{}, err
 	}
 	return ParseEndpoint(out)
 }
 
-// ParseEndpoint finds the last ENDPOINT line in a backend's output.
+// ParseEndpoint reads the contract's last line: ENDPOINT <host> <port> <id>, all three present. Earlier lines
+// are the backend's own chatter, so a stray ENDPOINT line before the final one does not count.
 func ParseEndpoint(out string) (Endpoint, error) {
 	lines := strings.Split(strings.TrimSpace(out), "\n")
-	for i := len(lines) - 1; i >= 0; i-- {
-		f := strings.Fields(lines[i])
-		if len(f) >= 3 && f[0] == "ENDPOINT" {
-			port, err := strconv.Atoi(f[2])
-			if err != nil || port < 1 || port > 65535 {
-				return Endpoint{}, Errf(ExitBackend, "", "backend printed a bad port in %q", lines[i])
-			}
-			e := Endpoint{Host: f[1], Port: port, ID: "node"}
-			if len(f) >= 4 {
-				e.ID = f[3]
-			}
-			return e, nil
-		}
+	last := strings.TrimSpace(lines[len(lines)-1])
+	f := strings.Fields(last)
+	if len(f) != 4 || f[0] != "ENDPOINT" {
+		return Endpoint{}, Errf(ExitBackend, "", "the backend's last line must be ENDPOINT <host> <port> <id>; got %q", lastLines(last, 1))
 	}
-	return Endpoint{}, Errf(ExitBackend, "", "backend printed no ENDPOINT <host> <port> <id> line")
+	port, err := strconv.Atoi(f[2])
+	if err != nil || port < 1 || port > 65535 {
+		return Endpoint{}, Errf(ExitBackend, "", "backend printed a bad port in %q", last)
+	}
+	return Endpoint{Host: f[1], Port: port, ID: f[3]}, nil
 }
 
 func (p *Plugin) Status(ctx context.Context) (string, error) {
-	out, err := p.run(ctx, "", "status")
+	out, err := p.run(ctx, "", "", "status")
 	return strings.TrimSpace(out), err
 }
 
 func (p *Plugin) Down(ctx context.Context, delay time.Duration) (string, error) {
-	out, err := p.run(ctx, "", "down", fmt.Sprintf("%ds", int(delay.Seconds())))
+	out, err := p.run(ctx, "", "", "down", fmt.Sprintf("%ds", int(delay.Seconds())))
 	return strings.TrimSpace(lastLines(out, 1)), err
 }
 
-func (p *Plugin) Destroy(ctx context.Context) error { _, err := p.run(ctx, "", "destroy"); return err }
+func (p *Plugin) Destroy(ctx context.Context) error {
+	_, err := p.run(ctx, "", "", "destroy")
+	return err
+}

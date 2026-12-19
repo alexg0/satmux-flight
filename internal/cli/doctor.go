@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -34,7 +35,7 @@ type DoctorCmd struct {
 
 // Run exits 0 when nothing failed, 1 when a check failed.
 func (d *DoctorCmd) Run(a *App) error {
-	cfg, cfgErr := a.load(nil)
+	cfg, cfgErr := a.loadActive(nil)
 	if cfg == nil {
 		return cfgErr
 	}
@@ -42,17 +43,20 @@ func (d *DoctorCmd) Run(a *App) error {
 	add := func(l doctor.Level, name, detail, fix string, fixCmd ...string) {
 		rep.Results = append(rep.Results, doctor.Result{Level: l, Name: name, Detail: detail, Fix: fix, FixCmd: fixCmd})
 	}
+	addRaw := func(l doctor.Level, name, detail, fix string, fixCmd ...string) {
+		rep.Results = append(rep.Results, doctor.Result{Level: l, Name: name, Detail: detail, Fix: fix, FixCmd: fixCmd, Raw: true})
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
 	a.checkTools(cfg, add)
-	a.checkConfig(cfg, cfgErr, add)
+	a.checkConfig(cfg, cfgErr, add, addRaw)
 	a.checkKeyFile(cfg, add)
 
 	be, berr := a.buildBackend(cfg)
 	var login error
 	if berr != nil {
-		add(doctor.Fail, "backend", berr.Error(), "satmux-flight config set backend fly")
+		addRaw(doctor.Fail, "backend", berr.Error(), "satmux-flight config set backend fly")
 	} else if d.Offline {
 		add(doctor.Skip, "backend login/reachability", "skipped (--offline)", "")
 	} else {
@@ -62,15 +66,19 @@ func (d *DoctorCmd) Run(a *App) error {
 		case login == nil:
 			add(doctor.OK, name, "ready", "")
 		case backend.CodeOf(login) == backend.ExitLogin:
-			cmd := "fly auth login"
-			if li, ok := be.(interface{ LoginArgs() []string }); ok {
-				cmd = strings.Join(li.LoginArgs(), " ")
+			fix := "log in as the backend's own instructions say; satmux-flight never logs in for you"
+			var be2 *backend.Error
+			if errors.As(login, &be2) && be2.Hint != "" {
+				fix = be2.Hint
 			}
-			add(doctor.Fail, name, firstLine(login.Error()), "run `"+cmd+"` yourself; satmux-flight never logs in for you")
+			if li, ok := be.(interface{ LoginArgs() []string }); ok {
+				fix = "run `" + strings.Join(li.LoginArgs(), " ") + "` yourself; satmux-flight never logs in for you"
+			}
+			addRaw(doctor.Fail, name, firstLine(login.Error()), fix)
 		case backend.CodeOf(login) == backend.ExitNetwork:
-			add(doctor.Fail, name, firstLine(login.Error()), "check the Wi-Fi sign-in page below, and for a stale proxy with the proxies check")
+			addRaw(doctor.Fail, name, firstLine(login.Error()), "check the Wi-Fi sign-in page below, and for a stale proxy with the proxies check")
 		default:
-			add(doctor.Fail, name, login.Error(), "")
+			addRaw(doctor.Fail, name, login.Error(), "")
 		}
 	}
 
@@ -80,12 +88,13 @@ func (d *DoctorCmd) Run(a *App) error {
 	} else {
 		checkCaptive(add)
 		if info, err := netinfo.Lookup(ctx); err != nil {
-			add(doctor.Warn, "internet exit", "lookup failed: "+err.Error(), "needed only for fly.region = auto; pin a region with `satmux-flight config set fly.region lhr`")
+			addRaw(doctor.Warn, "internet exit", "lookup failed: "+err.Error(), "needed only for fly.region = auto; pin a region with `satmux-flight config set fly.region lhr`")
 		} else {
 			exit = info
 			det := fmt.Sprintf("%s, %s, %s", info.Org, info.City, info.Country)
-			if info.HasLoc && cfg.Get("backend") == "fly" && cfg.Get("fly.region") == "auto" {
-				det += " -> Fly region " + netinfo.Nearest(netinfo.Provisionable, info.Lat, info.Lon).Code
+			if f, ok := be.(*fly.Fly); ok && info.HasLoc && cfg.Get("fly.region") == "auto" && login == nil {
+				// The same candidates `up` picks from, so doctor never names a region up would not use.
+				det += " -> Fly region " + netinfo.Nearest(f.Candidates(ctx), info.Lat, info.Lon).Code
 			}
 			add(doctor.OK, "internet exit", det, "")
 		}
@@ -93,11 +102,13 @@ func (d *DoctorCmd) Run(a *App) error {
 	_ = exit
 
 	clientUp := a.checkClient(cfg, add)
-	a.checkNode(cfg, be, berr, login, d.Offline, add)
+	a.checkNode(cfg, be, berr, login, d.Offline, d.Fetch, add, addRaw)
 	a.checkProxies(cfg, clientUp, add)
 	checkTailscale(add)
 	if d.Fetch {
-		if !clientUp {
+		if d.Offline {
+			add(doctor.Skip, "test fetch", "skipped (--offline)", "")
+		} else if !clientUp {
 			add(doctor.Fail, "test fetch", "the client is not running", "satmux-flight up")
 		} else if err := testFetch(ctx, cfg); err != nil {
 			add(doctor.Fail, "test fetch", err.Error(), "run `satmux-flight status`; the relay may be down")
@@ -109,13 +120,14 @@ func (d *DoctorCmd) Run(a *App) error {
 	if d.Fix {
 		a.offerFixes(rep)
 	}
+	if d.Report {
+		rep = rep.Shareable()
+	}
 	switch {
 	case d.JSON:
 		if err := rep.JSON(a.Out); err != nil {
 			return err
 		}
-	case d.Report:
-		rep.RedactedText(a.Out)
 	default:
 		rep.Text(a.Out)
 		if f, w := rep.Counts(); f+w > 0 {
@@ -160,10 +172,10 @@ func (a *App) checkTools(cfg *config.Config, add func(doctor.Level, string, stri
 
 type adder = func(doctor.Level, string, string, string, ...string)
 
-func (a *App) checkConfig(cfg *config.Config, cfgErr error, add adder) {
+func (a *App) checkConfig(cfg *config.Config, cfgErr error, add, addRaw adder) {
 	switch {
 	case cfgErr != nil:
-		add(doctor.Fail, "config", cfgErr.Error(), "fix the file, or move it aside to use the defaults: "+cfg.Paths.Config)
+		addRaw(doctor.Fail, "config", cfgErr.Error(), "fix the file, or move it aside to use the defaults: "+cfg.Paths.Config)
 	case cfg.Source("backend") == config.SourceDefault && !fileExists(cfg.Paths.Config):
 		add(doctor.OK, "config", "no config file: built-in defaults ("+cfg.Paths.Config+" is written only by `config init` or `config set`)", "")
 	default:
@@ -244,7 +256,7 @@ func (a *App) checkClient(cfg *config.Config, add adder) bool {
 	return true
 }
 
-func (a *App) checkNode(cfg *config.Config, be backend.Backend, berr, login error, offline bool, add adder) {
+func (a *App) checkNode(cfg *config.Config, be backend.Backend, berr, login error, offline, probe bool, add, addRaw adder) {
 	if berr != nil || offline || login != nil {
 		return
 	}
@@ -252,11 +264,13 @@ func (a *App) checkNode(cfg *config.Config, be backend.Backend, berr, login erro
 	defer cancel()
 	st, err := be.Status(ctx)
 	if err != nil {
-		add(doctor.Warn, "node", err.Error(), "")
+		addRaw(doctor.Warn, "node", err.Error(), "")
 		return
 	}
-	add(doctor.OK, "node", strings.ReplaceAll(st, "\n", "; "), "")
-	if ep := strings.Fields(readFile(stPath(cfg, "endpoint"))); len(ep) >= 2 {
+	addRaw(doctor.OK, "node", strings.ReplaceAll(st, "\n", "; "), "")
+	// Dialing the relay port wakes a stopped Fly machine, so it runs only when asked for (--fetch) and only
+	// for a session that is still recorded.
+	if ep := strings.Fields(readFile(stPath(cfg, "endpoint"))); probe && readSession(cfg.Paths.State) != nil && len(ep) >= 2 {
 		c, err := net.DialTimeout("tcp", net.JoinHostPort(ep[0], ep[1]), 6*time.Second)
 		if err != nil {
 			add(doctor.Warn, "relay port", ep[0]+":"+ep[1]+" does not answer (a stopped Fly machine wakes on the first connection)", "satmux-flight up")
@@ -284,7 +298,7 @@ func (a *App) checkProxies(cfg *config.Config, clientUp bool, add adder) {
 	if runtime.GOOS != "darwin" {
 		return
 	}
-	local, err := route.LocalProxies()
+	local, err := route.LocalProxies(proxyPorts(cfg))
 	if err != nil {
 		add(doctor.Warn, "Mac proxies", "could not read: "+err.Error(), "")
 		return
@@ -295,7 +309,7 @@ func (a *App) checkProxies(cfg *config.Config, clientUp bool, add adder) {
 	case clientUp:
 		add(doctor.OK, "Mac proxies", "on, pointing at the running client", "")
 	default:
-		add(doctor.Fail, "Mac proxies", "a proxy points at this Mac but no client answers: all traffic is blocked ("+strings.Join(local, "; ")+")",
+		add(doctor.Fail, "Mac proxies", "a proxy points at this tool's client port but no client answers: all traffic is blocked ("+strings.Join(local, "; ")+")",
 			"satmux-flight off", a.Self, "off", "--now")
 	}
 }

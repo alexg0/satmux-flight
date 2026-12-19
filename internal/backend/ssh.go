@@ -120,6 +120,20 @@ func (s *SSH) binary(ctx context.Context) (string, error) {
 		"the server is Linux %s but this machine is %s/%s: set ssh.binary to a Linux build of satmux-flight", f[1], runtime.GOOS, runtime.GOARCH)
 }
 
+// aliveCmd is true only when the pid file names a live process that is this relay. A pid file can outlive
+// its process, and the number may by then belong to something else on a shared server.
+func aliveCmd(d string) string {
+	return `p=$(cat ` + d + `/pid 2>/dev/null); [ -n "$p" ] && ps -p "$p" -o args= 2>/dev/null | grep -F -q "relay --listen"`
+}
+
+// stopCmd stops that relay, waits for it to exit, fails if it will not, then removes the pid, version and key
+// files. It never signals a process it cannot identify as this relay.
+func stopCmd(d string) string {
+	return aliveCmd(d) + `; if [ $? -eq 0 ]; then kill "$p" || exit 1; i=0; while kill -0 "$p" 2>/dev/null && [ $i -lt 20 ]; do sleep 0.25; i=$((i+1)); done; ` +
+		`if kill -0 "$p" 2>/dev/null; then kill -9 "$p" 2>/dev/null; sleep 0.5; kill -0 "$p" 2>/dev/null && exit 1; fi; fi; ` +
+		`rm -f ` + d + `/pid ` + d + `/version ` + d + `/key; true`
+}
+
 func sha(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:8]) }
 
 func (s *SSH) Up(ctx context.Context, key string) (Endpoint, error) {
@@ -137,9 +151,9 @@ func (s *SSH) Up(ctx context.Context, key string) (Endpoint, error) {
 	d, port := q(s.dir()), strconv.Itoa(s.Port)
 	want := sha(bb) + "-" + sha([]byte(key))
 
-	have, _ := s.run(ctx, nil, "cat "+d+"/version 2>/dev/null; if [ -f "+d+"/pid ] && kill -0 $(cat "+d+"/pid) 2>/dev/null; then echo running; fi")
+	have, _ := s.run(ctx, nil, "cat "+d+"/version 2>/dev/null; if "+aliveCmd(d)+"; then echo running; fi")
 	if strings.TrimSpace(have) != want+"\nrunning" {
-		if _, err := s.run(ctx, nil, "mkdir -p "+d+" && chmod 700 "+d+" && if [ -f "+d+"/pid ]; then kill $(cat "+d+"/pid) 2>/dev/null; rm -f "+d+"/pid; fi"); err != nil {
+		if _, err := s.run(ctx, nil, "mkdir -p "+d+" && chmod 700 "+d+" && { "+stopCmd(d)+"; }"); err != nil {
 			return Endpoint{}, err
 		}
 		if _, err := s.run(ctx, bytes.NewReader([]byte(key+"\n")), "umask 077 && cat > "+d+"/key.new && mv "+d+"/key.new "+d+"/key"); err != nil {
@@ -175,7 +189,7 @@ func (s *SSH) Status(ctx context.Context) (string, error) {
 		return "", err
 	}
 	d := q(s.dir())
-	out, err := s.run(ctx, nil, "if [ -f "+d+"/pid ] && kill -0 $(cat "+d+"/pid) 2>/dev/null; then echo running; else echo stopped; fi")
+	out, err := s.run(ctx, nil, "if "+aliveCmd(d)+"; then echo running; else echo stopped; fi")
 	if err != nil {
 		return "", err
 	}
@@ -185,7 +199,7 @@ func (s *SSH) Status(ctx context.Context) (string, error) {
 // stop kills the relay and removes the key. The host and its other files are left alone.
 func (s *SSH) stop(ctx context.Context) error {
 	d := q(s.dir())
-	_, err := s.run(ctx, nil, "if [ -f "+d+"/pid ]; then kill $(cat "+d+"/pid) 2>/dev/null; rm -f "+d+"/pid "+d+"/version; fi; rm -f "+d+"/key")
+	_, err := s.run(ctx, nil, stopCmd(d))
 	return err
 }
 

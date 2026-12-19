@@ -37,7 +37,7 @@ func logger() *slog.Logger { return slog.New(slog.NewTextHandler(os.Stderr, nil)
 
 // Run supervises until told to stop or the deadline passes.
 func (d *DaemonCmd) Run(a *App) error {
-	cfg, err := a.load(nil)
+	cfg, err := a.loadActive(nil)
 	if err != nil {
 		return err
 	}
@@ -68,6 +68,28 @@ func (d *DaemonCmd) Run(a *App) error {
 			_ = child.Process.Kill()
 		}
 	}
+	// shutdown runs the shared teardown. A failure keeps the reason, so every tick retries the same
+	// restore, stop, end-node sequence until it completes; the client is not restarted meanwhile.
+	shutdownReason := ""
+	shutdown := func(guard func() bool) (done bool) {
+		scfg, err := a.loadActive(nil)
+		if err != nil {
+			log.Error("shutdown: cannot read the config; will retry", "err", err)
+			return false
+		}
+		delay, _ := duration.Parse(scfg.Get("delete_after"), true)
+		ran, err := a.teardown(ctx, scfg, delay, shutdownReason, func() error { killChild(); return nil }, guard)
+		if err != nil {
+			log.Error("shutdown failed; will retry", "err", err)
+			return false
+		}
+		if !ran {
+			shutdownReason = ""
+			return false
+		}
+		_ = os.Remove(stPath(cfg, "client.pid"))
+		return true
+	}
 	startChild()
 	tick := time.NewTicker(15 * time.Second)
 	defer tick.Stop()
@@ -78,6 +100,9 @@ func (d *DaemonCmd) Run(a *App) error {
 			killChild()
 			return nil
 		case err := <-exited:
+			if shutdownReason != "" {
+				continue
+			}
 			log.Warn("client exited; restarting", "err", err)
 			select {
 			case <-ctx.Done():
@@ -87,35 +112,25 @@ func (d *DaemonCmd) Run(a *App) error {
 			startChild()
 			badSince = time.Now()
 		case <-tick.C:
-			if dl := readInt(stPath(cfg, "deadline")); dl > 0 && time.Now().Unix() >= dl {
-				be, err := a.buildBackend(cfg)
-				if err != nil {
-					log.Error("auto-off", "err", err)
-					continue
-				}
-				delay, _ := duration.Parse(cfg.Get("delete_after"), true)
-				if err := a.doOff(ctx, cfg, be, delay, "timeout", false); err != nil {
-					log.Error("auto-off failed; will retry", "err", err)
-					continue
-				}
-				killChild()
-				_ = os.Remove(stPath(cfg, "client.pid"))
-				return nil
+			expired := func() bool { dl := readInt(stPath(cfg, "deadline")); return dl > 0 && time.Now().Unix() >= dl }
+			if shutdownReason == "" && expired() {
+				shutdownReason = "timeout"
 			}
-			if !badSince.IsZero() {
+			if shutdownReason == "" && !badSince.IsZero() {
 				if st, err := fetchStatus(cfg); err == nil && st.CarriersUp >= 1 {
 					badSince = time.Time{}
 				} else if time.Since(badSince) > 90*time.Second {
 					log.Error("client did not reconnect; turning off")
-					be, _ := a.buildBackend(cfg)
-					delay, _ := duration.Parse(cfg.Get("delete_after"), true)
-					if be != nil {
-						_ = a.doOff(ctx, cfg, be, delay, "client failed to restart", false)
-					}
-					killChild()
-					_ = os.Remove(stPath(cfg, "client.pid"))
-					return nil
+					shutdownReason = "client failed to restart"
 				}
+			}
+			if shutdownReason == "" {
+				continue
+			}
+			// The deadline is re-read under the lock: an `up` that renewed the session while this waited wins.
+			guard := func() bool { return shutdownReason != "timeout" || expired() }
+			if shutdown(guard) {
+				return nil
 			}
 		}
 	}
@@ -128,7 +143,7 @@ func readInt(path string) int64 {
 
 // Run runs the client until stopped.
 func (c *ClientCmd) Run(a *App) error {
-	cfg, err := a.load(nil)
+	cfg, err := a.loadActive(nil)
 	if err != nil {
 		return err
 	}
@@ -175,7 +190,8 @@ type ReapCmd struct{}
 
 // Run loops until nothing is pending.
 func (ReapCmd) Run(a *App) error {
-	cfg, err := a.load(nil)
+	// The reaper only ever finishes a Fly delete, so it is pinned to fly whatever the config says now.
+	cfg, err := a.load(map[string]string{"backend": "fly"})
 	if err != nil {
 		return err
 	}

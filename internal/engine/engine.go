@@ -98,7 +98,6 @@ var ghTLS *tls.Config
 // serveGh answers gh's http_unix_socket. gh sends plain HTTP over the socket with the real host in the Host
 // header; each request is sent on as HTTPS through the local proxy, so TLS to GitHub is verified on the Mac.
 func serveGh(path, proxyAddr string, log *slog.Logger) (func(), error) {
-	_ = os.Remove(path)
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
@@ -110,6 +109,14 @@ func serveGh(path, proxyAddr string, log *slog.Logger) (func(), error) {
 	}
 	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || int(st.Uid) != os.Getuid() || fi.Mode().Perm()&0o077 != 0 || !fi.IsDir() {
 		return nil, fmt.Errorf("gh socket folder %s must be a directory owned by you with mode 0700", dir)
+	}
+	// Only now is it safe to clear an old socket: the folder is ours, and a path that is not a socket is
+	// never removed.
+	if li, err := os.Lstat(path); err == nil {
+		if li.Mode()&os.ModeSocket == 0 {
+			return nil, fmt.Errorf("gh socket path %s exists and is not a socket", path)
+		}
+		_ = os.Remove(path)
 	}
 	ln, err := net.Listen("unix", path)
 	if err != nil {

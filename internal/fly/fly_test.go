@@ -31,7 +31,7 @@ func newRig(t *testing.T) *rig {
 		Bin: abs, Org: "personal", Region: "auto", Version: "0.1.0", MemoryMB: 256, Port: 8443,
 		StateDir: t.TempDir(),
 		Now:      func() time.Time { return r.now },
-		Spawn:    func(time.Duration) error { r.spawn++; return nil },
+		Spawn:    func() error { r.spawn++; return nil },
 		Exit: func(context.Context) (netinfo.Info, error) {
 			return netinfo.Info{Lat: 48.85, Lon: 2.35, HasLoc: true, Org: "AS206433 SITA"}, nil // Paris
 		},
@@ -163,7 +163,7 @@ func TestOwnershipAndLeftovers(t *testing.T) {
 	if len(nodes) != 2 || !nodes[0].Current || !nodes[1].Leftover || nodes[1].Owned {
 		t.Errorf("nodes %+v", nodes)
 	}
-	gone, err := r.f.DeleteLeftovers(ctx)
+	gone, err := r.f.DeleteLeftovers(ctx, []string{"satmux-temp-lax-abcdef"})
 	if err != nil || len(gone) != 1 || gone[0] != "satmux-temp-lax-abcdef" {
 		t.Fatalf("gone=%v err=%v", gone, err)
 	}
@@ -257,5 +257,67 @@ func TestCheckExitCodes(t *testing.T) {
 		if mode == "proxy" && !strings.Contains(err.Error(), "stale") {
 			t.Errorf("unreachable message should name a stale proxy: %v", err)
 		}
+	}
+}
+
+// Intent (spec, one app only): when flyctl fails after Fly may have made the app, the name is already the
+// current node, so off deletes it instead of stranding a paid app.
+func TestAmbiguousCreateIsStillDeletedByDown(t *testing.T) {
+	r := newRig(t)
+	t.Setenv("FAKE_CREATE_AMBIG", "1")
+	if _, err := r.f.Up(context.Background(), testKey); err == nil {
+		t.Fatal("create failure not reported")
+	}
+	if len(r.apps()) != 1 {
+		t.Fatalf("fake should hold the app Fly made: %v", r.apps())
+	}
+	if _, err := r.f.Down(context.Background(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.apps()) != 0 {
+		t.Errorf("app left on Fly: %v", r.apps())
+	}
+	if b, _ := os.ReadFile(filepath.Join(r.f.dir(), "owned-apps")); strings.TrimSpace(string(b)) != "" {
+		t.Errorf("deleted app still in the journal: %q", b)
+	}
+}
+
+// Intent (spec, one IPv4): an IP listing that fails is unknown, not empty, so no second address is allocated.
+func TestIPListFailureDoesNotAllocate(t *testing.T) {
+	r := newRig(t)
+	t.Setenv("FAKE_FAIL", "ips list")
+	if _, err := r.f.Up(context.Background(), testKey); err == nil {
+		t.Fatal("ips list failure not reported")
+	}
+	if n := r.count("ips allocate-v4"); n != 0 {
+		t.Errorf("allocated %d address(es) while the listing was unreadable", n)
+	}
+}
+
+// Intent (spec): region auto only picks regions Fly still lists; flyctl omits retired ones.
+func TestAutoRegionSkipsRegionsMissingFromFlyListing(t *testing.T) {
+	r := newRig(t)
+	t.Setenv("FAKE_REGIONS", "iad sjc sin nrt") // no lhr, no fra
+	ep, err := r.f.Up(context.Background(), testKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(ep.ID, "satmux-temp-iad-") {
+		t.Errorf("Paris exit with lhr and fra unlisted: got %s, want iad", ep.ID)
+	}
+}
+
+// Intent: nodes --delete removes exactly what the user confirmed, nothing newer.
+func TestDeleteLeftoversOnlyConfirmedNames(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	ep, _ := r.f.Up(ctx, testKey)
+	os.WriteFile(filepath.Join(r.fake, "apps"), []byte(ep.ID+"\nsatmux-temp-lax-abcdef\nsatmux-temp-sin-123abc\n"), 0o600)
+	gone, err := r.f.DeleteLeftovers(ctx, []string{"satmux-temp-lax-abcdef", ep.ID})
+	if err != nil || len(gone) != 1 || gone[0] != "satmux-temp-lax-abcdef" {
+		t.Fatalf("gone=%v err=%v (the current node and unconfirmed nodes must stay)", gone, err)
+	}
+	if left := strings.Join(r.apps(), " "); !strings.Contains(left, "sin-123abc") || !strings.Contains(left, ep.ID) {
+		t.Errorf("deleted something not confirmed: %s", left)
 	}
 }

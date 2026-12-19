@@ -19,7 +19,7 @@ type ConfigCmd struct {
 	Show  ConfigShowCmd  `cmd:"" default:"1" help:"Print every setting and where its value comes from."`
 	Path  ConfigPathCmd  `cmd:"" help:"Print the config file, key file and state folder paths."`
 	Key   ConfigKeyCmd   `cmd:"" help:"Print the relay key (a secret) for a relay you start yourself, making the key file if needed."`
-	Edit  ConfigEditCmd  `cmd:"" help:"Open the config file in $EDITOR (writes the defaults first if there is no file)."`
+	Edit  ConfigEditCmd  `cmd:"" help:"Open the existing config file in $EDITOR (create it first with config init or config set)."`
 }
 
 // ConfigInitCmd writes the full default file.
@@ -137,15 +137,12 @@ type ConfigEditCmd struct{}
 func (ConfigEditCmd) Run(a *App) error {
 	p := config.FindPaths(os.Getenv)
 	if _, err := os.Stat(p.Config); err != nil {
-		if err := config.Init(p.Config, false); err != nil {
-			return err
-		}
+		return usageErr("there is no config file at %s; `satmux-flight config init` or `config set` creates it", p.Config)
 	}
-	ed := os.Getenv("EDITOR")
-	if ed == "" {
-		ed = "vi"
+	parts := strings.Fields(os.Getenv("EDITOR"))
+	if len(parts) == 0 {
+		parts = []string{"vi"}
 	}
-	parts := strings.Fields(ed)
 	cmd := exec.Command(parts[0], append(parts[1:], p.Config)...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	return cmd.Run()

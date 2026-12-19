@@ -6,7 +6,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -76,7 +78,7 @@ func TestSSHLifecycleOnStandIn(t *testing.T) {
 	}
 }
 
-func TestSSHRefusesNonLinuxBinaryAndDashHost(t *testing.T) {
+func TestSSHRefusesDashHostAndMissingHost(t *testing.T) {
 	if err := (&SSH{Host: "-oProxyCommand=x"}).Check(context.Background()); CodeOf(err) != ExitUsage {
 		t.Errorf("dash host: %v", err)
 	}
@@ -157,13 +159,75 @@ esac`)
 	}
 }
 
-func TestParseEndpointRejectsMissingOrBadLine(t *testing.T) {
-	for _, s := range []string{"", "hello", "ENDPOINT h notaport id", "ENDPOINT h 99999 id"} {
+// Intent (spec): the endpoint line is "ENDPOINT <host> <port> <id>" and is the last line.
+func TestParseEndpointFollowsTheContract(t *testing.T) {
+	for _, s := range []string{"", "hello", "ENDPOINT h notaport id", "ENDPOINT h 99999 id", "ENDPOINT h 8443", "ENDPOINT h 8443 id\nand then more"} {
 		if _, err := ParseEndpoint(s); err == nil {
 			t.Errorf("ParseEndpoint(%q) accepted", s)
 		}
 	}
-	if e, err := ParseEndpoint("log\nENDPOINT h 8443\n"); err != nil || e.ID != "node" {
+	if e, err := ParseEndpoint("log\nENDPOINT h 8443 id-1\n"); err != nil || e != (Endpoint{"h", 8443, "id-1"}) {
 		t.Errorf("%+v %v", e, err)
+	}
+}
+
+// Intent (spec): plugin exit codes 2 to 6 keep their meaning, and the relay key never reaches an error message.
+func TestPluginExitCodesAndKeyRedaction(t *testing.T) {
+	writePlugin(t, "codes", `
+case "$1" in
+  check) exit "$CODE" ;;
+  up) cat >/dev/null; echo "got key: $(cat /dev/null)" ; echo "bad THE-KEY here" >&2; exit 6 ;;
+esac`)
+	p := &Plugin{PluginName: "codes"}
+	for _, c := range []int{2, 3, 4, 5, 6, 9} {
+		t.Setenv("CODE", strconv.Itoa(c))
+		want := c
+		if c == 9 {
+			want = ExitBackend
+		}
+		if got := CodeOf(p.Check(context.Background())); got != want {
+			t.Errorf("plugin exit %d became %d, want %d", c, got, want)
+		}
+	}
+	_, err := p.Up(context.Background(), "THE-KEY")
+	if err == nil || strings.Contains(err.Error(), "THE-KEY") || CodeOf(err) != ExitClient {
+		t.Errorf("up error must keep code 6 and hide the key: %v", err)
+	}
+}
+
+// Intent (spec): the ssh backend only accepts a Linux server; it never copies a binary to anything else.
+func TestSSHRejectsNonLinuxServer(t *testing.T) {
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "ssh")
+	os.WriteFile(fake, []byte("#!/bin/sh\necho 'Darwin arm64'\n"), 0o755)
+	_, err := (&SSH{Host: "me@mac", SSHBin: fake, Binary: "unused"}).Up(context.Background(), "k")
+	if CodeOf(err) != ExitBackend || !strings.Contains(err.Error(), "needs a Linux server") {
+		t.Errorf("non-Linux host accepted: %v", err)
+	}
+}
+
+// Intent: down must not signal a process that is not this relay, even if the pid file names a live pid.
+func TestSSHDownIgnoresForeignPid(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("FAKE_REMOTE_HOME", home)
+	// A live process whose command line mentions "relay" but is not the relay: a loose match would signal it.
+	sleeper := exec.Command("sh", "-c", "sleep 30 & wait", "relay")
+	sleeper.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := sleeper.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Kill(-sleeper.Process.Pid, syscall.SIGKILL)
+	os.MkdirAll(filepath.Join(home, ".satmux-flight"), 0o700)
+	os.WriteFile(filepath.Join(home, ".satmux-flight", "pid"), []byte(strconv.Itoa(sleeper.Process.Pid)+"\n"), 0o600)
+	fakessh, _ := filepath.Abs("testdata/fakessh.sh")
+	s := &SSH{Host: "me@vps", Dir: ".satmux-flight", SSHBin: fakessh}
+	if st, _ := s.Status(context.Background()); !strings.Contains(st, "stopped") {
+		t.Errorf("a foreign pid was reported as the relay: %q", st)
+	}
+	if _, err := s.Down(context.Background(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Kill(sleeper.Process.Pid, 0); err != nil {
+		t.Errorf("down killed a process that is not the relay: %v", err)
 	}
 }
