@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/alexg0/satmux-flight/internal/config"
 	"github.com/alexg0/satmux-flight/internal/duration"
 	"github.com/alexg0/satmux-flight/internal/engine"
 	"github.com/alexg0/satmux-flight/internal/fly"
@@ -97,7 +98,7 @@ func (d *DaemonCmd) Run(a *App) error {
 			return false
 		}
 		delay, _ := duration.Parse(scfg.Get("delete_after"), true)
-		ran, err := a.teardown(ctx, scfg, delay, shutdownReason, killChild, guard)
+		ran, err := a.teardown(ctx, scfg, delay, shutdownReason, func(*config.Config) error { return killChild() }, guard)
 		if err != nil {
 			log.Error("shutdown failed; will retry", "err", err)
 			return false
@@ -137,7 +138,7 @@ func (d *DaemonCmd) Run(a *App) error {
 				shutdownReason = "timeout"
 			}
 			if shutdownReason == "" && !badSince.IsZero() {
-				if st, err := fetchStatus(cfg); err == nil && st.CarriersUp >= 1 {
+				if st, err := ownedStatus(cfg); err == nil && st.CarriersUp >= 1 {
 					badSince = time.Time{}
 				} else if time.Since(badSince) > 90*time.Second {
 					log.Error("client did not reconnect; turning off")
@@ -215,7 +216,7 @@ type ReapCmd struct{}
 // Run loops until nothing is pending.
 func (ReapCmd) Run(a *App) error {
 	// The reaper only ever finishes a Fly delete, so it is pinned to fly whatever the config says now.
-	cfg, err := a.load(map[string]string{"backend": "fly"})
+	cfg, err := a.loadForCleanup(map[string]string{"backend": "fly"})
 	if err != nil {
 		return err
 	}

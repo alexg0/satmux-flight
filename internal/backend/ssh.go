@@ -120,14 +120,19 @@ func (s *SSH) binary(ctx context.Context) (string, error) {
 		"the server is Linux %s but this machine is %s/%s: set ssh.binary to a Linux build of satmux-flight", f[1], runtime.GOOS, runtime.GOARCH)
 }
 
+// lstart is the remote shell's reading of a process's start time, with spaces normalised.
+const lstart = `ps -p "$p" -o lstart= 2>/dev/null | sed 's/^ *//; s/  */ /g'`
+
 // aliveCmd is true only when the pid file names a live process that is this relay. A pid file can outlive
 // its process, and the number may by then belong to something else on a shared server.
 //
-// It matches the full command line: this folder's absolute relay path and this port, so another instance of
-// the same program (another folder or port) on the server is never taken for this one.
+// The pid file holds the pid and the process's start time, and both must still match, as well as the full
+// command line: this folder's absolute relay path and this port. Another instance of the same program, or a
+// process that reused the number, is never taken for this one.
 func aliveCmd(d, port string) string {
-	return `p=$(cat ` + d + `/pid 2>/dev/null); want="$(cd ` + d + ` 2>/dev/null && pwd -P)/relay relay --listen :` + port + `"; ` +
-		`[ -n "$p" ] && ps -p "$p" -o args= 2>/dev/null | grep -F -q -- "$want"`
+	return `p=$(sed -n 1p ` + d + `/pid 2>/dev/null); st=$(sed -n 2p ` + d + `/pid 2>/dev/null); ` +
+		`want="$(cd ` + d + ` 2>/dev/null && pwd -P)/relay relay --listen :` + port + `"; ` +
+		`[ -n "$p" ] && [ -n "$st" ] && [ "$(` + lstart + `)" = "$st" ] && ps -p "$p" -o args= 2>/dev/null | grep -F -q -- "$want"`
 }
 
 // stopCmd stops that relay, waits for it to exit, fails if it will not, then removes the pid, version and key
@@ -135,7 +140,7 @@ func aliveCmd(d, port string) string {
 func stopCmd(d, port string) string {
 	// The identity is checked again before the forced kill and after it, so a number reused meanwhile is
 	// neither signalled nor reported as this relay.
-	mine := `{ ps -p "$p" -o args= 2>/dev/null | grep -F -q -- "$want"; }`
+	mine := `{ [ "$(` + lstart + `)" = "$st" ] && ps -p "$p" -o args= 2>/dev/null | grep -F -q -- "$want"; }`
 	return aliveCmd(d, port) + `; if [ $? -eq 0 ]; then kill "$p" || exit 1; i=0; while kill -0 "$p" 2>/dev/null && [ $i -lt 20 ]; do sleep 0.25; i=$((i+1)); done; ` +
 		`if kill -0 "$p" 2>/dev/null; then ` + mine + ` && kill -9 "$p" 2>/dev/null; sleep 0.5; ` + mine + ` && exit 1; fi; fi; ` +
 		`rm -f ` + d + `/pid ` + d + `/version ` + d + `/key`
@@ -169,8 +174,8 @@ func (s *SSH) Up(ctx context.Context, key string) (Endpoint, error) {
 		if _, err := s.run(ctx, bytes.NewReader(bb), "cat > "+d+"/relay.new && chmod 700 "+d+"/relay.new && mv "+d+"/relay.new "+d+"/relay"); err != nil {
 			return Endpoint{}, err
 		}
-		start := fmt.Sprintf("cd %s && { SATMUX_FLIGHT_KEY=\"$(cat key)\" nohup \"$(pwd -P)/relay\" relay --listen :%s </dev/null >relay.log 2>&1 & echo $! > pid; echo %s > version; }",
-			d, port, want)
+		start := fmt.Sprintf("cd %s && { SATMUX_FLIGHT_KEY=\"$(cat key)\" nohup \"$(pwd -P)/relay\" relay --listen :%s </dev/null >relay.log 2>&1 & p=$!; { echo $p; %s; } > pid; echo %s > version; }",
+			d, port, lstart, want)
 		if _, err := s.run(ctx, nil, start); err != nil {
 			return Endpoint{}, err
 		}

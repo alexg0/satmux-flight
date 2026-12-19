@@ -287,8 +287,9 @@ func (f *Fly) stamp(file, name string) error {
 // reconcile settles an interrupted create against Fly's app list. A proposed name that now exists was made by
 // this tool (it was random and absent when proposed), so it becomes ours, with Fly's id recorded as its
 // identity. One that does not show yet stays open for settleWindow and is returned, so no second app is made
-// meanwhile; after that it is forgotten.
-func (f *Fly) reconcile(rows [][2]string) (open string, err error) {
+// meanwhile. It is forgotten only when forget is set (the user is ending the node) and settleWindow has
+// passed, so an automatic retry can never repeat a create or a billable request that may have happened.
+func (f *Fly) reconcile(rows [][2]string, forget bool) (open string, err error) {
 	p, at := f.stamped("create-proposal")
 	if p == "" {
 		return "", nil
@@ -298,7 +299,9 @@ func (f *Fly) reconcile(rows [][2]string) (open string, err error) {
 			if err := f.addOwned(p); err != nil {
 				return "", err
 			}
-			f.recordID(p, r[1])
+			if err := f.recordID(p, r[1]); err != nil {
+				return "", err
+			}
 			if f.Current() == "" {
 				if err := f.writeFile("current-app", p); err != nil {
 					return "", err
@@ -308,29 +311,34 @@ func (f *Fly) reconcile(rows [][2]string) (open string, err error) {
 			return "", nil
 		}
 	}
-	if f.now().Sub(at) < settleWindow {
+	if !forget || f.now().Sub(at) < settleWindow {
 		return p, nil
 	}
 	_ = os.Remove(filepath.Join(f.dir(), "create-proposal"))
 	return "", nil
 }
 
-// sameApp is true when app is in the list and, where an id was recorded, still has that id.
+// sameApp is true when app is in the list and still has the id recorded when this tool made it. Without a
+// recorded id nothing proves it is ours, so it is never the same app.
 func (f *Fly) sameApp(rows [][2]string, app string) bool {
 	rec := f.readFile("id-" + app)
+	if rec == "" {
+		return false
+	}
 	for _, r := range rows {
 		if r[0] == app {
-			return rec == "" || rec == r[1]
+			return rec == r[1]
 		}
 	}
 	return false
 }
 
 // recordID keeps Fly's id for an app of ours; later deletes act only on the app that still has this id.
-func (f *Fly) recordID(app, id string) {
-	if id != "" {
-		_ = f.writeFile("id-"+app, id)
+func (f *Fly) recordID(app, id string) error {
+	if id == "" {
+		return fmt.Errorf("Fly gave no id for %s, so it cannot be told apart from another app of that name", app)
 	}
+	return f.writeFile("id-"+app, id)
 }
 
 // pending returns the scheduled delete: when and which app.
@@ -590,10 +598,10 @@ func (f *Fly) Up(ctx context.Context, key string) (backend.Endpoint, error) {
 	if err != nil {
 		return backend.Endpoint{}, err // cannot see Fly: never guess "none" and create a duplicate
 	}
-	if open, err := f.reconcile(rows); err != nil {
+	if open, err := f.reconcile(rows, false); err != nil {
 		return backend.Endpoint{}, err
 	} else if open != "" {
-		return backend.Endpoint{}, backend.Errf(backend.ExitBackend, "wait a few minutes and run `satmux-flight up` again, or run `satmux-flight off --now`",
+		return backend.Endpoint{}, backend.Errf(backend.ExitBackend, "wait a few minutes and run `satmux-flight up` again; if it never appears, run `satmux-flight off --now` after ten minutes",
 			"an earlier create of %s was not confirmed; no second app is made until it is", open)
 	}
 	var existing []string
@@ -651,15 +659,27 @@ func (f *Fly) Up(ctx context.Context, key string) (backend.Endpoint, error) {
 		if r := f.run(ctx, quick, "", "apps", "create", app, "--org", f.Org); r.err != nil {
 			return backend.Endpoint{}, f.fail("fly apps create", r)
 		}
-		if err := f.addOwned(app); err != nil {
+		// The app is ours only once Fly's list shows it with an id; until then the proposal stays open and the
+		// next up or off settles it (see reconcile).
+		now, err := f.appRows(ctx)
+		if err != nil {
 			return backend.Endpoint{}, err
 		}
-		if now, err := f.appRows(ctx); err == nil {
-			for _, r := range now {
-				if r[0] == app {
-					f.recordID(app, r[1])
-				}
+		id := ""
+		for _, r := range now {
+			if r[0] == app {
+				id = r[1]
 			}
+		}
+		if id == "" {
+			return backend.Endpoint{}, backend.Errf(backend.ExitBackend, "wait a few minutes and run `satmux-flight up` again",
+				"%s was created but Fly's list does not show it yet; it is kept pending", app)
+		}
+		if err := f.recordID(app, id); err != nil {
+			return backend.Endpoint{}, err
+		}
+		if err := f.addOwned(app); err != nil {
+			return backend.Endpoint{}, err
 		}
 		if err := f.writeFile("current-app", app); err != nil {
 			return backend.Endpoint{}, err
@@ -693,10 +713,10 @@ func (f *Fly) Up(ctx context.Context, key string) (backend.Endpoint, error) {
 	if ip != "" {
 		_ = os.Remove(filepath.Join(f.dir(), "alloc-pending"))
 	} else {
-		// An allocation that failed ambiguously may still have been billed: until the list shows it or
-		// settleWindow passes, no second address is requested.
-		if p, at := f.stamped("alloc-pending"); p == app && f.now().Sub(at) < settleWindow {
-			return backend.Endpoint{}, backend.Errf(backend.ExitBackend, "wait a few minutes and run `satmux-flight up` again",
+		// An allocation that failed ambiguously may still have been billed: until the list shows it, or the
+		// node is ended, no second address is requested.
+		if p, _ := f.stamped("alloc-pending"); p == app {
+			return backend.Endpoint{}, backend.Errf(backend.ExitBackend, "wait a few minutes and run `satmux-flight up` again; if it never appears, run `satmux-flight off --now`",
 				"an earlier address request for %s is not confirmed yet; no second address is requested until it is", app)
 		}
 		if err := f.stamp("alloc-pending", app); err != nil {
@@ -765,6 +785,9 @@ func (f *Fly) destroyApp(ctx context.Context, app, shownID string, explicit bool
 			continue
 		}
 		want := f.readFile("id-" + app)
+		if !explicit && want == "" {
+			return backend.Errf(backend.ExitBackend, "run `satmux-flight nodes` to see it", "refusing to delete %s: no id was recorded when it was created, so it cannot be told apart from another app of that name", app)
+		}
 		if explicit {
 			want = shownID
 			if want == "" {
@@ -783,6 +806,7 @@ func (f *Fly) destroyApp(ctx context.Context, app, shownID string, explicit bool
 	}
 	_ = os.Remove(filepath.Join(f.dir(), "key-"+app))
 	_ = os.Remove(filepath.Join(f.dir(), "id-"+app))
+	_ = os.Remove(filepath.Join(f.dir(), "alloc-pending"))
 	f.disown(app)
 	f.logf("deleted %s", app)
 	return nil
@@ -794,12 +818,12 @@ func (f *Fly) Status(ctx context.Context) (string, error) {
 	if app == "" {
 		sb.WriteString("node: none")
 	} else {
-		names, err := f.apps(ctx)
+		rows, err := f.appRows(ctx)
 		if err != nil {
 			return "", err
 		}
-		if !contains(names, app) {
-			fmt.Fprintf(&sb, "node: %s recorded but missing on Fly", app)
+		if !f.sameApp(rows, app) {
+			fmt.Fprintf(&sb, "node: %s recorded but missing on Fly, or no longer the app this tool made", app)
 		} else {
 			st, err := f.machineStates(ctx, app)
 			if err != nil {
@@ -837,8 +861,13 @@ func (f *Fly) Down(ctx context.Context, delay time.Duration) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if _, err := f.reconcile(rows); err != nil {
+		// An unconfirmed create is a cleanup still owed: it is reported as an error so the caller keeps its
+		// retry state, and is forgotten only once the settle window has passed.
+		if open, err := f.reconcile(rows, true); err != nil {
 			return "", err
+		} else if open != "" {
+			return "", backend.Errf(backend.ExitBackend, "run `satmux-flight off` again in a few minutes",
+				"an earlier create of %s is not confirmed on Fly yet, so it cannot be ended", open)
 		}
 	}
 	app := f.Current()
@@ -919,7 +948,7 @@ func (f *Fly) Nodes(ctx context.Context) ([]Node, error) {
 	var out []Node
 	for _, r := range rows {
 		if n := r[0]; NameRE.MatchString(n) {
-			out = append(out, Node{App: n, ID: r[1], Current: n == cur, Owned: f.owned(n), Leftover: n != cur})
+			out = append(out, Node{App: n, ID: r[1], Current: n == cur, Owned: f.owned(n) && f.readFile("id-"+n) == r[1], Leftover: n != cur})
 		}
 	}
 	return out, nil

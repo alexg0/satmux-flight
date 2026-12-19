@@ -43,15 +43,21 @@ func procStart(pid int) string {
 	return strings.TrimSpace(string(out))
 }
 
+// writePIDFile records the pid with its start time. Without a start time the process could never be told
+// apart from a later one that reuses the number, so that is an error.
 func writePIDFile(path string, pid int) error {
-	return os.WriteFile(path, []byte(strconv.Itoa(pid)+"\t"+procStart(pid)+"\n"), 0o600)
+	start := procStart(pid)
+	if start == "" {
+		return fmt.Errorf("cannot read the start time of process %d", pid)
+	}
+	return os.WriteFile(path, []byte(strconv.Itoa(pid)+"\t"+start+"\n"), 0o600)
 }
 
-// procOwned returns the pid in a pid file when that process is alive, has every marker in its command line and,
-// when a start time was recorded, started at that time. Otherwise 0.
+// procOwned returns the pid in a pid file when that process is alive, has every marker in its command line and
+// started at the recorded time. A record without a start time proves nothing and returns 0.
 func procOwned(path string, markers ...string) int {
 	pid, start := readProc(path)
-	if !pidIs(pid, markers...) || (start != "" && procStart(pid) != start) {
+	if start == "" || !pidIs(pid, markers...) || procStart(pid) != start {
 		return 0
 	}
 	return pid
@@ -230,16 +236,22 @@ func (a *App) spawnReaper(cfg *config.Config) error {
 // A supervisor blocked on the state lock (an auto-off racing a manual off) cannot stop its child, so the
 // child's own pid file is followed too, after the supervisor is gone and can no longer restart it.
 func stopDaemon(cfg *config.Config) error {
-	if pid := daemonPID(cfg); pid != 0 {
-		_, start := readProc(stPath(cfg, "client.pid"))
-		if err := stopPID(pid, start, "_daemon"); err != nil {
-			return err
-		}
-	}
-	if pid := procOwned(stPath(cfg, "client.child"), "_client", "--http "+httpAddr(cfg)); pid != 0 {
-		_, start := readProc(stPath(cfg, "client.child"))
-		if err := stopPID(pid, start, "_client"); err != nil {
-			return err
+	daemon := []string{"_daemon", "--http " + httpAddr(cfg)}
+	child := []string{"_client", "--http " + httpAddr(cfg)}
+	for _, t := range []struct {
+		file    string
+		markers []string
+	}{{"client.pid", daemon}, {"client.child", child}} {
+		path := stPath(cfg, t.file)
+		if pid := procOwned(path, t.markers...); pid != 0 {
+			_, start := readProc(path)
+			if err := stopPID(pid, start, t.markers...); err != nil {
+				return err
+			}
+		} else if pid, start := readProc(path); start == "" && pidIs(pid, t.markers...) {
+			// Alive, with this tool's command line, but no recorded start time: it cannot be told apart from
+			// another instance, so it is neither signalled nor forgotten.
+			return fmt.Errorf("process %d looks like this session's %s but its identity was not recorded; stop it yourself, then run off again", pid, t.markers[0])
 		}
 	}
 	_ = os.Remove(stPath(cfg, "client.pid"))
@@ -248,10 +260,13 @@ func stopDaemon(cfg *config.Config) error {
 }
 
 // stopPID signals a process this tool started and waits for it to end. Its identity (command line and start
-// time) is checked again before the forced kill, because the number may have been reused while the polite
-// signal was pending.
+// time) is checked before the first signal and again before the forced kill, because the number may have been
+// reused while the polite signal was pending.
 func stopPID(pid int, start string, markers ...string) error {
-	same := func() bool { return pidIs(pid, markers...) && (start == "" || procStart(pid) == start) }
+	same := func() bool { return start != "" && pidIs(pid, markers...) && procStart(pid) == start }
+	if !same() {
+		return nil // already gone, or no longer the process that was recorded
+	}
 	_ = syscall.Kill(pid, syscall.SIGTERM)
 	for i := 0; i < 25 && pidAlive(pid); i++ {
 		time.Sleep(200 * time.Millisecond)
@@ -296,6 +311,24 @@ func clientOwnsListeners(cfg *config.Config) (owns, known bool) {
 		}
 	}
 	return true, true
+}
+
+// ownedStatus is fetchStatus for a decision that trusts the answer: it fails unless the answering client is
+// this session's own child (confirmed by its listeners, or by the recorded child process where the system
+// cannot list listeners).
+func ownedStatus(cfg *config.Config) (client.Status, error) {
+	st, err := fetchStatus(cfg)
+	if err != nil {
+		return st, err
+	}
+	owns, known := clientOwnsListeners(cfg)
+	if known && !owns {
+		return client.Status{}, fmt.Errorf("something answers on %s but this session's client does not hold the proxy ports", httpAddr(cfg))
+	}
+	if !known && procOwned(stPath(cfg, "client.child"), "_client", "--http "+httpAddr(cfg)) == 0 {
+		return client.Status{}, fmt.Errorf("an answer on %s cannot be tied to this session's client", httpAddr(cfg))
+	}
+	return st, nil
 }
 
 func contains(l []int, n int) bool {

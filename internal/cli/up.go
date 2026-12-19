@@ -89,13 +89,30 @@ func (u *UpCmd) Run(a *App) error {
 		}
 	}
 
+	// gh's socket is served only when routing will point gh at it. The client is reused only when it was
+	// started for this exact relay, key and listener settings.
+	ghSock := ""
+	if routing && cfg.Bool("route.gh") {
+		if _, err := exec.LookPath("gh"); err == nil {
+			ghSock = ghSockPath()
+		}
+	}
+	identFor := func(addr string) string {
+		return strings.Join([]string{addr, key.Fingerprint(), httpAddr(cfg), socksAddr(cfg), cfg.Get("carriers"), ghSock}, "|")
+	}
+	const changedClient = "a client is already running with other settings (relay, key, ports or carriers); run `satmux-flight off`, then `up` again"
+	// A working client is compared before the backend is touched: an SSH backend would otherwise replace the
+	// live relay before the refusal.
+	if working && strings.TrimSpace(readFile(stPath(cfg, "client.endpoint"))) != identFor(old.Addr) {
+		return usageErr(changedClient)
+	}
 	if err := a.ensureLogin(ctx, cfg, be); err != nil {
 		return err
 	}
 	// The session is written before the node is acquired, so whatever the attempt acquires, `off` finds it.
 	// A working session's record stays exactly as it was until the renewal has succeeded.
 	if !working {
-		if err := writeSession(cfg.Paths.State, &session{Pins: pins, Routed: routing}); err != nil {
+		if err := writeSession(cfg.Paths.State, &session{Pins: pins}); err != nil {
 			return err
 		}
 	}
@@ -139,22 +156,14 @@ func (u *UpCmd) Run(a *App) error {
 	a.say(cfg, "node %s at %s", ep.ID, addr)
 	_ = os.WriteFile(stPath(cfg, "endpoint"), []byte(fmt.Sprintf("%s %d %s\n", ep.Host, ep.Port, ep.ID)), 0o600)
 	if !working {
-		_ = writeSession(cfg.Paths.State, &session{Pins: pins, Addr: addr, ID: ep.ID, Routed: routing})
+		_ = writeSession(cfg.Paths.State, &session{Pins: pins, Addr: addr, ID: ep.ID})
 	}
 
-	// gh's socket is served only when routing will point gh at it. The client is reused only when it was
-	// started for this exact relay, key and listener settings.
-	ghSock := ""
-	if routing && cfg.Bool("route.gh") {
-		if _, err := exec.LookPath("gh"); err == nil {
-			ghSock = ghSockPath()
-		}
-	}
-	ident := strings.Join([]string{addr, key.Fingerprint(), httpAddr(cfg), socksAddr(cfg), cfg.Get("carriers"), ghSock}, "|")
+	ident := identFor(addr)
 	if daemonPID(cfg) != 0 && strings.TrimSpace(readFile(stPath(cfg, "client.endpoint"))) != ident {
 		// Replacing a working, possibly routed, client could leave the Mac pointing at nothing if the new one
 		// fails, so a changed setting needs an explicit `off` first.
-		return rollback(usageErr("a client is already running with other settings (relay, key, ports or carriers); run `satmux-flight off`, then `up` again"))
+		return rollback(usageErr(changedClient))
 	}
 	if daemonPID(cfg) == 0 {
 		for _, p := range []string{httpAddr(cfg), socksAddr(cfg)} {
@@ -176,7 +185,7 @@ func (u *UpCmd) Run(a *App) error {
 		_ = os.WriteFile(stPath(cfg, "client.endpoint"), []byte(ident+"\n"), 0o600)
 	}
 	a.printf("waiting for carriers...")
-	if err := waitReady(ctx, cfg, addr, cfg.Int("carriers")); err != nil {
+	if err := waitReady(ctx, cfg, addr, cfg.Int("carriers"), routing || working && old.Routed); err != nil {
 		return rollback(backend.Errf(backend.ExitClient, "see "+stPath(cfg, "client.log")+" or run `satmux-flight doctor`; the Mac's settings were left unchanged",
 			"the client did not connect to %s: %v", addr, err))
 	}
@@ -186,11 +195,18 @@ func (u *UpCmd) Run(a *App) error {
 	}
 
 	deadline := time.Now().Add(dur)
+	prevDeadline, noDeadline := os.ReadFile(stPath(cfg, "deadline"))
 	if err := os.WriteFile(stPath(cfg, "deadline"), []byte(strconv.FormatInt(deadline.Unix(), 10)+"\n"), 0o600); err != nil {
 		return rollback(err)
 	}
 	st, _ := fetchStatus(cfg)
+	routedNow := false
 	switch {
+	case working && old.Routed:
+		// The existing routing points at this same client and relay (the settings were compared before the
+		// renewal), so it stays exactly as it is.
+		a.say(cfg, "renewed; this Mac keeps going through the relay (%d/%d carriers)", st.CarriersUp, len(st.Carriers))
+		routedNow = true
 	case u.Env || runtime.GOOS != "darwin":
 		a.say(cfg, "client up (%d/%d carriers). Export lines on stdout; satmux-flight off stops it.", st.CarriersUp, len(st.Carriers))
 		printEnv(a, cfg)
@@ -203,6 +219,10 @@ func (u *UpCmd) Run(a *App) error {
 		t := route.Target{HTTPAddr: httpAddr(cfg), SOCKSAddr: socksAddr(cfg), GhSocket: ghSock, RelayHost: ep.Host}
 		if err := router(cfg, a).Enable(opts, t); err != nil {
 			a.say(cfg, "routing failed; restoring: %v", err)
+			// A renewal that fails keeps the deadline it had; a new session has none to keep.
+			if working && noDeadline == nil {
+				_ = os.WriteFile(stPath(cfg, "deadline"), prevDeadline, 0o600)
+			}
 			if rerr := router(cfg, a).Restore(); rerr != nil {
 				// Settings are only partly back and the saved originals are kept: leave the client and node so
 				// the Mac keeps working and `off` can finish the restore.
@@ -210,10 +230,13 @@ func (u *UpCmd) Run(a *App) error {
 			}
 			return rollback(backend.Errf(backend.ExitBackend, "run `satmux-flight doctor`", "could not change this Mac's settings: %v", err))
 		}
+		routedNow = true
 		a.say(cfg, "satmux ON: this Mac now goes through the relay (%d/%d carriers)", st.CarriersUp, len(st.Carriers))
 	}
-	if working { // the renewal succeeded, so its settings become the session's
-		_ = writeSession(cfg.Paths.State, &session{Pins: pins, Addr: addr, ID: ep.ID, Routed: routing || old.Routed})
+	// Routed is recorded only now that the settings are really changed, so recovery never takes a proxy that
+	// this session did not install.
+	if working || routedNow { // the renewal succeeded, so its settings become the session's
+		_ = writeSession(cfg.Paths.State, &session{Pins: pins, Addr: addr, ID: ep.ID, Routed: routedNow})
 	}
 	a.say(cfg, "auto-off at %s (%s from now); stop early: satmux-flight off", deadline.Format("2006-01-02 15:04 MST"), dur.Round(time.Second))
 	return nil
@@ -266,17 +289,23 @@ func (a *App) ensureLogin(ctx context.Context, cfg *config.Config, be backend.Ba
 
 // waitReady waits until all carriers are up, or at least one after 45 s; it gives up after 90 s. The answering
 // client must be the supervisor this `up` started and must report this relay, not whatever else holds the port.
-func waitReady(ctx context.Context, cfg *config.Config, addr string, want int) error {
+//
+// needOwned is set when the Mac is about to be routed through the client: then the listeners must be shown to
+// belong to the client's own process, and a system that cannot list them is an error, not a pass.
+func waitReady(ctx context.Context, cfg *config.Config, addr string, want int, needOwned bool) error {
 	t0 := time.Now()
 	for {
 		if daemonPID(cfg) == 0 && time.Since(t0) > 3*time.Second { // ps may not yet show the new command line
 			return errors.New("the client process exited")
 		}
 		owns, known := clientOwnsListeners(cfg)
-		if st, err := fetchStatus(cfg); err == nil && st.Relay == addr && (owns || !known && procOwned(stPath(cfg, "client.child"), "_client") != 0) {
+		if st, err := fetchStatus(cfg); err == nil && st.Relay == addr && (owns || !known && !needOwned && procOwned(stPath(cfg, "client.child"), "_client", "--http "+httpAddr(cfg)) != 0) {
 			if st.CarriersUp >= want || (st.CarriersUp >= 1 && time.Since(t0) >= 45*time.Second) {
 				return nil
 			}
+		}
+		if _, known := clientOwnsListeners(cfg); needOwned && !known && time.Since(t0) >= 5*time.Second {
+			return errors.New("cannot confirm which program holds the proxy ports (lsof is missing); run with --env or --no-route")
 		}
 		if time.Since(t0) >= 90*time.Second {
 			return errors.New("no carrier connected within 90 s")

@@ -31,7 +31,7 @@ func (b *BenchCmd) Run(a *App) error {
 	if err != nil {
 		return err
 	}
-	if _, err := fetchStatus(cfg); err != nil {
+	if _, err := ownedStatus(cfg); err != nil {
 		return backend.Errf(backend.ExitClient, "run `satmux-flight up` first", "the client is not running on %s", httpAddr(cfg))
 	}
 	px, _ := url.Parse("http://" + httpAddr(cfg))

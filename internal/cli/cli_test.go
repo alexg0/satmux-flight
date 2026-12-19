@@ -3,7 +3,10 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
+	"github.com/alexg0/satmux-flight/internal/config"
 	"github.com/alexg0/satmux-flight/internal/keys"
+	"github.com/alexg0/satmux-flight/internal/route"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -292,7 +295,7 @@ func TestTeardownOrderRenewalAndRestoreFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stop := func() error { order = append(order, "stop-client"); return nil }
+	stop := func(*config.Config) error { order = append(order, "stop-client"); return nil }
 
 	if ran, err := a.teardown(context.Background(), cfg, 0, "test", stop, func() bool { return false }); ran || err != nil || len(order) != 0 {
 		t.Fatalf("a renewed session was shut down: ran=%v err=%v order=%v", ran, err, order)
@@ -379,7 +382,7 @@ func TestRecoveryNeedsARecordedRoutedSession(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := a.teardown(context.Background(), cfg, 0, "test", func() error { return nil }, nil); err != nil {
+			if _, err := a.teardown(context.Background(), cfg, 0, "test", func(*config.Config) error { return nil }, nil); err != nil {
 				t.Fatal(err)
 			}
 			got, _ := os.ReadFile(filepath.Join(ns, "Wi_Fi.web"))
@@ -408,13 +411,17 @@ func TestStopDaemonEndsTheClientChildAndIgnoresOtherInstances(t *testing.T) {
 	other := start("satmux-flight _daemon --addr 5.6.7.8:8443 --http 127.0.0.1:9999")
 	st := stateDir(home)
 	os.MkdirAll(st, 0o700)
-	os.WriteFile(filepath.Join(st, "client.child"), []byte(strconv.Itoa(child.Process.Pid)+"\n"), 0o600)
-	os.WriteFile(filepath.Join(st, "client.pid"), []byte(strconv.Itoa(other.Process.Pid)+"\n"), 0o600)
 	cfg, err := testApp().load(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(300 * time.Millisecond) // let exec -a take effect before ps reads the command line
+	if err := writePIDFile(filepath.Join(st, "client.child"), child.Process.Pid); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePIDFile(filepath.Join(st, "client.pid"), other.Process.Pid); err != nil {
+		t.Fatal(err)
+	}
 	if err := stopDaemon(cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -423,6 +430,37 @@ func TestStopDaemonEndsTheClientChildAndIgnoresOtherInstances(t *testing.T) {
 	}
 	if !pidAlive(other.Process.Pid) {
 		t.Error("stopDaemon killed a supervisor of another instance (other ports)")
+	}
+}
+
+// Intent (review: process identity): a pid record with no start time, or with another process's start time,
+// never lets off signal that process; the first is reported and kept, the second is treated as already gone.
+func TestStopDaemonNeverSignalsAnUnverifiedProcess(t *testing.T) {
+	home := setup(t)
+	c := exec.Command("bash", "-c", `exec -a "$0" sleep 30`, "satmux-flight _client --addr 1.2.3.4:8443 --http 127.0.0.1:8118")
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go c.Wait()
+	t.Cleanup(func() { c.Process.Kill() })
+	time.Sleep(300 * time.Millisecond)
+	st := stateDir(home)
+	os.MkdirAll(st, 0o700)
+	cfg, _ := testApp().load(nil)
+	path := filepath.Join(st, "client.child")
+	os.WriteFile(path, []byte(strconv.Itoa(c.Process.Pid)+"\n"), 0o600)
+	if err := stopDaemon(cfg); err == nil || !pidAlive(c.Process.Pid) {
+		t.Fatalf("a record without a start time: err=%v alive=%v", err, pidAlive(c.Process.Pid))
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Error("the unverified record was forgotten")
+	}
+	if err := stopPID(c.Process.Pid, "Mon Jan  1 00:00:00 2001", "_client"); err != nil || !pidAlive(c.Process.Pid) {
+		t.Fatalf("stopPID signalled a process whose start time differs from the record: err=%v alive=%v", err, pidAlive(c.Process.Pid))
+	}
+	os.WriteFile(path, []byte(strconv.Itoa(c.Process.Pid)+"\tMon Jan  1 00:00:00 2001\n"), 0o600)
+	if err := stopDaemon(cfg); err != nil || !pidAlive(c.Process.Pid) {
+		t.Fatalf("a record of another start time: err=%v alive=%v", err, pidAlive(c.Process.Pid))
 	}
 }
 
@@ -466,6 +504,7 @@ func TestKeyMismatchRefusalDoesNotDeleteTheNode(t *testing.T) {
 	os.WriteFile(filepath.Join(fd, "current-app"), []byte(app+"\n"), 0o600)
 	os.WriteFile(filepath.Join(fd, "owned-apps"), []byte(app+"\n"), 0o600)
 	os.WriteFile(filepath.Join(fd, "key-"+app), []byte("hash-of-another-key\n"), 0o600)
+	os.WriteFile(filepath.Join(fd, "id-"+app), []byte("id-"+app+"\n"), 0o600)
 	code, _, errOut := run("up", "1h")
 	if code != 5 || !strings.Contains(errOut, "different relay key") {
 		t.Fatalf("exit %d\n%s", code, errOut)
@@ -511,5 +550,87 @@ func TestRetryAfterFailedNodeEndLeavesSamePortProxyAlone(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(web); strings.TrimSpace(string(got)) != "Yes|127.0.0.1|8118" {
 		t.Errorf("the retry switched off a proxy this tool does not own: %q", got)
+	}
+}
+
+// Intent (exact restore): once saved settings are restored, a failed client stop must not leave the session
+// marked routed, or the retry would switch off a proxy someone set on the same port meanwhile.
+func TestSavedRestoreThenFailedStopLeavesLaterProxyAlone(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("system proxies are macOS only")
+	}
+	home := setup(t)
+	ns := t.TempDir()
+	bin, _ := filepath.Abs("../route/testdata/bin")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FAKE_NS", ns)
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(t.TempDir(), "gitconfig"))
+	t.Setenv("FAKE_GH", filepath.Join(t.TempDir(), "gh"))
+	os.WriteFile(filepath.Join(ns, "services"), []byte("Wi-Fi\n"), 0o600)
+	web := filepath.Join(ns, "Wi_Fi.web")
+	os.WriteFile(web, []byte("No|127.0.0.1|8118\n"), 0o600)
+	st := stateDir(home)
+	os.MkdirAll(st, 0o700)
+	writeSession(st, &session{Pins: map[string]string{"backend": "manual", "manual.host": "127.0.0.1"}, Routed: true})
+	a := testApp()
+	cfg, err := a.loadActive(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := router(cfg, a).Enable(route.Options{System: true}, route.Target{HTTPAddr: "127.0.0.1:8118", SOCKSAddr: "127.0.0.1:1080"}); err != nil {
+		t.Fatal(err)
+	}
+	failing := func(*config.Config) error { return errors.New("stuck") }
+	if _, err := a.teardown(context.Background(), cfg, 0, "test", failing, nil); err == nil {
+		t.Fatal("the failed stop was not reported")
+	}
+	if s := readSession(st); s == nil || s.Routed {
+		t.Fatalf("session after a restored Mac and failed stop: %+v", s)
+	}
+	os.WriteFile(web, []byte("Yes|127.0.0.1|8118\n"), 0o600) // someone else's proxy, set after the restore
+	if _, err := a.teardown(context.Background(), cfg, 0, "test", func(*config.Config) error { return nil }, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(web); strings.TrimSpace(string(got)) != "Yes|127.0.0.1|8118" {
+		t.Errorf("the retry switched off a proxy this session did not install: %q", got)
+	}
+}
+
+// Intent (approved lifecycle): a renewal with different client settings is refused before the backend is
+// touched, and the working session's record and client stay as they were.
+func TestRenewalWithChangedSettingsIsRefusedBeforeTheBackend(t *testing.T) {
+	home := setup(t)
+	calls := plugin(t, "renew", `exit 0`)
+	c := exec.Command("bash", "-c", `exec -a "$0" sleep 30`, "satmux-flight _daemon --addr 1.2.3.4:8443 --http 127.0.0.1:8118")
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go c.Wait()
+	t.Cleanup(func() { c.Process.Kill() })
+	time.Sleep(300 * time.Millisecond)
+	st := stateDir(home)
+	os.MkdirAll(st, 0o700)
+	if err := writePIDFile(filepath.Join(st, "client.pid"), c.Process.Pid); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(st, "client.endpoint"), []byte("1.2.3.4:8443|some-other-key|127.0.0.1:8118|127.0.0.1:1080|4|\n"), 0o600)
+	pcfg, err := testApp().load(map[string]string{"backend": "renew"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := &session{Pins: pinsOf(pcfg), Addr: "1.2.3.4:8443", ID: "n1"}
+	writeSession(st, before)
+	code, _, errOut := run("--backend", "renew", "up", "1h")
+	if code != 2 || !strings.Contains(errOut, "already running with other settings") {
+		t.Fatalf("exit %d\n%s", code, errOut)
+	}
+	if b, _ := os.ReadFile(calls); strings.Contains(string(b), "up") {
+		t.Errorf("the backend was asked to start before the refusal:\n%s", b)
+	}
+	if s := readSession(st); s == nil || s.ID != "n1" || s.Addr != "1.2.3.4:8443" {
+		t.Errorf("the working session's record changed: %+v", s)
+	}
+	if !pidAlive(c.Process.Pid) {
+		t.Error("the working client was stopped")
 	}
 }

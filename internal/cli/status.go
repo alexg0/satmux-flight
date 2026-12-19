@@ -35,7 +35,7 @@ func (s *StatusCmd) Run(a *App) error {
 	}
 	var o statusOut
 	o.Backend = cfg.Get("backend")
-	if st, err := fetchStatus(cfg); err == nil {
+	if st, err := ownedStatus(cfg); err == nil {
 		o.Client = &st
 	} else {
 		o.ClientError = err.Error()

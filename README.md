@@ -127,6 +127,12 @@ A client that is already running with other settings (relay, key, ports or carri
 asks you to run `off` first, so a failed replacement can never leave the Mac pointing at nothing. A Fly node that was set
 up with a different relay key is left untouched; `up` says so and tells you to run `off --now` or restore the key file.
 
+Before the Mac is routed, `up` checks that the client it started holds the proxy ports (using `lsof`); where `lsof` is
+missing it still starts the client for `--env` and `--no-route`, but refuses to route the Mac. A Fly app or address
+request whose result is not yet visible stays pending: later `up` runs wait instead of making a second one, and
+`off --now` forgets an unconfirmed create only after ten minutes. Fly apps are deleted only while they still have the
+id recorded when this tool created them.
+
 Join the Wi-Fi and pass its sign-in page first. Running `up` again in the air reuses the node and cancels a pending
 delete. `satmux-flight status` shows the client, the node, the proxies and the time left.
 

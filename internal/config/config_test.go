@@ -239,7 +239,7 @@ func TestSetRefusesStructureLineEditingCannotSee(t *testing.T) {
 }
 
 // Intent (review: single-key edits): unsetting a key that is not in the file leaves the file byte for byte
-// as it was (no trailing-line rewrite), and a quoted dotted key is not mistaken for a nested table.
+// as it was (no trailing-line rewrite), and a quoted dotted key is kept untouched beside the table value.
 func TestUnsetAbsentKeyIsANoOpAndQuotedDottedKeyIsKept(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "config.toml")
 	text := "# mine\nport = 9100\n\n\n\"fly.region\" = \"ams\"\n\n"
@@ -250,8 +250,27 @@ func TestUnsetAbsentKeyIsANoOpAndQuotedDottedKeyIsKept(t *testing.T) {
 	if got, _ := os.ReadFile(p); string(got) != text {
 		t.Errorf("file rewritten: %q", got)
 	}
-	if err := Set(p, "fly.region", "lhr"); err == nil {
-		got, _ := os.ReadFile(p)
-		t.Errorf("a quoted dotted key was treated as a nested table: %q", got)
+	if err := Set(p, "fly.region", "lhr"); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(p)
+	vals, _, err := readFile2(string(got))
+	if err != nil || vals["fly.region"] != "lhr" || !strings.Contains(string(got), `"fly.region" = "ams"`) {
+		t.Errorf("the table value must be set and the quoted literal kept: %v %q", err, got)
+	}
+}
+
+// Intent (review: one-key edits): a quoted key that contains a dot is not the table path of the same spelling,
+// so when both are present the table's value is always the one that is read.
+func TestQuotedDottedKeyNeverShadowsTheTablePath(t *testing.T) {
+	text := "\"fly.region\" = \"nrt\"\n[fly]\nregion = \"cdg\"\n"
+	for i := 0; i < 50; i++ { // map iteration order varies, so a flaw shows within a few rounds
+		vals, unknown, err := readFile2(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if vals["fly.region"] != "cdg" || len(unknown) != 1 {
+			t.Fatalf("value %q unknown %v", vals["fly.region"], unknown)
+		}
 	}
 }

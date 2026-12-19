@@ -178,15 +178,35 @@ func TestRealGhClientUsesTheSocket(t *testing.T) {
 	}
 	defer stop()
 
-	env := append(os.Environ(), "GH_CONFIG_DIR="+t.TempDir(), "GH_ENTERPRISE_TOKEN=throwaway", "GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1", "GH_HOST=example.com")
-	set := exec.Command(ghBin, "config", "set", "http_unix_socket", sock)
-	set.Env = env
-	if out, err := set.CombinedOutput(); err != nil {
+	// The host is under .invalid, which never resolves, so a gh that ignored the socket setting would fail
+	// instead of leaving the machine. The environment carries no proxy, and every call is time-limited.
+	const host = "gh.invalid"
+	var env []string
+	for _, kv := range os.Environ() {
+		if k := strings.ToUpper(strings.SplitN(kv, "=", 2)[0]); k != "HTTPS_PROXY" && k != "HTTP_PROXY" && k != "ALL_PROXY" && k != "NO_PROXY" {
+			env = append(env, kv)
+		}
+	}
+	gh := func(env []string, args ...string) ([]byte, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, ghBin, args...)
+		cmd.Env = env
+		return cmd.CombinedOutput()
+	}
+	base := append(env, "GH_ENTERPRISE_TOKEN=throwaway", "GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1", "GH_HOST="+host)
+	plain := append(append([]string{}, base...), "GH_CONFIG_DIR="+t.TempDir())
+	if out, err := gh(plain, "api", "--hostname", host, "/user"); err == nil {
+		t.Fatalf("gh reached %s without the socket setting, so this test would prove nothing: %s", host, out)
+	}
+	if n := len(connects); n != 0 {
+		t.Fatalf("the proxy saw %d connections without the socket setting", n)
+	}
+	env = append(append([]string{}, base...), "GH_CONFIG_DIR="+t.TempDir())
+	if out, err := gh(env, "config", "set", "http_unix_socket", sock); err != nil {
 		t.Fatalf("gh config set: %v\n%s", err, out)
 	}
-	cmd := exec.Command(ghBin, "api", "--hostname", "example.com", "/user")
-	cmd.Env = env
-	out, err := cmd.CombinedOutput()
+	out, err := gh(env, "api", "--hostname", host, "/user")
 	if err != nil {
 		t.Fatalf("gh api: %v\n%s", err, out)
 	}
@@ -195,7 +215,32 @@ func TestRealGhClientUsesTheSocket(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(connects) == 0 || !strings.HasPrefix(connects[0], "example.com") {
+	if len(connects) == 0 || !strings.HasPrefix(connects[0], host) {
 		t.Errorf("the proxy never saw a CONNECT to the gh host: %v", connects)
+	}
+}
+
+// Intent (review: gh socket lifecycle): when another session has replaced the socket at the shared path,
+// this session's shutdown leaves that socket in place.
+func TestServeGhStopLeavesAReplacementSocket(t *testing.T) {
+	dir, _ := os.MkdirTemp("/tmp", "sf-gh-")
+	defer os.RemoveAll(dir)
+	os.Chmod(dir, 0o700)
+	sock := filepath.Join(dir, "gh.sock")
+	stop, err := serveGh(sock, "127.0.0.1:1", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(sock)
+	other, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	stop()
+	if c, err := net.Dial("unix", sock); err != nil {
+		t.Fatalf("shutdown removed another session's socket: %v", err)
+	} else {
+		c.Close()
 	}
 }

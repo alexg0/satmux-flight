@@ -110,6 +110,17 @@ func serveGh(path, proxyAddr string, log *slog.Logger) (func(), error) {
 	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || int(st.Uid) != os.Getuid() || fi.Mode().Perm()&0o077 != 0 || !fi.IsDir() {
 		return nil, fmt.Errorf("gh socket folder %s must be a directory owned by you with mode 0700", dir)
 	}
+	// Checking, removing and binding happen under one lock, and so does the removal at shutdown, so two
+	// sessions of this user cannot interleave and one never removes the other's socket.
+	lk, err := os.OpenFile(filepath.Join(dir, "gh.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(lk.Fd()), syscall.LOCK_EX); err != nil {
+		lk.Close()
+		return nil, err
+	}
+	defer lk.Close() // closing the file releases the lock
 	// Only now is it safe to clear an old socket: the folder is ours, and a path that is not a socket is
 	// never removed.
 	if li, err := os.Lstat(path); err == nil {
@@ -141,6 +152,13 @@ func serveGh(path, proxyAddr string, log *slog.Logger) (func(), error) {
 		ln.Close()
 		return nil, err
 	}
+	// Closing the listener must not unlink the path by itself: it may name another session's socket by then.
+	ln.(*net.UnixListener).SetUnlinkOnClose(false)
+	mine, err := os.Lstat(path)
+	if err != nil {
+		ln.Close()
+		return nil, err
+	}
 	proxy, _ := url.Parse("http://" + proxyAddr)
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
@@ -157,5 +175,15 @@ func serveGh(path, proxyAddr string, log *slog.Logger) (func(), error) {
 	}
 	srv := &http.Server{Handler: rp, ReadHeaderTimeout: 30 * time.Second}
 	go func() { _ = srv.Serve(ln) }()
-	return func() { _ = srv.Close(); _ = os.Remove(path) }, nil
+	return func() {
+		_ = srv.Close()
+		l2, err := os.OpenFile(filepath.Join(dir, "gh.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+		if err == nil {
+			defer l2.Close()
+			_ = syscall.Flock(int(l2.Fd()), syscall.LOCK_EX)
+		}
+		if now, err := os.Lstat(path); err == nil && os.SameFile(now, mine) && now.ModTime().Equal(mine.ModTime()) { // never a replacement made since
+			_ = os.Remove(path)
+		}
+	}, nil
 }

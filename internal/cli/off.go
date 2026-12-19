@@ -36,7 +36,7 @@ func (o *OffCmd) Run(a *App) error {
 	if o.Now {
 		delay = 0
 	}
-	_, err = a.teardown(context.Background(), cfg, delay, "manual", func() error { return stopDaemon(cfg) }, nil)
+	_, err = a.teardown(context.Background(), cfg, delay, "manual", stopDaemon, nil)
 	return err
 }
 
@@ -51,7 +51,7 @@ func (o *OffCmd) Run(a *App) error {
 // Session files are removed only after step 3 succeeds. guard, when set, is checked after the lock is held:
 // it returns false if the shutdown is no longer wanted (an `up` renewed the session while this waited).
 // ran reports whether a shutdown happened.
-func (a *App) teardown(ctx context.Context, cfg *config.Config, delay time.Duration, reason string, stopClient func() error, guard func() bool) (ran bool, err error) {
+func (a *App) teardown(ctx context.Context, cfg *config.Config, delay time.Duration, reason string, stopClient func(*config.Config) error, guard func() bool) (ran bool, err error) {
 	unlock, err := lockState(cfg)
 	if err != nil {
 		return false, err
@@ -72,13 +72,33 @@ func (a *App) teardown(ctx context.Context, cfg *config.Config, delay time.Durat
 		return true, backend.Errf(backend.ExitBackend, "the client was left running so the Mac keeps working; fix the error and run off again",
 			"could not restore this Mac's settings: %v", err)
 	}
-	if err := stopClient(); err != nil {
+	// Once the saved settings are back they are no longer this tool's, so a retry after a failed stop or node
+	// end must not treat a proxy on the same port as a leftover of ours. This is recorded before anything else
+	// can fail. Without saved settings the same record is made after the stale-proxy recovery below.
+	routed := sess != nil && sess.Routed
+	markRestored := func() error {
+		if !routed {
+			return nil
+		}
+		routed = false
+		sess.Routed = false
+		if err := writeSession(cfg.Paths.State, sess); err != nil {
+			return fmt.Errorf("could not record that the Mac's settings were restored: %w", err)
+		}
+		return nil
+	}
+	if hadSaved {
+		if err := markRestored(); err != nil {
+			return true, err
+		}
+	}
+	if err := stopClient(cfg); err != nil {
 		return true, backend.Errf(backend.ExitBackend, "run `satmux-flight off` again", "could not stop the client: %v", err)
 	}
 	// Recovery from a lost saved-settings file needs a recorded session that routed the Mac, so a proxy on
 	// the same port that this tool never set is left alone. It also needs no client answering, and touches
 	// only proxies on this tool's own ports, which are what a dead client leaves behind.
-	if runtime.GOOS == "darwin" && !hadSaved && sess != nil && sess.Routed && daemonPID(cfg) == 0 {
+	if runtime.GOOS == "darwin" && !hadSaved && routed && daemonPID(cfg) == 0 {
 		if _, err := fetchStatus(cfg); err != nil {
 			n, cerr := route.ClearStale(proxyPorts(cfg))
 			if cerr != nil {
@@ -90,16 +110,10 @@ func (a *App) teardown(ctx context.Context, cfg *config.Config, delay time.Durat
 			}
 		}
 	}
-	a.say(cfg, "satmux OFF (%s): this Mac's settings restored, client stopped", reason)
-	// From here the Mac's settings are back and no longer this tool's, so a retry after a failed node end
-	// must not treat a proxy on the same port as a leftover of ours.
-	if sess != nil && sess.Routed {
-		sess.Routed = false
-		if err := writeSession(cfg.Paths.State, sess); err != nil {
-			return true, fmt.Errorf("could not record that the Mac's settings were restored: %w", err)
-		}
+	if err := markRestored(); err != nil {
+		return true, err
 	}
-
+	a.say(cfg, "satmux OFF (%s): this Mac's settings restored, client stopped", reason)
 	// A Fly session ends through the delayed-delete state even when nothing was recorded; any other backend
 	// with no session has nothing of ours to end.
 	if sess != nil || cfg.Get("backend") == "fly" {

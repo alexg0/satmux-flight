@@ -224,6 +224,12 @@ func parse(b []byte) (map[string]string, []string, error) {
 	walk = func(prefix string, m map[string]any) {
 		for k, v := range m {
 			name := prefix + k
+			// A quoted key that merely contains a dot ("fly.region" = ...) is a different key from the table
+			// path fly.region; matching it by its flattened name would let either one win by map order.
+			if strings.Contains(k, ".") {
+				unknown = append(unknown, strconv.Quote(k))
+				continue
+			}
 			if sub, ok := v.(map[string]any); ok {
 				walk(name+".", sub)
 				continue

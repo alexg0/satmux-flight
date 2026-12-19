@@ -150,6 +150,14 @@ func TestProposalNeverAdoptsAnExistingApp(t *testing.T) {
 	}
 	// Fly did not make the proposed app in this variant: it is absent, so the record is forgotten.
 	os.WriteFile(filepath.Join(r.fake, "apps"), []byte("satmux-temp-lax-abcdef\n"), 0o600)
+	if _, err := r.f.Down(context.Background(), 0); err == nil {
+		t.Fatal("an unconfirmed create was reported as cleaned up inside the settle window")
+	}
+	r.now = r.now.Add(settleWindow + time.Minute)
+	created := r.count("apps create")
+	if _, err := r.f.Up(context.Background(), testKey); err == nil || r.count("apps create") != created {
+		t.Fatalf("an automatic up repeated a create that was never confirmed: %v", err)
+	}
 	if _, err := r.f.Down(context.Background(), 0); err != nil {
 		t.Fatal(err)
 	}
@@ -365,5 +373,31 @@ func TestDeleteLeftoversOnlyConfirmedNames(t *testing.T) {
 	}
 	if left := strings.Join(r.apps(), " "); !strings.Contains(left, "sin-123abc") || !strings.Contains(left, ep.ID) {
 		t.Errorf("deleted something not confirmed: %s", left)
+	}
+}
+
+// Intent (spec, delete only what it made): an app with no recorded id is never deleted automatically, and an
+// unconfirmed address request blocks a second one however long it takes.
+func TestAutomaticDeleteNeedsARecordedIDAndAddressRequestStaysPending(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	ep, err := r.f.Up(ctx, testKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(filepath.Join(r.f.dir(), "id-"+ep.ID))
+	if _, err := r.f.Down(ctx, 0); err == nil || r.count("apps destroy") != 0 {
+		t.Fatalf("deleted an app with no recorded id: err=%v\n%s", err, strings.Join(r.calls(), "\n"))
+	}
+	r2 := newRig(t)
+	t.Setenv("FAKE_NO_IP", "1")
+	r2.f.stamp("alloc-pending", "satmux-temp-cdg-aaaaaa")
+	r2.f.writeFile("current-app", "satmux-temp-cdg-aaaaaa")
+	r2.f.addOwned("satmux-temp-cdg-aaaaaa")
+	r2.f.recordID("satmux-temp-cdg-aaaaaa", "id-satmux-temp-cdg-aaaaaa")
+	os.WriteFile(filepath.Join(r2.fake, "apps"), []byte("satmux-temp-cdg-aaaaaa\n"), 0o600)
+	r2.now = r2.now.Add(3 * settleWindow)
+	if _, err := r2.f.Up(ctx, testKey); err == nil || r2.count("ips allocate-v4") != 0 {
+		t.Fatalf("a second address was requested: err=%v", err)
 	}
 }

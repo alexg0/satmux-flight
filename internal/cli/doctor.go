@@ -256,6 +256,8 @@ func (a *App) checkClient(cfg *config.Config, add adder) bool {
 	if owns, known := clientOwnsListeners(cfg); known && !owns {
 		add(doctor.Fail, "client", "something answers on "+httpAddr(cfg)+" but this tool's client does not hold the proxy ports", "satmux-flight off, then stop whatever uses the ports")
 		return false
+	} else if !known {
+		add(doctor.Warn, "client", "cannot confirm that the program answering on "+httpAddr(cfg)+" is this tool's client (lsof is missing)", "install lsof")
 	}
 	lvl := doctor.OK
 	fix := ""
