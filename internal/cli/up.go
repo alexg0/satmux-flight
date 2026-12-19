@@ -77,7 +77,7 @@ func (u *UpCmd) Run(a *App) error {
 	pins := pinsOf(cfg)
 	old, oldErr := readSessionStrict(cfg.Paths.State)
 	if oldErr != nil {
-		return usageErr("%v; fix or remove it, then run `satmux-flight off` before `up`", oldErr)
+		return usageErr("%v; %s", oldErr, unreadableHint(cfg))
 	}
 	if old != nil && old.Keep && !sameTarget(old.Pins, pins) {
 		return usageErr("a node on the %q backend is held for review and stays held after `satmux-flight off`; deal with it as that message says, then run `satmux-flight off --release` before starting one on %q", old.Pins["backend"], pins["backend"])
@@ -132,55 +132,8 @@ func (u *UpCmd) Run(a *App) error {
 			return fmt.Errorf("cannot record the session, so nothing was started: %w", err)
 		}
 	}
-	// rollback undoes this attempt after a failure. It never touches a session that was already working, and it
-	// ends a node only when this very attempt confirmed making it: one it merely found, or one whose creation is
-	// uncertain, stays for the person to review with `nodes` and end with `off`.
-	acquired := false
-	rollback := func(cause error) error {
-		var berr *backend.Error
-		if errors.As(cause, &berr) && berr.Acquired {
-			acquired = true
-		}
-		if working || (berr != nil && berr.Untouched) { // an existing node left as it was is not ours to undo
-			return cause
-		}
-		if acquired {
-			// A node this attempt made is ours to end, so teardown may end it if this rollback cannot.
-			if err := writeSession(cfg.Paths.State, &session{Pins: pins}); err != nil {
-				a.say(cfg, "could not record that this attempt made its node (%v); it is kept for review. %s", err, a.reviewHint(cfg))
-				return cause
-			}
-		}
-		bg, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		defer cancel()
-		if c := backend.CodeOf(cause); c != backend.ExitUsage && c != backend.ExitLogin {
-			a.say(cfg, "start failed; undoing it")
-		}
-		if err := router(cfg, a).Restore(); err != nil {
-			a.say(cfg, "could not restore this Mac's settings (%v); run `satmux-flight off`", err)
-			return cause
-		}
-		if err := stopDaemon(cfg); err != nil {
-			a.say(cfg, "could not stop the client (%v); run `satmux-flight off`", err)
-			return cause
-		}
-		if !acquired {
-			for _, n := range []string{"deadline", "client.endpoint"} {
-				_ = os.Remove(stPath(cfg, n))
-			}
-			a.say(cfg, "this attempt did not confirm making a new node, so any existing one was left running. %s", a.reviewHint(cfg))
-			return cause
-		}
-		if _, err := be.Down(bg, 0); err != nil {
-			a.say(cfg, "could not end the node (%v); run `satmux-flight off` to finish", err)
-			return cause
-		}
-		for _, n := range []string{"deadline", "client.endpoint", "endpoint", "session.json"} {
-			_ = os.Remove(stPath(cfg, n))
-		}
-		return cause
-	}
-
+	undo := &startUndo{a: a, cfg: cfg, be: be, pins: pins, working: working}
+	rollback := undo.rollback
 	if f, ok := be.(*fly.Fly); ok {
 		// After a hold, an overdue scheduled delete is not run: the app is reused or left for review.
 		f.KeepOverdue = old != nil && old.Keep
@@ -192,7 +145,7 @@ func (u *UpCmd) Run(a *App) error {
 		// so every failure takes the same undo; it leaves the session for `off` when the node cannot be ended.
 		return rollback(err)
 	}
-	acquired = ep.Created
+	undo.acquired = ep.Created
 	addr := relayAddr(ep.Host, ep.Port)
 	a.say(cfg, "node %s at %s", ep.ID, addr)
 	_ = os.WriteFile(stPath(cfg, "endpoint"), []byte(fmt.Sprintf("%s %d %s\n", ep.Host, ep.Port, ep.ID)), 0o600)
@@ -295,11 +248,78 @@ func (u *UpCmd) Run(a *App) error {
 	}
 	// Routed is recorded only now that the settings are really changed, so recovery never takes a proxy that
 	// this session did not install.
-	if err := a.recordStart(cfg, working, &session{Pins: pins, Addr: addr, ID: ep.ID, Routed: routedNow, Services: services}, announce, rollback); err != nil {
+	revertDeadline := func() {
+		if noDeadline == nil {
+			_ = os.WriteFile(stPath(cfg, "deadline"), prevDeadline, 0o600)
+		} else {
+			_ = os.Remove(stPath(cfg, "deadline"))
+		}
+	}
+	newRouting := routedNow && !(working && old.Routed)
+	if err := a.recordStart(cfg, working, newRouting, &session{Pins: pins, Addr: addr, ID: ep.ID, Routed: routedNow, Services: services}, announce, revertDeadline, rollback); err != nil {
 		return err
 	}
 	a.say(cfg, "auto-off at %s (%s from now); stop early: satmux-flight off", deadline.Format("2006-01-02 15:04 MST"), dur.Round(time.Second))
 	return nil
+}
+
+// startUndo undoes one attempt of `up` after a failure. It never touches a session that was already working, and
+// it ends a node only when this very attempt confirmed making it: one it merely found, or one whose creation is
+// uncertain, stays for the person to review and end with the backend's own tools.
+type startUndo struct {
+	a        *App
+	cfg      *config.Config
+	be       backend.Backend
+	pins     map[string]string
+	working  bool
+	acquired bool
+}
+
+func (u *startUndo) rollback(cause error) error {
+	a, cfg := u.a, u.cfg
+	var berr *backend.Error
+	if errors.As(cause, &berr) && berr.Acquired {
+		u.acquired = true
+	}
+	if u.working || (berr != nil && berr.Untouched) { // an existing node left as it was is not ours to undo
+		return cause
+	}
+	if cur, err := readSessionStrict(cfg.Paths.State); u.acquired && !(err == nil && cur != nil && !cur.Keep) {
+		// A node this attempt made is ours to end, so teardown may end it if this rollback cannot. A record that
+		// already says so is not rewritten: the cleanup must not depend on a write that may be what failed.
+		if err := writeSession(cfg.Paths.State, &session{Pins: u.pins}); err != nil {
+			a.say(cfg, "could not record that this attempt made its node (%v); it is kept for review. %s", err, a.reviewHint(cfg))
+			return cause
+		}
+	}
+	bg, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	if c := backend.CodeOf(cause); c != backend.ExitUsage && c != backend.ExitLogin {
+		a.say(cfg, "start failed; undoing it")
+	}
+	if err := router(cfg, a).Restore(); err != nil {
+		a.say(cfg, "could not restore this Mac's settings (%v); run `satmux-flight off`", err)
+		return cause
+	}
+	if err := stopDaemon(cfg); err != nil {
+		a.say(cfg, "could not stop the client (%v); run `satmux-flight off`", err)
+		return cause
+	}
+	if !u.acquired {
+		for _, n := range []string{"deadline", "client.endpoint"} {
+			_ = os.Remove(stPath(cfg, n))
+		}
+		a.say(cfg, "this attempt did not confirm making a new node, so any existing one was left running. %s", a.reviewHint(cfg))
+		return cause
+	}
+	if _, err := u.be.Down(bg, 0); err != nil {
+		a.say(cfg, "could not end the node (%v); run `satmux-flight off` to finish", err)
+		return cause
+	}
+	for _, n := range []string{"deadline", "client.endpoint", "endpoint", "session.json"} {
+		_ = os.Remove(stPath(cfg, n))
+	}
+	return cause
 }
 
 // recordStart writes the session of a start that succeeded, which lifts the hold, and only then announces it.
@@ -307,10 +327,20 @@ func (u *UpCmd) Run(a *App) error {
 // cannot be written is undone like any failed start, so nothing stays routed or armed under a record that does
 // not say so: the settings go back first, then the node is ended only if this attempt confirmed making it and
 // kept for review otherwise.
-func (a *App) recordStart(cfg *config.Config, working bool, s *session, announce func(), rollback func(error) error) error {
+func (a *App) recordStart(cfg *config.Config, working, newRouting bool, s *session, announce, revertDeadline func(), rollback func(error) error) error {
 	if err := writeSession(cfg.Paths.State, s); err != nil {
-		if working {
+		if working && !newRouting {
 			a.say(cfg, "the session record could not be refreshed (%v); the earlier record stands", err)
+		} else if working {
+			// The earlier record says this client was not routed, so a routing change that cannot be recorded is
+			// undone, and the deadline goes back with it; the client itself keeps running.
+			cause := backend.Errf(backend.ExitBackend, "run `satmux-flight off` if anything above says it could not undo the change",
+				"this renewal started routing but its session record could not be written (%v); routing was undone and the client keeps running", err)
+			revertDeadline()
+			if rerr := router(cfg, a).Restore(); rerr != nil {
+				a.say(cfg, "could not restore this Mac's settings (%v); run `satmux-flight off`", rerr)
+			}
+			return cause
 		} else {
 			cause := backend.Errf(backend.ExitBackend, "run `satmux-flight off` if anything above says it could not undo the start",
 				"the relay is up but its session could not be recorded (%v), so the start is being undone", err)

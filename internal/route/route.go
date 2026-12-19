@@ -179,9 +179,11 @@ type ghFile struct {
 	AncDir string `json:"anc_dir,omitempty"`
 	AncID  string `json:"anc_id,omitempty"`
 	DirID  string `json:"dir_id,omitempty"`
-	// Scratch is the one temporary file this routing session may create and remove, named with a random suffix
-	// when routing starts so that no file of the user's can have the name.
-	Scratch string `json:"scratch,omitempty"`
+	// Scratch is the temporary file of the write in progress, named at random and recorded before it is
+	// created; ScratchSum is the checksum of what is written to it. Recovery removes a file at that name only
+	// when its contents match, so a file that was never ours is not taken for ours.
+	Scratch    string `json:"scratch,omitempty"`
+	ScratchSum string `json:"scratch_sum,omitempty"`
 }
 
 // ghConfigPath names gh's config file as an absolute path. A relative GH_CONFIG_DIR or XDG_CONFIG_HOME would
@@ -260,11 +262,6 @@ func ghGet() (Value, *ghFile, error) {
 	if f.AncDir, f.AncID, err = existingAncestor(f.RealDir); err != nil {
 		return refuse("config directory cannot be identified", err)
 	}
-	var rnd [8]byte
-	if _, err = rand.Read(rnd[:]); err != nil {
-		return refuse("no random name for the scratch file", err)
-	}
-	f.Scratch = path + ".satmux-flight-" + hex.EncodeToString(rnd[:])
 	var text string
 	if b, rerr := os.ReadFile(path); rerr == nil {
 		f.Existed, f.Bytes, text = true, b, string(b)
@@ -317,7 +314,7 @@ func realParent(path string) (string, error) {
 // symbolic link, or a directory chain that now resolves somewhere else. Writes and restores go through it, and
 // a refusal keeps the saved record.
 func ghTarget(f *ghFile) error {
-	if f == nil || !filepath.IsAbs(f.Path) || f.RealDir == "" || f.AncID == "" || f.Scratch == "" {
+	if f == nil || !filepath.IsAbs(f.Path) || f.RealDir == "" || f.AncID == "" {
 		return errors.New("gh's saved config file record is missing, relative or unverified, so its setting cannot be changed exactly")
 	}
 	if fi, err := os.Lstat(f.Path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
@@ -333,7 +330,9 @@ func ghTarget(f *ghFile) error {
 	if id, err := dirID(f.AncDir); err != nil || id != f.AncID {
 		return fmt.Errorf("%s is no longer the directory it was when gh's setting was saved; nothing was changed", f.AncDir)
 	}
-	if f.DirID != "" {
+	if _, serr := os.Stat(f.RealDir); f.DirID != "" && !errors.Is(serr, os.ErrNotExist) {
+		// A missing directory is the one routing made and already took away on an earlier, partly failed
+		// restore; one that exists must still be that directory.
 		if id, err := dirID(f.RealDir); err != nil || id != f.DirID {
 			return fmt.Errorf("%s is no longer the directory routing made for gh's config; nothing was changed", f.RealDir)
 		}
@@ -550,22 +549,45 @@ func withKeyLine(text, line string) (string, error) {
 // process exactly there, as a crash would.
 var ghInterrupt = func(stage string) {}
 
-// replaceFile writes data to the session's reserved scratch file and renames it over path, so an interrupted
-// write never leaves a truncated config file. The scratch file is created exclusively: a file already there is
-// not ours and stops the write untouched. After a failed write it removes only the file it created, and says so
-// when it cannot.
-func replaceFile(f *ghFile, data []byte, mode os.FileMode) error {
-	w, err := os.OpenFile(f.Scratch, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
-	if err != nil {
-		return fmt.Errorf("cannot reserve the scratch file %s (a file already there is left alone): %w", f.Scratch, err)
+// scratchName is a test seam for the random name of a write's temporary file.
+var scratchName = defaultScratchName
+
+func defaultScratchName(path string) string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(err) // the system's random source is unavailable; nothing safe can be named
+	}
+	return path + ".satmux-flight-" + hex.EncodeToString(b[:])
+}
+
+// replaceFile writes data to a temporary file beside path and renames it over, so an interrupted write never
+// leaves a truncated config file. The temporary name and the checksum of its contents are recorded (store)
+// before the file is created, and the file is created exclusively: a name that is already taken is not ours, is
+// left alone and is replaced in the record by a fresh one before anything is written. After a failed write it
+// removes only the file it created, and says so when it cannot.
+func replaceFile(f *ghFile, data []byte, mode os.FileMode, store func() error) error {
+	var w *os.File
+	for try := 0; ; try++ {
+		f.Scratch, f.ScratchSum = scratchName(f.Path), fileSum(data)
+		if err := store(); err != nil {
+			return fmt.Errorf("cannot record the temporary file for gh's config, so nothing was written: %w", err)
+		}
+		var err error
+		if w, err = os.OpenFile(f.Scratch, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode); err == nil {
+			break
+		} else if !errors.Is(err, os.ErrExist) || try >= 4 {
+			f.Scratch, f.ScratchSum = "", ""
+			_ = store()
+			return fmt.Errorf("cannot create a temporary file beside gh's config: %w", err)
+		}
 	}
 	drop := func(cause error) error {
 		if rerr := os.Remove(f.Scratch); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-			return errors.Join(cause, fmt.Errorf("the scratch file %s could not be removed: %w", f.Scratch, rerr))
+			return errors.Join(cause, fmt.Errorf("the temporary file %s could not be removed: %w", f.Scratch, rerr))
 		}
 		return cause
 	}
-	_, err = w.Write(data)
+	_, err := w.Write(data)
 	if cerr := w.Close(); err == nil {
 		err = cerr
 	}
@@ -580,6 +602,27 @@ func replaceFile(f *ghFile, data []byte, mode os.FileMode) error {
 		return drop(err)
 	}
 	ghInterrupt("after-rename")
+	return nil
+}
+
+// removeScratch takes away the temporary file of an interrupted write, but only a file whose contents are what
+// that write was recorded to hold; anything else at the name is not ours and stops the restore.
+func removeScratch(f *ghFile) error {
+	if f.Scratch == "" {
+		return nil
+	}
+	b, err := os.ReadFile(f.Scratch)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	case err != nil:
+		return fmt.Errorf("the temporary file %s cannot be checked, so gh's setting is not restored: %w", f.Scratch, err)
+	case fileSum(b) != f.ScratchSum:
+		return fmt.Errorf("%s is not the temporary file this session wrote, so it was left alone and gh's setting is not restored; remove it by hand if it is yours, then run `satmux-flight off` again", f.Scratch)
+	}
+	if err := os.Remove(f.Scratch); err != nil {
+		return fmt.Errorf("the temporary file %s could not be removed, so gh's setting is not restored: %w", f.Scratch, err)
+	}
 	return nil
 }
 
@@ -635,7 +678,7 @@ func (r *Router) writeGhSocket(saved *Saved, sock string) error {
 	if f.Existed {
 		mode = os.FileMode(f.Mode)
 	}
-	if err := replaceFile(f, []byte(next), mode); err != nil {
+	if err := replaceFile(f, []byte(next), mode, func() error { return r.store(saved) }); err != nil {
 		return err
 	}
 	out, err := runGh(filepath.Dir(f.Path), "config", "get", "http_unix_socket")
@@ -656,9 +699,9 @@ func (r *Router) restoreGh(saved *Saved) error {
 	if err := ghTarget(f); err != nil {
 		return err
 	}
-	// A replacement stopped before its rename left the scratch file this session reserved; nothing else has its name.
-	if err := os.Remove(f.Scratch); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("the scratch file %s could not be removed, so gh's setting is not restored: %w", f.Scratch, err)
+	// A replacement stopped before its rename left its temporary file, which is removed only if it is that file.
+	if err := removeScratch(f); err != nil {
+		return err
 	}
 	cur, err := os.ReadFile(f.Path)
 	missing := errors.Is(err, os.ErrNotExist)
@@ -671,12 +714,12 @@ func (r *Router) restoreGh(saved *Saved) error {
 	case !missing && f.Existed && bytes.Equal(cur, f.Bytes):
 		return nil // already as it was
 	case missing && f.Existed:
-		return writeGhFile(f)
+		return writeGhFile(r, saved)
 	case f.PostSum != "" && fileSum(cur) == f.PostSum:
 		if !f.Existed {
 			return removeGhFile(f)
 		}
-		return writeGhFile(f)
+		return writeGhFile(r, saved)
 	}
 	r.logf("gh's config file changed during the session; only its http_unix_socket line was put back")
 	next, err := withKeyLine(string(cur), f.KeyLine)
@@ -687,7 +730,7 @@ func (r *Router) restoreGh(saved *Saved) error {
 	if f.Existed {
 		mode = os.FileMode(f.Mode)
 	}
-	return replaceFile(f, []byte(next), mode)
+	return replaceFile(f, []byte(next), mode, func() error { return r.store(saved) })
 }
 
 // removeGhFile deletes the file routing created and any directory it had to make, when they are empty.
@@ -704,8 +747,9 @@ func removeGhFile(f *ghFile) error {
 }
 
 // writeGhFile puts the original bytes and mode back in one atomic replacement.
-func writeGhFile(f *ghFile) error {
-	return replaceFile(f, f.Bytes, os.FileMode(f.Mode))
+func writeGhFile(r *Router, saved *Saved) error {
+	f := saved.GhFile
+	return replaceFile(f, f.Bytes, os.FileMode(f.Mode), func() error { return r.store(saved) })
 }
 
 func haveTool(n string) bool { _, err := exec.LookPath(n); return err == nil }

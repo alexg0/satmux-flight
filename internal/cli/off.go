@@ -110,7 +110,7 @@ func (a *App) teardown(ctx context.Context, cfg *config.Config, delay time.Durat
 		if hadSaved {
 			restored = "this Mac's settings were restored"
 		}
-		return true, backend.Errf(backend.ExitBackend, "fix or remove "+sessionPath(cfg.Paths.State)+" and run `satmux-flight off` again",
+		return true, backend.Errf(backend.ExitBackend, unreadableHint(cfg),
 			"%s; %s. The client, its process records and the node were left alone", sessErr, restored)
 	}
 	if err := stopClient(cfg); err != nil {
@@ -184,7 +184,7 @@ func (a *App) release(cfg *config.Config) error {
 	sess, serr := readSessionStrict(cfg.Paths.State)
 	switch {
 	case serr != nil:
-		return backend.Errf(backend.ExitBackend, "fix or remove "+sessionPath(cfg.Paths.State)+" first",
+		return backend.Errf(backend.ExitBackend, unreadableHint(cfg),
 			"%v; nothing was released, so whether a node is held is unknown", serr)
 	case sess == nil || !sess.Keep:
 		a.say(cfg, "no node is being held")
@@ -202,3 +202,10 @@ func (a *App) release(cfg *config.Config) error {
 }
 
 func proxyPorts(cfg *config.Config) []int { return []int{cfg.Int("http_port"), cfg.Int("socks_port")} }
+
+// unreadableHint says how to recover from a session record that cannot be read. The record holds the hold and
+// the pins that tell this session's client and node from any other, so deleting it would let a retry fall back
+// to defaults and act on whatever they match.
+func unreadableHint(cfg *config.Config) string {
+	return "keep " + sessionPath(cfg.Paths.State) + ": repair it from a copy if you have one. Otherwise find what is running with `satmux-flight status`, stop the client and end the node with the backend's own tools, and only then delete the file and run `satmux-flight off`"
+}

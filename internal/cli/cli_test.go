@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/alexg0/satmux-flight/internal/backend"
 	"github.com/alexg0/satmux-flight/internal/client"
 	"github.com/alexg0/satmux-flight/internal/config"
 	"github.com/alexg0/satmux-flight/internal/doctor"
@@ -984,6 +983,8 @@ func TestOffWithAnUnreadableSessionRecordKeepsTheClientRecords(t *testing.T) {
 	os.WriteFile(filepath.Join(st, "session.json"), []byte("{not json"), 0o600)
 	if code, _, errOut := run("off"); code == 0 || !strings.Contains(errOut, "left alone") {
 		t.Errorf("exit %d\n%s", code, errOut)
+	} else if !strings.Contains(errOut, "keep ") || strings.Contains(errOut, "fix or remove") {
+		t.Errorf("the guidance must keep the record, not tell people to remove it first:\n%s", errOut)
 	}
 	for _, f := range []string{"client.pid", "client.child", "session.json"} {
 		if _, err := os.Stat(filepath.Join(st, f)); err != nil {
@@ -1592,48 +1593,95 @@ func TestReviewHintNamesAVerifiedCurrentFlyApp(t *testing.T) {
 }
 
 // Intent (review: final session write): when the record of a successful start cannot be written, the start is
-// undone through the failed-start rollback and nothing is announced as on; when it can, the announcement follows
-// the write; and a renewal keeps its earlier record and still announces.
-func TestRecordStartAnnouncesOnlyAfterTheSessionIsWritten(t *testing.T) {
-	cfgFor := func(t *testing.T) *config.Config {
+// undone by the real failed-start rollback with the write fault still in place, and nothing is announced as on;
+// a node the attempt only found stays; a renewal that changes nothing keeps its earlier record and announces; a
+// renewal that newly routes the Mac and cannot record it undoes the routing and the deadline.
+func TestRecordStartUndoesWithTheWriteStillFailing(t *testing.T) {
+	type fx struct {
+		cfg                 *config.Config
+		undo                *startUndo
+		calls               string
+		st                  string
+		app                 *App
+		sess                *session
+		reverted, announced bool
+	}
+	setupFx := func(t *testing.T, held bool) *fx {
 		home := setup(t)
-		os.MkdirAll(stateDir(home), 0o700)
-		cfg, err := (&App{Globals: &Globals{}}).loadForCleanup(nil)
+		calls := plugin(t, "flaky", `case "$1" in up) cat >/dev/null; echo "ENDPOINT 127.0.0.1 1 flaky-1 new";; esac`)
+		t.Setenv("SATMUX_BACKEND", "flaky")
+		a := &App{Globals: &Globals{}, Err: new(bytes.Buffer), Out: new(bytes.Buffer)}
+		cfg, err := a.loadForCleanup(nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return cfg
-	}
-	a := &App{Globals: &Globals{}, Err: new(bytes.Buffer), Out: new(bytes.Buffer)}
-	blockWrite := func(cfg *config.Config) { os.MkdirAll(sessionPath(cfg.Paths.State)+".tmp", 0o700) }
-	sess := &session{Pins: map[string]string{"backend": "manual"}, Addr: "127.0.0.1:1", ID: "n"}
-	t.Run("new session, write fails", func(t *testing.T) {
-		cfg := cfgFor(t)
-		blockWrite(cfg)
-		announced, rolled := false, false
-		err := a.recordStart(cfg, false, sess, func() { announced = true }, func(c error) error { rolled = true; return c })
-		if err == nil || announced || !rolled {
-			t.Errorf("err=%v announced=%v rolledBack=%v", err, announced, rolled)
+		be, err := a.buildBackend(cfg)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if backend.CodeOf(err) != backend.ExitBackend {
-			t.Errorf("exit %d, want %d", backend.CodeOf(err), backend.ExitBackend)
+		st := stateDir(home)
+		os.MkdirAll(st, 0o700)
+		pins := pinsOf(cfg)
+		sess := &session{Pins: pins, Addr: "127.0.0.1:1", ID: "flaky-1", Keep: held}
+		if err := writeSession(st, sess); err != nil {
+			t.Fatal(err)
+		}
+		os.WriteFile(filepath.Join(st, "deadline"), []byte("9999999999\n"), 0o600)
+		os.MkdirAll(sessionPath(st)+".tmp", 0o700) // the record can no longer be written
+		return &fx{cfg: cfg, undo: &startUndo{a: a, cfg: cfg, be: be, pins: pins, acquired: !held}, calls: calls, st: st, app: a, sess: &session{Pins: pins, Addr: "127.0.0.1:1", ID: "flaky-1", Routed: true}}
+	}
+	record := func(f *fx, working, newRouting bool) error {
+		return f.app.recordStart(f.cfg, working, newRouting, f.sess, func() { f.announced = true }, func() { f.reverted = true }, f.undo.rollback)
+	}
+	downs := func(f *fx) int { b, _ := os.ReadFile(f.calls); return strings.Count(string(b), "down") }
+	t.Run("new node made by this attempt", func(t *testing.T) {
+		f := setupFx(t, false)
+		if err := record(f, false, true); err == nil || f.announced {
+			t.Fatalf("err=%v announced=%v", err, f.announced)
+		}
+		if downs(f) != 1 {
+			t.Errorf("the confirmed-new node was not ended: %d down calls", downs(f))
+		}
+		for _, n := range []string{"deadline", "session.json"} {
+			if _, err := os.Stat(filepath.Join(f.st, n)); err == nil {
+				t.Errorf("%s was left behind", n)
+			}
 		}
 	})
-	t.Run("renewal, write fails", func(t *testing.T) {
-		cfg := cfgFor(t)
-		blockWrite(cfg)
-		announced := false
-		err := a.recordStart(cfg, true, sess, func() { announced = true }, func(c error) error { t.Error("a renewal must not roll back"); return c })
-		if err != nil || !announced {
-			t.Errorf("err=%v announced=%v", err, announced)
+	t.Run("node only found", func(t *testing.T) {
+		f := setupFx(t, true)
+		if err := record(f, false, true); err == nil || f.announced {
+			t.Fatalf("err=%v announced=%v", err, f.announced)
+		}
+		if downs(f) != 0 {
+			t.Error("a node this attempt did not confirm making was ended")
+		}
+		if s := readSession(f.st); s == nil || !s.Keep {
+			t.Errorf("the hold is gone: %+v", s)
+		}
+		if _, err := os.Stat(filepath.Join(f.st, "deadline")); err == nil {
+			t.Error("the deadline was left armed")
+		}
+	})
+	t.Run("renewal that changes nothing", func(t *testing.T) {
+		f := setupFx(t, false)
+		if err := record(f, true, false); err != nil || !f.announced || f.reverted || downs(f) != 0 {
+			t.Errorf("err=%v announced=%v reverted=%v downs=%d", err, f.announced, f.reverted, downs(f))
+		}
+	})
+	t.Run("renewal that newly routes", func(t *testing.T) {
+		f := setupFx(t, false)
+		if err := record(f, true, true); err == nil || f.announced || !f.reverted || downs(f) != 0 {
+			t.Errorf("err=%v announced=%v reverted=%v downs=%d", err, f.announced, f.reverted, downs(f))
 		}
 	})
 	t.Run("write succeeds", func(t *testing.T) {
-		cfg := cfgFor(t)
-		var sawRecord bool
-		err := a.recordStart(cfg, false, sess, func() { sawRecord = readSession(cfg.Paths.State) != nil }, func(c error) error { return c })
-		if err != nil || !sawRecord {
-			t.Errorf("err=%v the record existed when announced=%v", err, sawRecord)
+		f := setupFx(t, false)
+		os.RemoveAll(sessionPath(f.st) + ".tmp")
+		var saw bool
+		f.app.recordStart(f.cfg, false, true, f.sess, func() { saw = readSession(f.st) != nil }, func() {}, f.undo.rollback)
+		if !saw {
+			t.Error("the record did not exist when the start was announced")
 		}
 	})
 }

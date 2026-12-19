@@ -892,3 +892,114 @@ func TestGhRestoreRefusesAReplacementOfTheDirectoryRoutingMade(t *testing.T) {
 		t.Errorf("restore left %v behind", ents)
 	}
 }
+
+// Intent (review: retry after a partly failed restore): a first-use config directory that an earlier restore
+// already took away does not make the retry fail its identity check, so a failure of another setting can be
+// retried to completion; a different directory put there instead is still refused.
+func TestGhRestoreRetryAfterTheDirectoryWasAlreadyRemoved(t *testing.T) {
+	e := newEnv(t)
+	e.services("Wi-Fi")
+	root := t.TempDir()
+	dir := filepath.Join(root, "new", "gh")
+	t.Setenv("GH_CONFIG_DIR", dir)
+	os.WriteFile(e.gitConf, []byte("[http]\n\tproxy = http://original.example:3128\n"), 0o600)
+	r := &Router{SavedPath: e.saved}
+	if err := r.Enable(Options{Git: true, Gh: true}, target); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(e.gitConf)
+	os.Mkdir(e.gitConf, 0o700) // git can no longer write its config, so the git step of the restore fails
+	if err := r.Restore(); err == nil {
+		t.Fatal("the failing git step was not reported")
+	}
+	if _, err := os.Stat(dir); err == nil {
+		t.Fatal("test setup: the gh step should already have taken the directory away")
+	}
+	if !r.Active() {
+		t.Fatal("the record was dropped although a step failed")
+	}
+	os.Remove(e.gitConf)
+	if err := r.Restore(); err != nil {
+		t.Fatalf("the retry could not finish: %v", err)
+	}
+	if ents, _ := os.ReadDir(root); len(ents) != 0 {
+		t.Errorf("left behind: %v", ents)
+	}
+}
+
+// Intent (review: scratch ownership): a name that is already taken when a write reserves its temporary file is
+// left alone and replaced in the record before anything is written, so recovery never removes it; and a file
+// at the recorded name whose contents are not the write's own is neither removed nor taken for ours.
+func TestGhScratchNameTakenOrReplacedIsNeverRemoved(t *testing.T) {
+	t.Run("occupied reservation", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		e.gh1("editor: vim\n")
+		taken := e.gh + ".taken"
+		os.WriteFile(taken, []byte("not ours\n"), 0o600)
+		names := []string{taken, e.gh + ".fresh"}
+		scratchName = func(string) string { n := names[0]; names = append(names[1:], e.gh+".more"); return n }
+		t.Cleanup(func() { scratchName = defaultScratchName })
+		r := &Router{SavedPath: e.saved}
+		if err := r.Enable(Options{Gh: true}, target); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Restore(); err != nil || e.ghBytes() != "editor: vim\n" {
+			t.Fatalf("%v %q", err, e.ghBytes())
+		}
+		if b, _ := os.ReadFile(taken); string(b) != "not ours\n" {
+			t.Errorf("the occupied file changed or was removed: %q", b)
+		}
+	})
+	t.Run("occupied reservation after a stop", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		e.gh1("editor: vim\n")
+		taken := e.gh + ".taken"
+		os.WriteFile(taken, []byte("not ours\n"), 0o600)
+		n := 0
+		scratchName = func(string) string {
+			n++
+			if n == 1 {
+				return taken
+			}
+			return e.gh + ".fresh"
+		}
+		t.Cleanup(func() { scratchName = defaultScratchName })
+		stopAt(t, "before-rename")
+		r := &Router{SavedPath: e.saved}
+		if !enableUntilStopped(r) {
+			t.Fatal("the write did not reach the stopping point")
+		}
+		if err := r.Restore(); err != nil {
+			t.Fatal(err)
+		}
+		if b, _ := os.ReadFile(taken); string(b) != "not ours\n" {
+			t.Errorf("the occupied file changed or was removed: %q", b)
+		}
+		if _, err := os.Stat(e.gh + ".fresh"); err == nil {
+			t.Error("the session's own temporary file was left behind")
+		}
+	})
+	t.Run("recorded name now holds something else", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		e.gh1("editor: vim\n")
+		stopAt(t, "before-rename")
+		r := &Router{SavedPath: e.saved}
+		if !enableUntilStopped(r) {
+			t.Fatal("the write did not reach the stopping point")
+		}
+		saved, _ := r.load()
+		os.WriteFile(saved.GhFile.Scratch, []byte("someone else's\n"), 0o600)
+		if err := r.Restore(); err == nil {
+			t.Fatal("restore removed or accepted a file that is not the write's own")
+		}
+		if b, _ := os.ReadFile(saved.GhFile.Scratch); string(b) != "someone else's\n" {
+			t.Errorf("the file changed: %q", b)
+		}
+		if !r.Active() {
+			t.Error("the record was dropped")
+		}
+	})
+}
