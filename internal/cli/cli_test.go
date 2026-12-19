@@ -286,6 +286,21 @@ func TestFailedUpKeepsNodesItDidNotConfirmMaking(t *testing.T) {
 	}
 }
 
+// Intent (review: release is explicit and narrow): off --release clears only a hold; a recorded session that is
+// not held is left exactly as it was.
+func TestReleaseLeavesASessionThatIsNotHeld(t *testing.T) {
+	home := setup(t)
+	st := stateDir(home)
+	os.MkdirAll(st, 0o700)
+	writeSession(st, &session{Pins: map[string]string{"backend": "fly"}, ID: "n1"})
+	if code, _, errOut := run("off", "--release"); code != 0 {
+		t.Fatalf("exit %d\n%s", code, errOut)
+	}
+	if sess := readSession(st); sess == nil || sess.ID != "n1" {
+		t.Errorf("release removed a session that was not held: %+v", sess)
+	}
+}
+
 // Intent (review: hold before acquisition): the hold is on disk before the backend is asked for a node, so a
 // stop at any point inside the acquisition leaves it; a node the backend confirms making lifts it at once.
 func TestTheHoldIsRecordedBeforeTheBackendActs(t *testing.T) {
