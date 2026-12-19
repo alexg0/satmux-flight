@@ -17,6 +17,8 @@ import (
 type OffCmd struct {
 	Delay string `arg:"" optional:"" help:"Delete the node after this long (default from config delete_after: 30m); 0 deletes now."`
 	Now   bool   `help:"Delete the node immediately."`
+	// Release clears the hold a failed start leaves on a node it did not confirm making, once you have dealt with it.
+	Release bool `help:"Clear the hold on a node a failed start kept for review, without ending it."`
 }
 
 // Run restores settings first, then stops the client, then schedules the node's delete.
@@ -28,6 +30,9 @@ func (o *OffCmd) Run(a *App) error {
 	cfg, err := a.loadForCleanup(extra)
 	if err != nil {
 		return err
+	}
+	if o.Release {
+		return a.release(cfg)
 	}
 	delay, err := duration.Parse(cfg.Get("delete_after"), true)
 	if err != nil {
@@ -137,7 +142,7 @@ func (a *App) teardown(ctx context.Context, cfg *config.Config, delay time.Durat
 	// with no session has nothing of ours to end.
 	if sess != nil && sess.Keep {
 		// A failed start that did not confirm making this node left it for review; no teardown ends it.
-		a.say(cfg, "the node was kept: this tool did not confirm making it. %s", reviewHint(cfg))
+		a.say(cfg, "the node was kept: this tool did not confirm making it. %s", a.reviewHint(cfg))
 	} else if sess != nil || (!degraded && cfg.Get("backend") == "fly") {
 		be, err := a.buildBackend(cfg)
 		if err != nil {
@@ -149,10 +154,36 @@ func (a *App) teardown(ctx context.Context, cfg *config.Config, delay time.Durat
 		}
 		a.say(cfg, "%s", msg)
 	}
-	for _, n := range []string{"deadline", "client.endpoint", "endpoint", "session.json"} {
+	names := []string{"deadline", "client.endpoint", "endpoint", "session.json"}
+	if sess != nil && sess.Keep {
+		names = names[:3] // the hold outlives the teardown, so a second `off` cannot end the node either
+	}
+	for _, n := range names {
 		_ = os.Remove(stPath(cfg, n))
 	}
 	return true, nil
+}
+
+// release clears the hold on a kept node. It never ends the node, and refuses while a client is still running.
+func (a *App) release(cfg *config.Config) error {
+	unlock, err := lockState(cfg)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	sess := readSession(cfg.Paths.State)
+	switch {
+	case sess == nil || !sess.Keep:
+		a.say(cfg, "no node is being held")
+		return nil
+	case daemonPID(cfg) != 0:
+		return usageErr("the client is still running; run `satmux-flight off` first")
+	}
+	if err := os.Remove(sessionPath(cfg.Paths.State)); err != nil {
+		return fmt.Errorf("could not clear the hold: %w", err)
+	}
+	a.say(cfg, "hold cleared; satmux-flight no longer treats that node as held")
+	return nil
 }
 
 func proxyPorts(cfg *config.Config) []int { return []int{cfg.Int("http_port"), cfg.Int("socks_port")} }

@@ -258,13 +258,45 @@ func TestFailedUpKeepsNodesItDidNotConfirmMaking(t *testing.T) {
 			if b, _ := os.ReadFile(calls); strings.Contains(string(b), "down") {
 				t.Errorf("teardown ended a node the failed start did not confirm making:\n%s", b)
 			}
-			if !strings.Contains(out+errOut, "kept") || !strings.Contains(out+errOut, "satmux-flight-backend-flaky down 0s") {
+			if !strings.Contains(out+errOut, "kept") || !strings.Contains(out+errOut, "off --release") {
 				t.Errorf("no per-backend review path was given:\n%s%s", out, errOut)
 			}
+			// The hold outlives the teardown: a second off, even with --now, must not take the no-session path
+			// and end the node either.
+			if code, out, errOut := run("off", "--now"); code != 0 || !strings.Contains(out+errOut, "kept") {
+				t.Fatalf("second off: %d\n%s%s", code, out, errOut)
+			}
+			if b, _ := os.ReadFile(calls); strings.Contains(string(b), "down") {
+				t.Errorf("a repeated teardown ended the held node:\n%s", b)
+			}
+			if sess := readSession(stateDir(home)); sess == nil || !sess.Keep {
+				t.Fatalf("the hold was lost after teardown: %+v", sess)
+			}
+			// Only an explicit release clears it, and it never ends the node.
+			if code, _, errOut := run("off", "--release"); code != 0 {
+				t.Fatalf("release: %d\n%s", code, errOut)
+			}
 			if readSession(stateDir(home)) != nil {
-				t.Error("session record left after the kept node was handed over")
+				t.Error("the hold is still recorded after --release")
+			}
+			if b, _ := os.ReadFile(calls); strings.Contains(string(b), "down") {
+				t.Errorf("release ended the node:\n%s", b)
 			}
 		})
+	}
+}
+
+// Intent (review: hold before acquisition): the hold is on disk before the backend is asked for a node, so a
+// stop at any point inside the acquisition leaves it; a node the backend confirms making lifts it at once.
+func TestTheHoldIsRecordedBeforeTheBackendActs(t *testing.T) {
+	home := setup(t)
+	seen := filepath.Join(t.TempDir(), "session-during-up")
+	plugin(t, "flaky", `case "$1" in up) cat >/dev/null; cp '`+filepath.Join(stateDir(home), "session.json")+`' '`+seen+`'; echo "ENDPOINT 127.0.0.1 1 flaky-1";; esac`)
+	run("config", "set", "backend", "flaky")
+	busyHTTPPort(t)
+	run("up", "1h")
+	if b, _ := os.ReadFile(seen); !strings.Contains(string(b), `"keep": true`) {
+		t.Errorf("no hold on disk while the backend ran: %q", b)
 	}
 }
 
@@ -798,6 +830,39 @@ func TestUnusableConfigWithoutSessionDoesNotEndTheDefaultBackend(t *testing.T) {
 	}
 }
 
+// Intent (review: hold across teardown): a failed start that only reused a verified Fly app keeps it through
+// the first off and through a second one; neither deletes the app, because the hold survives local cleanup.
+func TestTwoOffsAfterAFailedFlyReuseNeverDeleteTheApp(t *testing.T) {
+	home := setup(t)
+	fakeFly(t, "ok")
+	fake := os.Getenv("FAKE_DIR")
+	app := "satmux-temp-lhr-abc123"
+	os.WriteFile(filepath.Join(fake, "apps"), []byte(app+"\n"), 0o600)
+	os.WriteFile(filepath.Join(fake, "machines-"+app), []byte("started\n"), 0o600)
+	os.WriteFile(filepath.Join(fake, "ips-"+app), []byte("203.0.113.9\n"), 0o600)
+	fd := filepath.Join(stateDir(home), "fly")
+	os.MkdirAll(fd, 0o700)
+	for f, v := range map[string]string{"current-app": app, "owned-apps": app, "id-" + app: "id-" + app} {
+		os.WriteFile(filepath.Join(fd, f), []byte(v+"\n"), 0o600)
+	}
+	busyHTTPPort(t)
+	code, _, errOut := run("up", "1h")
+	if code == 0 {
+		t.Fatalf("up succeeded\n%s", errOut)
+	}
+	if sess := readSession(stateDir(home)); sess == nil || !sess.Keep {
+		t.Fatalf("no hold after the failed start (exit %d): %+v\n%s", code, sess, errOut)
+	}
+	for i := 0; i < 2; i++ {
+		if c, out, e := run("off", "--now"); c != 0 {
+			t.Fatalf("off %d: %d\n%s%s", i+1, c, out, e)
+		}
+	}
+	if b, _ := os.ReadFile(filepath.Join(fake, "calls.log")); strings.Contains(string(b), "apps destroy") {
+		t.Errorf("a held Fly app was deleted:\n%s", b)
+	}
+}
+
 // statusStandIn answers the client's status path like a client would and counts every other request, which
 // is what a page fetched through the proxy looks like to it.
 func statusStandIn(t *testing.T) (port string, proxied *atomic.Int64) {
@@ -1274,7 +1339,7 @@ func TestReviewHintNamesEachBackendsOwnPath(t *testing.T) {
 		"fly":    "nodes --delete",
 		"manual": "never started or stopped",
 		"ssh":    "keeps running on me@vps",
-		"other":  "satmux-flight-backend-other down 0s",
+		"other":  "backend's own tools",
 	} {
 		if backendName == "ssh" {
 			run("config", "set", "ssh.host", "me@vps")
@@ -1284,8 +1349,20 @@ func TestReviewHintNamesEachBackendsOwnPath(t *testing.T) {
 		if err != nil {
 			t.Fatal(backendName, err)
 		}
-		if got := reviewHint(cfg); !strings.Contains(got, want) || strings.Contains(got, "`satmux-flight off` ends") {
+		if got := testApp().reviewHint(cfg); !strings.Contains(got, want) || !strings.Contains(got, "off --release") || strings.Contains(got, "`satmux-flight off` ends") {
 			t.Errorf("%s: %q lacks %q", backendName, got, want)
 		}
+	}
+	// The verified current Fly app is never offered by nodes --delete, so its hint names the real way to end it.
+	home := os.Getenv("HOME")
+	run("config", "set", "backend", "fly")
+	os.MkdirAll(filepath.Join(stateDir(home), "fly"), 0o700)
+	os.WriteFile(filepath.Join(stateDir(home), "fly", "current-app"), []byte("satmux-abc\n"), 0o600)
+	cfg, err := testApp().load(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := testApp().reviewHint(cfg); !strings.Contains(got, "fly apps destroy satmux-abc") || strings.Contains(got, "nodes --delete` ends") {
+		t.Errorf("current-app hint: %q", got)
 	}
 }

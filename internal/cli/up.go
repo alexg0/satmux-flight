@@ -20,6 +20,7 @@ import (
 	"github.com/alexg0/satmux-flight/internal/backend"
 	"github.com/alexg0/satmux-flight/internal/config"
 	"github.com/alexg0/satmux-flight/internal/duration"
+	"github.com/alexg0/satmux-flight/internal/fly"
 	"github.com/alexg0/satmux-flight/internal/keys"
 	"github.com/alexg0/satmux-flight/internal/route"
 )
@@ -116,10 +117,13 @@ func (u *UpCmd) Run(a *App) error {
 		return err
 	}
 	// The session is written before the node is acquired, so whatever the attempt acquires, `off` finds it.
-	// A working session's record stays exactly as it was until the renewal has succeeded.
+	// A working session's record stays exactly as it was until the renewal has succeeded. A new one starts held
+	// (Keep): until this attempt confirms making its node, or the start succeeds, no teardown may end a node,
+	// so a failure at any later point, or a stop right here, leaves the hold in place. If it cannot be written,
+	// nothing is acquired.
 	if !working {
-		if err := writeSession(cfg.Paths.State, &session{Pins: pins}); err != nil {
-			return err
+		if err := writeSession(cfg.Paths.State, &session{Pins: pins, Keep: true}); err != nil {
+			return fmt.Errorf("cannot record the session, so nothing was started: %w", err)
 		}
 	}
 	// rollback undoes this attempt after a failure. It never touches a session that was already working, and it
@@ -134,8 +138,12 @@ func (u *UpCmd) Run(a *App) error {
 		if working || (berr != nil && berr.Untouched) { // an existing node left as it was is not ours to undo
 			return cause
 		}
-		if !acquired {
-			keepNode(cfg)
+		if acquired {
+			// A node this attempt made is ours to end, so teardown may end it if this rollback cannot.
+			if err := writeSession(cfg.Paths.State, &session{Pins: pins}); err != nil {
+				a.say(cfg, "could not record that this attempt made its node (%v); it is kept for review. %s", err, a.reviewHint(cfg))
+				return cause
+			}
 		}
 		bg, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
@@ -154,7 +162,7 @@ func (u *UpCmd) Run(a *App) error {
 			for _, n := range []string{"deadline", "client.endpoint"} {
 				_ = os.Remove(stPath(cfg, n))
 			}
-			a.say(cfg, "this attempt did not confirm making a new node, so any existing one was left running. %s", reviewHint(cfg))
+			a.say(cfg, "this attempt did not confirm making a new node, so any existing one was left running. %s", a.reviewHint(cfg))
 			return cause
 		}
 		if _, err := be.Down(bg, 0); err != nil {
@@ -179,7 +187,10 @@ func (u *UpCmd) Run(a *App) error {
 	a.say(cfg, "node %s at %s", ep.ID, addr)
 	_ = os.WriteFile(stPath(cfg, "endpoint"), []byte(fmt.Sprintf("%s %d %s\n", ep.Host, ep.Port, ep.ID)), 0o600)
 	if !working {
-		_ = writeSession(cfg.Paths.State, &session{Pins: pins, Addr: addr, ID: ep.ID})
+		// Held until the start succeeds, unless this attempt confirmed making the node.
+		if err := writeSession(cfg.Paths.State, &session{Pins: pins, Addr: addr, ID: ep.ID, Keep: !ep.Created}); err != nil {
+			return rollback(fmt.Errorf("cannot record the session: %w", err))
+		}
 	}
 
 	ident := identFor(addr)
@@ -250,10 +261,7 @@ func (u *UpCmd) Run(a *App) error {
 			if rerr := router(cfg, a).Restore(); rerr != nil {
 				// Settings are only partly back and the saved originals are kept: leave the client and node so
 				// the Mac keeps working and `off` can finish the restore. A node this attempt did not confirm
-				// making stays out of every later teardown.
-				if !acquired {
-					keepNode(cfg)
-				}
+				// making stays held, as the session already records.
 				return backend.Errf(backend.ExitBackend, "run `satmux-flight off`", "could not change this Mac's settings: %v; restoring them also failed: %v", err, rerr)
 			}
 			return rollback(backend.Errf(backend.ExitBackend, "run `satmux-flight doctor`", "could not change this Mac's settings: %v", err))
@@ -266,7 +274,7 @@ func (u *UpCmd) Run(a *App) error {
 	}
 	// Routed is recorded only now that the settings are really changed, so recovery never takes a proxy that
 	// this session did not install.
-	if working || routedNow { // the renewal succeeded, so its settings become the session's
+	{ // the start succeeded: the hold is released and the session's settings are recorded
 		_ = writeSession(cfg.Paths.State, &session{Pins: pins, Addr: addr, ID: ep.ID, Routed: routedNow, Services: services})
 	}
 	a.say(cfg, "auto-off at %s (%s from now); stop early: satmux-flight off", deadline.Format("2006-01-02 15:04 MST"), dur.Round(time.Second))
@@ -382,28 +390,24 @@ func testFetch(ctx context.Context, cfg *config.Config) error {
 	return last
 }
 
-// keepNode records on the session that a failed start did not confirm making its node, so no later teardown
-// (the auto-off supervisor included) ends it through the backend.
-func keepNode(cfg *config.Config) {
-	s := readSession(cfg.Paths.State)
-	if s == nil {
-		s = &session{Pins: pinsOf(cfg)}
-	}
-	s.Keep = true
-	_ = writeSession(cfg.Paths.State, s)
-}
-
-// reviewHint says how to look at and end a node that a failed start left running, which differs by backend:
-// only Fly nodes are listed by `nodes`, and no `off` ends a kept node.
-func reviewHint(cfg *config.Config) string {
+// reviewHint says how to look at and end a node that a failed start left running, which differs by backend,
+// and how to clear the hold once it has been dealt with. Only Fly nodes are listed by `nodes`, and that list
+// never offers the verified current app for deletion.
+func (a *App) reviewHint(cfg *config.Config) string {
+	const release = " Then run `satmux-flight off --release` to clear this hold."
 	switch b := cfg.Get("backend"); b {
 	case "fly":
-		return "Review it with `satmux-flight nodes`; `satmux-flight nodes --delete` ends the ones you confirm, and releases an uncertain create when you confirm that too."
+		if be, err := a.buildBackend(cfg); err == nil {
+			if f, ok := be.(*fly.Fly); ok && f.Current() != "" {
+				return "The node is the Fly app " + f.Current() + ", which `nodes --delete` never offers. End it yourself with `fly apps destroy " + f.Current() + "`, or keep using it by running `satmux-flight up` again." + release
+			}
+		}
+		return "Review it with `satmux-flight nodes`; `nodes --delete` ends the leftovers you confirm, and releases an uncertain create when you confirm that too." + release
 	case "ssh":
-		return "The relay keeps running on " + cfg.Get("ssh.host") + " (directory " + cfg.Get("ssh.dir") + "); stop it there."
+		return "The relay keeps running on " + cfg.Get("ssh.host") + " (directory " + cfg.Get("ssh.dir") + "); stop it there." + release
 	case "manual":
-		return "A manual relay is never started or stopped by satmux-flight; stop it where you run it."
+		return "A manual relay is never started or stopped by satmux-flight; stop it where you run it." + release
 	default:
-		return "Review it with the backend's own tools, or `satmux-flight-backend-" + b + " down 0s`."
+		return "Review and end it with the " + b + " backend's own tools; satmux-flight will not end it for you." + release
 	}
 }
