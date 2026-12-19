@@ -193,6 +193,11 @@ func (u *UpCmd) Run(a *App) error {
 
 	deadline := time.Now().Add(dur)
 	prevDeadline, noDeadline := os.ReadFile(stPath(cfg, "deadline"))
+	if noDeadline != nil && !errors.Is(noDeadline, os.ErrNotExist) {
+		// An earlier deadline that cannot be read is an unknown value: it is neither replaced nor removed.
+		return rollback(backend.Errf(backend.ExitBackend, "fix the file or run `satmux-flight off`",
+			"cannot read the existing auto-off deadline %s, so it was left alone: %v", stPath(cfg, "deadline"), noDeadline))
+	}
 	if err := os.WriteFile(stPath(cfg, "deadline"), []byte(strconv.FormatInt(deadline.Unix(), 10)+"\n"), 0o600); err != nil {
 		return rollback(err)
 	}
@@ -227,14 +232,15 @@ func (u *UpCmd) Run(a *App) error {
 		if err := router(cfg, a).Enable(opts, t); err != nil {
 			a.say(cfg, "routing failed; restoring: %v", err)
 			// A renewal that fails keeps the deadline it had; a new session has none to keep.
-			if working && noDeadline == nil {
-				_ = os.WriteFile(stPath(cfg, "deadline"), prevDeadline, 0o600)
+			var derr error
+			if working {
+				derr = putDeadlineBack(cfg, prevDeadline, noDeadline == nil)
 			}
-			if rerr := router(cfg, a).Restore(); rerr != nil {
+			if rerr := router(cfg, a).Restore(); rerr != nil || derr != nil {
 				// Settings are only partly back and the saved originals are kept: leave the client and node so
 				// the Mac keeps working and `off` can finish the restore. A node this attempt did not confirm
 				// making stays held, as the session already records.
-				return backend.Errf(backend.ExitBackend, "run `satmux-flight off`", "could not change this Mac's settings: %v; restoring them also failed: %v", err, rerr)
+				return backend.Errf(backend.ExitBackend, "run `satmux-flight off`", "could not change this Mac's settings: %v%s", err, undoOutcome(rerr, derr))
 			}
 			return rollback(backend.Errf(backend.ExitBackend, "run `satmux-flight doctor`", "could not change this Mac's settings: %v", err))
 		}
@@ -248,13 +254,7 @@ func (u *UpCmd) Run(a *App) error {
 	}
 	// Routed is recorded only now that the settings are really changed, so recovery never takes a proxy that
 	// this session did not install.
-	revertDeadline := func() {
-		if noDeadline == nil {
-			_ = os.WriteFile(stPath(cfg, "deadline"), prevDeadline, 0o600)
-		} else {
-			_ = os.Remove(stPath(cfg, "deadline"))
-		}
-	}
+	revertDeadline := func() error { return putDeadlineBack(cfg, prevDeadline, noDeadline == nil) }
 	newRouting := routedNow && !(working && old.Routed)
 	if err := a.recordStart(cfg, working, newRouting, &session{Pins: pins, Addr: addr, ID: ep.ID, Routed: routedNow, Services: services}, announce, revertDeadline, rollback); err != nil {
 		return err
@@ -327,38 +327,57 @@ func (u *startUndo) rollback(cause error) error {
 // cannot be written is undone like any failed start, so nothing stays routed or armed under a record that does
 // not say so: the settings go back first, then the node is ended only if this attempt confirmed making it and
 // kept for review otherwise.
-func (a *App) recordStart(cfg *config.Config, working, newRouting bool, s *session, announce, revertDeadline func(), rollback func(error) error) error {
+func (a *App) recordStart(cfg *config.Config, working, newRouting bool, s *session, announce func(), revertDeadline func() error, rollback func(error) error) error {
 	if err := writeSession(cfg.Paths.State, s); err != nil {
 		if working && !newRouting {
 			a.say(cfg, "the session record could not be refreshed (%v); the earlier record stands", err)
 		} else if working {
 			// The earlier record says this client was not routed, so a routing change that cannot be recorded is
 			// undone, and the deadline goes back with it; the client itself keeps running.
-			cause := backend.Errf(backend.ExitBackend, "run `satmux-flight off` if anything above says it could not undo the change",
-				"this renewal started routing but its session record could not be written (%v); routing was undone and the client keeps running", err)
-			revertDeadline()
-			if rerr := router(cfg, a).Restore(); rerr != nil {
-				a.say(cfg, "could not restore this Mac's settings (%v); run `satmux-flight off`", rerr)
+			derr := revertDeadline()
+			rerr := router(cfg, a).Restore()
+			if rerr != nil || derr != nil {
+				return backend.Errf(backend.ExitBackend, "run `satmux-flight off`; the client keeps running and the saved settings are kept for it",
+					"this renewal started routing but its session record could not be written (%v)%s", err, undoOutcome(rerr, derr))
 			}
-			return cause
+			return backend.Errf(backend.ExitBackend, "run `satmux-flight doctor`",
+				"this renewal started routing but its session record could not be written (%v); routing was undone, the earlier deadline is back and the client keeps running", err)
 		} else {
 			cause := backend.Errf(backend.ExitBackend, "run `satmux-flight off` if anything above says it could not undo the start",
 				"the relay is up but its session could not be recorded (%v), so the start is being undone", err)
-			if s.Routed {
-				if rerr := router(cfg, a).Restore(); rerr != nil {
-					a.say(cfg, "could not restore this Mac's settings (%v); run `satmux-flight off`", rerr)
-					return cause
-				}
-			}
-			if serr := stopDaemon(cfg); serr != nil {
-				a.say(cfg, "could not stop the client (%v); run `satmux-flight off`", serr)
-				return cause
-			}
+			// One sequence undoes it: restore, stop the client, then end the node if this attempt made it.
 			return rollback(cause)
 		}
 	}
 	announce()
 	return nil
+}
+
+// putDeadlineBack returns the auto-off deadline file to what it was before a renewal: its old bytes, or no file.
+func putDeadlineBack(cfg *config.Config, prev []byte, had bool) error {
+	if had {
+		return os.WriteFile(stPath(cfg, "deadline"), prev, 0o600)
+	}
+	if err := os.Remove(stPath(cfg, "deadline")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// undoOutcome says, for each part of a failed renewal's undo, whether it did not happen, so an error never
+// claims a restore that failed.
+func undoOutcome(restoreErr, deadlineErr error) string {
+	var parts []string
+	if restoreErr != nil {
+		parts = append(parts, fmt.Sprintf("the Mac's settings could not be restored and are kept for `satmux-flight off` (%v)", restoreErr))
+	}
+	if deadlineErr != nil {
+		parts = append(parts, fmt.Sprintf("the earlier auto-off deadline could not be put back (%v)", deadlineErr))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "; " + strings.Join(parts, "; ")
 }
 
 // relayAddr joins host and port so an IPv6 host gets its brackets and the client can dial it.

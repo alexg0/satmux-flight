@@ -1003,3 +1003,93 @@ func TestGhScratchNameTakenOrReplacedIsNeverRemoved(t *testing.T) {
 		}
 	})
 }
+
+// Intent (review: scratch identity): recovery removes only the file the write created. A replacement with
+// byte-identical contents, a symbolic link at the name, and a write that fails while someone has put another
+// file at its name are all left alone; a write that fails with its own file in place removes that file.
+func TestGhScratchIdentityIsCheckedByInodeNotContents(t *testing.T) {
+	recorded := func(t *testing.T) (*env, *Router, *ghFile) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		e.gh1("editor: vim\n")
+		stopAt(t, "before-rename")
+		r := &Router{SavedPath: e.saved}
+		if !enableUntilStopped(r) {
+			t.Fatal("the write did not reach the stopping point")
+		}
+		saved, err := r.load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if saved.GhFile.ScratchID == "" {
+			t.Fatal("the created file's identity was not recorded")
+		}
+		return e, r, saved.GhFile
+	}
+	t.Run("identical replacement", func(t *testing.T) {
+		_, r, f := recorded(t)
+		same, _ := os.ReadFile(f.Scratch)
+		os.Remove(f.Scratch)
+		os.WriteFile(f.Scratch, same, 0o600) // same bytes, new inode
+		if err := r.Restore(); err == nil {
+			t.Fatal("restore removed a replacement that only looks like the session's file")
+		}
+		if b, err := os.ReadFile(f.Scratch); err != nil || string(b) != string(same) {
+			t.Errorf("the replacement changed or went missing: %v", err)
+		}
+		if !r.Active() {
+			t.Error("the record was dropped")
+		}
+	})
+	t.Run("symbolic link at the name", func(t *testing.T) {
+		e, r, f := recorded(t)
+		same, _ := os.ReadFile(f.Scratch)
+		os.Remove(f.Scratch)
+		target := filepath.Join(t.TempDir(), "elsewhere")
+		os.WriteFile(target, same, 0o600)
+		if err := os.Symlink(target, f.Scratch); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Restore(); err == nil {
+			t.Fatal("restore followed or removed a link")
+		}
+		if fi, err := os.Lstat(f.Scratch); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Errorf("the link was changed: %v", err)
+		}
+		if b, _ := os.ReadFile(target); string(b) != string(same) {
+			t.Error("the link's target changed")
+		}
+		_ = e
+	})
+	t.Run("failed write removes its own file", func(t *testing.T) {
+		dir := t.TempDir()
+		f := &ghFile{Path: filepath.Join(dir, "config.yml")}
+		os.MkdirAll(filepath.Join(f.Path, "inner"), 0o755) // a rename over a non-empty directory fails
+		err := replaceFile(f, []byte("a: b\n"), 0o600, func() error { return nil })
+		if err == nil {
+			t.Fatal("the rename should have failed")
+		}
+		if _, serr := os.Lstat(f.Scratch); serr == nil {
+			t.Error("the write's own temporary file was left behind")
+		}
+	})
+	t.Run("failed write leaves a replacement alone", func(t *testing.T) {
+		dir := t.TempDir()
+		f := &ghFile{Path: filepath.Join(dir, "config.yml")}
+		os.MkdirAll(filepath.Join(f.Path, "inner"), 0o755)
+		ghInterrupt = func(stage string) {
+			if stage == "before-rename" {
+				os.Remove(f.Scratch)
+				os.WriteFile(f.Scratch, []byte("a: b\n"), 0o600) // identical bytes, another file
+			}
+		}
+		t.Cleanup(func() { ghInterrupt = func(string) {} })
+		err := replaceFile(f, []byte("a: b\n"), 0o600, func() error { return nil })
+		if err == nil {
+			t.Fatal("the rename should have failed")
+		}
+		if b, serr := os.ReadFile(f.Scratch); serr != nil || string(b) != "a: b\n" {
+			t.Errorf("the replacement was removed or changed: %v", serr)
+		}
+	})
+}

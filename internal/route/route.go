@@ -182,8 +182,11 @@ type ghFile struct {
 	// Scratch is the temporary file of the write in progress, named at random and recorded before it is
 	// created; ScratchSum is the checksum of what is written to it. Recovery removes a file at that name only
 	// when its contents match, so a file that was never ours is not taken for ours.
+	// ScratchID is the device and inode of the file the write created, recorded right after the exclusive create:
+	// a replacement at the same name has the same contents at best, never the same inode.
 	Scratch    string `json:"scratch,omitempty"`
 	ScratchSum string `json:"scratch_sum,omitempty"`
+	ScratchID  string `json:"scratch_id,omitempty"`
 }
 
 // ghConfigPath names gh's config file as an absolute path. A relative GH_CONFIG_DIR or XDG_CONFIG_HOME would
@@ -338,6 +341,15 @@ func ghTarget(f *ghFile) error {
 		}
 	}
 	return nil
+}
+
+// fileID names a file by device and inode.
+func fileID(fi os.FileInfo) string {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return ""
+	}
+	return fmt.Sprintf("%d:%d", st.Dev, st.Ino)
 }
 
 // dirID names a directory by device and inode, which a replacement at the same pathname does not share.
@@ -568,7 +580,7 @@ func defaultScratchName(path string) string {
 func replaceFile(f *ghFile, data []byte, mode os.FileMode, store func() error) error {
 	var w *os.File
 	for try := 0; ; try++ {
-		f.Scratch, f.ScratchSum = scratchName(f.Path), fileSum(data)
+		f.Scratch, f.ScratchSum, f.ScratchID = scratchName(f.Path), fileSum(data), ""
 		if err := store(); err != nil {
 			return fmt.Errorf("cannot record the temporary file for gh's config, so nothing was written: %w", err)
 		}
@@ -576,16 +588,33 @@ func replaceFile(f *ghFile, data []byte, mode os.FileMode, store func() error) e
 		if w, err = os.OpenFile(f.Scratch, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode); err == nil {
 			break
 		} else if !errors.Is(err, os.ErrExist) || try >= 4 {
-			f.Scratch, f.ScratchSum = "", ""
+			f.Scratch, f.ScratchSum, f.ScratchID = "", "", ""
 			_ = store()
 			return fmt.Errorf("cannot create a temporary file beside gh's config: %w", err)
 		}
 	}
+	// drop removes the file this write created, but only while the name still holds that same file (by inode): a
+	// replacement put there meanwhile is not ours to remove.
 	drop := func(cause error) error {
-		if rerr := os.Remove(f.Scratch); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-			return errors.Join(cause, fmt.Errorf("the temporary file %s could not be removed: %w", f.Scratch, rerr))
+		if fi, lerr := os.Lstat(f.Scratch); lerr == nil && f.ScratchID != "" && fileID(fi) == f.ScratchID && fi.Mode().IsRegular() {
+			if rerr := os.Remove(f.Scratch); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				return errors.Join(cause, fmt.Errorf("the temporary file %s could not be removed: %w", f.Scratch, rerr))
+			}
+		} else if lerr == nil || !errors.Is(lerr, os.ErrNotExist) {
+			return errors.Join(cause, fmt.Errorf("%s is no longer the temporary file this write created, so it was left alone", f.Scratch))
 		}
 		return cause
+	}
+	if fi, serr := w.Stat(); serr == nil {
+		f.ScratchID = fileID(fi)
+	}
+	if f.ScratchID == "" {
+		w.Close()
+		return drop(errors.New("cannot identify the temporary file created beside gh's config"))
+	}
+	if err := store(); err != nil {
+		w.Close()
+		return drop(fmt.Errorf("cannot record the temporary file for gh's config, so nothing was written: %w", err))
 	}
 	_, err := w.Write(data)
 	if cerr := w.Close(); err == nil {
@@ -605,20 +634,31 @@ func replaceFile(f *ghFile, data []byte, mode os.FileMode, store func() error) e
 	return nil
 }
 
-// removeScratch takes away the temporary file of an interrupted write, but only a file whose contents are what
-// that write was recorded to hold; anything else at the name is not ours and stops the restore.
+// removeScratch takes away the temporary file of an interrupted write, but only the very file that write
+// created: a regular file with the recorded inode and the recorded contents. A symbolic link, a replacement
+// with identical contents, a different type, or a name whose creation was never recorded is not ours: it is
+// left alone and stops the restore.
 func removeScratch(f *ghFile) error {
 	if f.Scratch == "" {
 		return nil
 	}
-	b, err := os.ReadFile(f.Scratch)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
+	fi, err := os.Lstat(f.Scratch)
+	if errors.Is(err, os.ErrNotExist) {
 		return nil
-	case err != nil:
+	}
+	if err != nil {
 		return fmt.Errorf("the temporary file %s cannot be checked, so gh's setting is not restored: %w", f.Scratch, err)
-	case fileSum(b) != f.ScratchSum:
-		return fmt.Errorf("%s is not the temporary file this session wrote, so it was left alone and gh's setting is not restored; remove it by hand if it is yours, then run `satmux-flight off` again", f.Scratch)
+	}
+	notOurs := fmt.Errorf("%s is not the temporary file this session wrote, so it was left alone and gh's setting is not restored; remove it by hand if it is yours, then run `satmux-flight off` again", f.Scratch)
+	if !fi.Mode().IsRegular() || f.ScratchID == "" || fileID(fi) != f.ScratchID {
+		return notOurs
+	}
+	b, err := os.ReadFile(f.Scratch)
+	if err != nil {
+		return fmt.Errorf("the temporary file %s cannot be checked, so gh's setting is not restored: %w", f.Scratch, err)
+	}
+	if fileSum(b) != f.ScratchSum {
+		return notOurs
 	}
 	if err := os.Remove(f.Scratch); err != nil {
 		return fmt.Errorf("the temporary file %s could not be removed, so gh's setting is not restored: %w", f.Scratch, err)

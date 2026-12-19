@@ -207,5 +207,5 @@ func proxyPorts(cfg *config.Config) []int { return []int{cfg.Int("http_port"), c
 // the pins that tell this session's client and node from any other, so deleting it would let a retry fall back
 // to defaults and act on whatever they match.
 func unreadableHint(cfg *config.Config) string {
-	return "keep " + sessionPath(cfg.Paths.State) + ": repair it from a copy if you have one. Otherwise find what is running with `satmux-flight status`, stop the client and end the node with the backend's own tools, and only then delete the file and run `satmux-flight off`"
+	return "keep " + sessionPath(cfg.Paths.State) + " as it is and repair it from a copy if you have one: without it `satmux-flight off` cannot tell which client and node are this session's, so it ends none of them. `satmux-flight status` shows what answers on the configured ports, which is unverified without the record's pins and does not say what to stop. If there is no copy, identify the client and the node yourself, stop them with their own tools, and move the file aside before starting again"
 }

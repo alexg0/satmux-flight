@@ -983,7 +983,8 @@ func TestOffWithAnUnreadableSessionRecordKeepsTheClientRecords(t *testing.T) {
 	os.WriteFile(filepath.Join(st, "session.json"), []byte("{not json"), 0o600)
 	if code, _, errOut := run("off"); code == 0 || !strings.Contains(errOut, "left alone") {
 		t.Errorf("exit %d\n%s", code, errOut)
-	} else if !strings.Contains(errOut, "keep ") || strings.Contains(errOut, "fix or remove") {
+	} else if !strings.Contains(errOut, "keep ") || strings.Contains(errOut, "fix or remove") ||
+		strings.Contains(errOut, "then delete") || strings.Contains(errOut, "and run `satmux-flight off`") || !strings.Contains(errOut, "unverified") {
 		t.Errorf("the guidance must keep the record, not tell people to remove it first:\n%s", errOut)
 	}
 	for _, f := range []string{"client.pid", "client.child", "session.json"} {
@@ -1593,22 +1594,47 @@ func TestReviewHintNamesAVerifiedCurrentFlyApp(t *testing.T) {
 }
 
 // Intent (review: final session write): when the record of a successful start cannot be written, the start is
-// undone by the real failed-start rollback with the write fault still in place, and nothing is announced as on;
-// a node the attempt only found stays; a renewal that changes nothing keeps its earlier record and announces; a
-// renewal that newly routes the Mac and cannot record it undoes the routing and the deadline.
+// undone by the real failed-start rollback with the write fault still in place: the Mac's proxy settings are
+// back as they were, the client processes are gone, the deadline is removed, a node this attempt made is ended
+// and one it only found stays, and nothing is announced as on. A renewal that changes nothing keeps its routing
+// and client; one that newly routes puts the settings and the earlier deadline bytes back and keeps the client.
 func TestRecordStartUndoesWithTheWriteStillFailing(t *testing.T) {
-	type fx struct {
-		cfg                 *config.Config
-		undo                *startUndo
-		calls               string
-		st                  string
-		app                 *App
-		sess                *session
-		reverted, announced bool
+	if runtime.GOOS != "darwin" {
+		t.Skip("system proxies are macOS only")
 	}
-	setupFx := func(t *testing.T, held bool) *fx {
+	const oldDeadline = "9999999999\n"
+	const original = "No|10.9.9.9|3128\n"
+	type fx struct {
+		cfg         *config.Config
+		undo        *startUndo
+		calls, st   string
+		ns          string
+		app         *App
+		sess        *session
+		daemon      *exec.Cmd
+		child       *exec.Cmd
+		announced   bool
+		prevBytes   []byte
+		hadDeadline bool
+	}
+	proc := func(t *testing.T, argv0 string) *exec.Cmd {
+		c := exec.Command("bash", "-c", `exec -a "$0" sleep 60`, argv0)
+		if err := c.Start(); err != nil {
+			t.Fatal(err)
+		}
+		go c.Wait()
+		t.Cleanup(func() { c.Process.Kill() })
+		return c
+	}
+	setupFx := func(t *testing.T, held, renewal bool) *fx {
 		home := setup(t)
 		calls := plugin(t, "flaky", `case "$1" in up) cat >/dev/null; echo "ENDPOINT 127.0.0.1 1 flaky-1 new";; esac`)
+		bin, _ := filepath.Abs("../route/testdata/bin")
+		t.Setenv("PATH", bin+":"+os.Getenv("PATH")) // stand-in networksetup
+		ns := t.TempDir()
+		t.Setenv("FAKE_NS", ns)
+		os.WriteFile(filepath.Join(ns, "services"), []byte("Wi-Fi\n"), 0o600)
+		os.WriteFile(filepath.Join(ns, "Wi_Fi.web"), []byte(original), 0o600)
 		t.Setenv("SATMUX_BACKEND", "flaky")
 		a := &App{Globals: &Globals{}, Err: new(bytes.Buffer), Out: new(bytes.Buffer)}
 		cfg, err := a.loadForCleanup(nil)
@@ -1626,18 +1652,49 @@ func TestRecordStartUndoesWithTheWriteStillFailing(t *testing.T) {
 		if err := writeSession(st, sess); err != nil {
 			t.Fatal(err)
 		}
-		os.WriteFile(filepath.Join(st, "deadline"), []byte("9999999999\n"), 0o600)
+		daemon := proc(t, "satmux-flight _daemon --addr 1.2.3.4:8443 --http "+httpAddr(cfg))
+		child := proc(t, "satmux-flight _client --addr 1.2.3.4:8443 --http "+httpAddr(cfg))
+		time.Sleep(300 * time.Millisecond)
+		if err := writePIDFile(filepath.Join(st, "client.pid"), daemon.Process.Pid); err != nil {
+			t.Fatal(err)
+		}
+		if err := writePIDFile(filepath.Join(st, "client.child"), child.Process.Pid); err != nil {
+			t.Fatal(err)
+		}
+		// The routing this start installed, and the deadline it armed over the earlier one.
+		t.Cleanup(func() { router(cfg, a).Restore() })
+		tg := route.Target{HTTPAddr: httpAddr(cfg), SOCKSAddr: socksAddr(cfg), GhSocket: filepath.Join(st, "gh.sock"), RelayHost: "203.0.113.9"}
+		if err := router(cfg, a).Enable(route.Options{System: true}, tg); err != nil {
+			t.Fatal(err)
+		}
+		os.WriteFile(filepath.Join(st, "deadline"), []byte("1\n"), 0o600)
+		f := &fx{cfg: cfg, st: st, ns: ns, calls: calls, app: a, daemon: daemon, child: child, hadDeadline: renewal, prevBytes: []byte(oldDeadline),
+			sess: &session{Pins: pins, Addr: "127.0.0.1:1", ID: "flaky-1", Routed: true, Services: []string{"Wi-Fi"}}}
+		f.undo = &startUndo{a: a, cfg: cfg, be: be, pins: pins, acquired: !held, working: renewal}
 		os.MkdirAll(sessionPath(st)+".tmp", 0o700) // the record can no longer be written
-		return &fx{cfg: cfg, undo: &startUndo{a: a, cfg: cfg, be: be, pins: pins, acquired: !held}, calls: calls, st: st, app: a, sess: &session{Pins: pins, Addr: "127.0.0.1:1", ID: "flaky-1", Routed: true}}
+		return f
 	}
 	record := func(f *fx, working, newRouting bool) error {
-		return f.app.recordStart(f.cfg, working, newRouting, f.sess, func() { f.announced = true }, func() { f.reverted = true }, f.undo.rollback)
+		return f.app.recordStart(f.cfg, working, newRouting, f.sess, func() { f.announced = true },
+			func() error { return putDeadlineBack(f.cfg, f.prevBytes, f.hadDeadline) }, f.undo.rollback)
 	}
 	downs := func(f *fx) int { b, _ := os.ReadFile(f.calls); return strings.Count(string(b), "down") }
+	web := func(f *fx) string { b, _ := os.ReadFile(filepath.Join(f.ns, "Wi_Fi.web")); return string(b) }
+	deadline := func(f *fx) string { b, _ := os.ReadFile(filepath.Join(f.st, "deadline")); return string(b) }
+	routedOn := func(f *fx) bool { return strings.HasPrefix(web(f), "Yes|127.0.0.1|") }
 	t.Run("new node made by this attempt", func(t *testing.T) {
-		f := setupFx(t, false)
+		f := setupFx(t, false, false)
+		if !routedOn(f) {
+			t.Fatalf("the fixture did not route: %q", web(f))
+		}
 		if err := record(f, false, true); err == nil || f.announced {
 			t.Fatalf("err=%v announced=%v", err, f.announced)
+		}
+		if web(f) != original {
+			t.Errorf("the Mac's proxy settings were not put back: %q", web(f))
+		}
+		if pidAlive(f.daemon.Process.Pid) || pidAlive(f.child.Process.Pid) {
+			t.Error("the client was left running")
 		}
 		if downs(f) != 1 {
 			t.Errorf("the confirmed-new node was not ended: %d down calls", downs(f))
@@ -1649,9 +1706,12 @@ func TestRecordStartUndoesWithTheWriteStillFailing(t *testing.T) {
 		}
 	})
 	t.Run("node only found", func(t *testing.T) {
-		f := setupFx(t, true)
+		f := setupFx(t, true, false)
 		if err := record(f, false, true); err == nil || f.announced {
 			t.Fatalf("err=%v announced=%v", err, f.announced)
+		}
+		if web(f) != original || pidAlive(f.child.Process.Pid) {
+			t.Errorf("settings %q, client alive %v", web(f), pidAlive(f.child.Process.Pid))
 		}
 		if downs(f) != 0 {
 			t.Error("a node this attempt did not confirm making was ended")
@@ -1664,24 +1724,53 @@ func TestRecordStartUndoesWithTheWriteStillFailing(t *testing.T) {
 		}
 	})
 	t.Run("renewal that changes nothing", func(t *testing.T) {
-		f := setupFx(t, false)
-		if err := record(f, true, false); err != nil || !f.announced || f.reverted || downs(f) != 0 {
-			t.Errorf("err=%v announced=%v reverted=%v downs=%d", err, f.announced, f.reverted, downs(f))
+		f := setupFx(t, false, true)
+		if err := record(f, true, false); err != nil || !f.announced || downs(f) != 0 {
+			t.Errorf("err=%v announced=%v downs=%d", err, f.announced, downs(f))
+		}
+		if !routedOn(f) || !pidAlive(f.child.Process.Pid) || deadline(f) != "1\n" {
+			t.Errorf("routing %q, client alive %v, deadline %q: nothing should have been undone", web(f), pidAlive(f.child.Process.Pid), deadline(f))
 		}
 	})
 	t.Run("renewal that newly routes", func(t *testing.T) {
-		f := setupFx(t, false)
-		if err := record(f, true, true); err == nil || f.announced || !f.reverted || downs(f) != 0 {
-			t.Errorf("err=%v announced=%v reverted=%v downs=%d", err, f.announced, f.reverted, downs(f))
+		f := setupFx(t, false, true)
+		err := record(f, true, true)
+		if err == nil || f.announced || downs(f) != 0 || !strings.Contains(err.Error(), "routing was undone") {
+			t.Fatalf("err=%v announced=%v downs=%d", err, f.announced, downs(f))
+		}
+		if web(f) != original {
+			t.Errorf("the routing this renewal installed is still on: %q", web(f))
+		}
+		if deadline(f) != oldDeadline {
+			t.Errorf("the earlier deadline is not back: %q", deadline(f))
+		}
+		if !pidAlive(f.daemon.Process.Pid) || !pidAlive(f.child.Process.Pid) {
+			t.Error("the working client was stopped")
+		}
+	})
+	t.Run("renewal whose deadline cannot be put back says so", func(t *testing.T) {
+		f := setupFx(t, false, true)
+		f.hadDeadline = false // the earlier state was no file, so putting it back means removing it
+		os.Remove(filepath.Join(f.st, "deadline"))
+		os.MkdirAll(filepath.Join(f.st, "deadline", "inner"), 0o755)
+		err := record(f, true, true)
+		if err == nil || f.announced || strings.Contains(err.Error(), "deadline is back") || !strings.Contains(err.Error(), "could not be put back") {
+			t.Fatalf("the error claimed more than happened: %v", err)
+		}
+		if web(f) != original || !pidAlive(f.child.Process.Pid) {
+			t.Errorf("settings %q, client alive %v", web(f), pidAlive(f.child.Process.Pid))
 		}
 	})
 	t.Run("write succeeds", func(t *testing.T) {
-		f := setupFx(t, false)
+		f := setupFx(t, false, false)
 		os.RemoveAll(sessionPath(f.st) + ".tmp")
-		var saw bool
-		f.app.recordStart(f.cfg, false, true, f.sess, func() { saw = readSession(f.st) != nil }, func() {}, f.undo.rollback)
-		if !saw {
-			t.Error("the record did not exist when the start was announced")
+		var got *session
+		err := f.app.recordStart(f.cfg, false, true, f.sess, func() { got = readSession(f.st) }, func() error { return nil }, f.undo.rollback)
+		if err != nil || got == nil || !got.Routed || got.ID != "flaky-1" || got.Keep {
+			t.Errorf("err=%v the record at announcement was %+v", err, got)
+		}
+		if !routedOn(f) || !pidAlive(f.child.Process.Pid) {
+			t.Error("a start that recorded fine was undone")
 		}
 	})
 }
