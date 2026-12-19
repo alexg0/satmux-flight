@@ -331,3 +331,30 @@ func TestSSHDownKeepsRecordsWhenInspectionFails(t *testing.T) {
 		t.Errorf("an uninspectable process was signalled: %v", err)
 	}
 }
+
+// Intent (review: process identity): a pid record that exists but cannot be read or interpreted is not
+// "nothing started": down fails and keeps every file, where a missing record is a clean no-op.
+func TestSSHDownKeepsAnUnreadableOrMalformedPidRecord(t *testing.T) {
+	fakessh, _ := filepath.Abs("testdata/fakessh.sh")
+	for name, content := range map[string]string{"malformed": "not-a-pid\n", "empty": ""} {
+		home := t.TempDir()
+		t.Setenv("FAKE_REMOTE_HOME", home)
+		pidFile := filepath.Join(home, ".satmux-flight", "pid")
+		os.MkdirAll(filepath.Dir(pidFile), 0o700)
+		os.WriteFile(pidFile, []byte(content), 0o600)
+		s := &SSH{Host: "me@vps", Dir: ".satmux-flight", SSHBin: fakessh}
+		if _, err := s.Down(context.Background(), 0); err == nil {
+			t.Errorf("%s: down claimed a stop it could not verify", name)
+		}
+		if _, err := os.Stat(pidFile); err != nil {
+			t.Errorf("%s: the record was deleted", name)
+		}
+	}
+	home := t.TempDir()
+	t.Setenv("FAKE_REMOTE_HOME", home)
+	os.MkdirAll(filepath.Join(home, ".satmux-flight"), 0o700)
+	s := &SSH{Host: "me@vps", Dir: ".satmux-flight", SSHBin: fakessh}
+	if _, err := s.Down(context.Background(), 0); err != nil {
+		t.Errorf("a missing record is nothing to stop, got %v", err)
+	}
+}

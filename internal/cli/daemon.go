@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/alexg0/satmux-flight/internal/client"
 	"github.com/alexg0/satmux-flight/internal/config"
 	"github.com/alexg0/satmux-flight/internal/duration"
 	"github.com/alexg0/satmux-flight/internal/engine"
@@ -139,14 +140,12 @@ func (d *DaemonCmd) Run(a *App) error {
 			}
 			if shutdownReason == "" && !badSince.IsZero() {
 				st, verified, err := ownedStatus(cfg)
-				switch {
-				case err == nil && !verified:
-					// Without lsof nobody can say who answers. That is neither a restart (badSince stays) nor a failure
-					// (no teardown is started from an answer that might be someone else's).
+				switch restartOutcome(st, verified, err, time.Since(badSince)) {
+				case restartUnverified:
 					log.Warn(unverifiedNote + "; not counting it as a restart")
-				case err == nil && st.CarriersUp >= 1:
+				case restartRecovered:
 					badSince = time.Time{}
-				case time.Since(badSince) > 90*time.Second:
+				case restartGaveUp:
 					log.Error("client did not reconnect; turning off")
 					shutdownReason = "client failed to restart"
 				}
@@ -165,6 +164,30 @@ func (d *DaemonCmd) Run(a *App) error {
 			}
 		}
 	}
+}
+
+type restart int
+
+const (
+	restartPending restart = iota
+	restartUnverified
+	restartRecovered
+	restartGaveUp
+)
+
+// restartOutcome judges a restarted client from one status reading and how long it has been failing. An
+// answer nobody can attribute (no lsof) is neither a recovery nor a failure: counting it would take another
+// program's answer for the client's, and giving up on it would tear down a session that may be fine.
+func restartOutcome(st client.Status, verified bool, err error, failingFor time.Duration) restart {
+	switch {
+	case err == nil && !verified:
+		return restartUnverified
+	case err == nil && st.CarriersUp >= 1:
+		return restartRecovered
+	case failingFor > 90*time.Second:
+		return restartGaveUp
+	}
+	return restartPending
 }
 
 func readInt(path string) int64 {

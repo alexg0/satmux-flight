@@ -580,7 +580,7 @@ func TestSavedRestoreThenFailedStopLeavesLaterProxyAlone(t *testing.T) {
 	os.WriteFile(web, []byte("No|127.0.0.1|8118\n"), 0o600)
 	st := stateDir(home)
 	os.MkdirAll(st, 0o700)
-	writeSession(st, &session{Pins: map[string]string{"backend": "manual", "manual.host": "127.0.0.1"}, Routed: true})
+	writeSession(st, &session{Pins: map[string]string{"backend": "manual", "manual.host": "127.0.0.1"}, Routed: true, Services: []string{"Wi-Fi"}})
 	a := testApp()
 	cfg, err := a.loadActive(nil)
 	if err != nil {
@@ -869,5 +869,145 @@ func TestStopDaemonKeepsRecordsWhenInspectionFails(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	if pidAlive(c.Process.Pid) {
 		t.Error("the retry did not stop the client")
+	}
+}
+
+// stdin gives the command the typed answers as its standard input.
+func stdin(t *testing.T, text string) {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "stdin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.WriteString(text)
+	f.Seek(0, 0)
+	old := os.Stdin
+	os.Stdin = f
+	t.Cleanup(func() { os.Stdin = old; f.Close() })
+}
+
+// nodesRig has an expired unseen create proposal and one unrelated leftover app on the stand-in Fly.
+func nodesRig(t *testing.T) (proposal, apps string) {
+	home := setup(t)
+	fakeFly(t, "ok")
+	fd := filepath.Join(stateDir(home), "fly")
+	os.MkdirAll(fd, 0o700)
+	os.WriteFile(filepath.Join(fd, "create-proposal"), []byte("satmux-temp-lhr-aaaaaa "+strconv.FormatInt(time.Now().Add(-time.Hour).Unix(), 10)+"\n"), 0o600)
+	apps = filepath.Join(os.Getenv("FAKE_DIR"), "apps")
+	os.WriteFile(apps, []byte("satmux-temp-lax-abcdef\n"), 0o600)
+	return filepath.Join(fd, "create-proposal"), apps
+}
+
+// Intent (review: ambiguous resource state): only y or yes forgets an unconfirmed create or deletes leftovers,
+// each on its own question: "yep" is not consent, and a no to the first does not swallow the second answer.
+func TestNodesDeleteAsksEachQuestionSeparatelyAndNeedsYesOrY(t *testing.T) {
+	proposal, apps := nodesRig(t)
+	stdin(t, "yep\nyep\n")
+	if code, _, _ := run("nodes", "--delete"); code == 0 {
+		t.Error("yep was taken for consent")
+	}
+	if _, err := os.Stat(proposal); err != nil {
+		t.Error("the proposal was forgotten without a yes")
+	}
+	if b, _ := os.ReadFile(apps); !strings.Contains(string(b), "satmux-temp-lax-abcdef") {
+		t.Error("a leftover was deleted without a yes")
+	}
+	stdin(t, "n\nyes\n") // no to forgetting, yes to deleting, typed together
+	if code, out, errOut := run("nodes", "--delete"); code != 0 {
+		t.Fatalf("exit %d\n%s%s", code, out, errOut)
+	}
+	if _, err := os.Stat(proposal); err != nil {
+		t.Error("a no still forgot the proposal")
+	}
+	if b, _ := os.ReadFile(apps); strings.Contains(string(b), "satmux-temp-lax-abcdef") {
+		t.Error("the second answer was lost: the confirmed leftover was not deleted")
+	}
+}
+
+// Intent (review: process identity): a local record that exists but cannot be interpreted keeps both records
+// and fails the stop, where a missing record is nothing to stop; a start-less record of a live process whose
+// command line cannot be read is unknown too.
+func TestStopDaemonKeepsUnreadableRecordsAndUnknownProcesses(t *testing.T) {
+	home := setup(t)
+	st := stateDir(home)
+	os.MkdirAll(st, 0o700)
+	cfg, _ := testApp().load(nil)
+	if err := stopDaemon(cfg); err != nil {
+		t.Fatalf("no records: %v", err)
+	}
+	bad := filepath.Join(st, "client.pid")
+	os.WriteFile(bad, []byte("garbage\n"), 0o600)
+	child := filepath.Join(st, "client.child")
+	os.WriteFile(child, []byte("1\tMon Jan  1 00:00:00 2001\n"), 0o600)
+	if err := stopDaemon(cfg); err == nil {
+		t.Error("a malformed record was treated as nothing to stop")
+	}
+	for _, f := range []string{bad, child} {
+		if _, err := os.Stat(f); err != nil {
+			t.Errorf("%s was removed", filepath.Base(f))
+		}
+	}
+	os.Chmod(bad, 0) // exists but unreadable
+	if err := stopDaemon(cfg); err == nil {
+		t.Error("an unreadable record was treated as nothing to stop")
+	}
+	if _, err := os.Stat(bad); err != nil {
+		t.Error("the unreadable record was removed")
+	}
+	os.Remove(bad)
+
+	c := exec.Command("sleep", "30")
+	c.Start()
+	go c.Wait()
+	t.Cleanup(func() { c.Process.Kill() })
+	os.WriteFile(child, []byte(strconv.Itoa(c.Process.Pid)+"\n"), 0o600) // no start time
+	broken := t.TempDir()
+	os.WriteFile(filepath.Join(broken, "ps"), []byte("#!/bin/sh\nexit 1\n"), 0o700)
+	t.Setenv("PATH", broken+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := stopDaemon(cfg); err == nil || !pidAlive(c.Process.Pid) {
+		t.Fatalf("an uninspectable process without a start time: err=%v alive=%v", err, pidAlive(c.Process.Pid))
+	}
+	if _, err := os.Stat(child); err != nil {
+		t.Error("its record was removed")
+	}
+}
+
+// Intent (review: readiness bound to the client): the supervisor's restart decision never counts an
+// unverified answer as a recovery and never gives up because of one; a verified reconnect recovers and a
+// real timeout gives up.
+func TestRestartOutcomeKeepsUnverifiedApart(t *testing.T) {
+	up := client.Status{CarriersUp: 2}
+	for _, c := range []struct {
+		name     string
+		st       client.Status
+		verified bool
+		err      error
+		failing  time.Duration
+		want     restart
+	}{
+		{"unverified answer, long failing", up, false, nil, 10 * time.Minute, restartUnverified},
+		{"verified reconnect", up, true, nil, 10 * time.Second, restartRecovered},
+		{"verified but no carriers, within the window", client.Status{}, true, nil, 30 * time.Second, restartPending},
+		{"verified but no carriers, past the window", client.Status{}, true, nil, 91 * time.Second, restartGaveUp},
+		{"no answer, past the window", client.Status{}, false, errors.New("refused"), 2 * time.Minute, restartGaveUp},
+	} {
+		if got := restartOutcome(c.st, c.verified, c.err, c.failing); got != c.want {
+			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// Intent (review: readiness bound to the client): status labels an unverified answer in its main line, not UP.
+func TestStatusLabelsAnUnverifiedAnswer(t *testing.T) {
+	setup(t)
+	port, _ := statusStandIn(t)
+	if code, _, errOut := run("config", "set", "http_port", port); code != 0 {
+		t.Fatalf("config set: %d\n%s", code, errOut)
+	}
+	t.Setenv("PATH", t.TempDir()) // no lsof
+	_, out, _ := run("--backend", "manual", "status")
+	line := strings.SplitN(out, "\n", 2)[0]
+	if !strings.HasPrefix(line, "client:   UNVERIFIED") || strings.Contains(line, "UP") {
+		t.Errorf("main line: %q", line)
 	}
 }

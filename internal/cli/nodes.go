@@ -34,6 +34,13 @@ func (n *NodesCmd) Run(a *App) error {
 	if err != nil {
 		return err
 	}
+	in := bufio.NewReader(a.In)
+	// yes accepts only y or yes; one reader serves both questions so a second answer typed ahead is not lost.
+	yes := func() bool {
+		ans, _ := in.ReadString('\n')
+		s := strings.ToLower(strings.TrimSpace(ans))
+		return s == "y" || s == "yes"
+	}
 	if n.Delete {
 		if name, err := f.ExpiredProposal(ctx); err != nil {
 			return err
@@ -42,8 +49,7 @@ func (n *NodesCmd) Run(a *App) error {
 			ok := n.Yes
 			if !ok {
 				fmt.Fprintf(a.Err, "Fly never showed %s, which an earlier `up` tried to create. Forget it, so `up` may create a new app? [y/N] ", name)
-				ans, _ := bufio.NewReader(a.In).ReadString('\n')
-				ok = strings.HasPrefix(strings.ToLower(strings.TrimSpace(ans)), "y")
+				ok = yes()
 			}
 			if ok {
 				if err := f.ForgetUnconfirmed(ctx, name); err != nil {
@@ -87,8 +93,7 @@ func (n *NodesCmd) Run(a *App) error {
 	}
 	if !n.Yes {
 		fmt.Fprintf(a.Err, "Delete %s? [y/N] ", strings.Join(left, ", "))
-		ans, _ := bufio.NewReader(a.In).ReadString('\n')
-		if s := strings.ToLower(strings.TrimSpace(ans)); s != "y" && s != "yes" {
+		if !yes() {
 			return &exitError{backend.ExitUsage, fmt.Errorf("nothing deleted")}
 		}
 	}

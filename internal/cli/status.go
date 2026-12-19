@@ -76,10 +76,14 @@ func (s *StatusCmd) Run(a *App) error {
 				rtts = append(rtts, "down")
 			}
 		}
-		fmt.Fprintf(w, "client:   UP, relay %s, carriers %d/%d (%s), saved %.0f%% of bytes, %d fetches %d tunnels %d errors\n",
-			c.Relay, c.CarriersUp, len(c.Carriers), strings.Join(rtts, " "), c.SavedPercent, c.Fetches, c.Tunnels, c.Errors)
+		state := "UP"
 		if o.ClientUnverified != "" {
-			fmt.Fprintf(w, "          unverified: %s\n", o.ClientUnverified)
+			state = "UNVERIFIED (an answer, not confirmed as this session's client; the figures are what it reports)"
+		}
+		fmt.Fprintf(w, "client:   %s, relay %s, carriers %d/%d (%s), saved %.0f%% of bytes, %d fetches %d tunnels %d errors\n",
+			state, c.Relay, c.CarriersUp, len(c.Carriers), strings.Join(rtts, " "), c.SavedPercent, c.Fetches, c.Tunnels, c.Errors)
+		if o.ClientUnverified != "" {
+			fmt.Fprintf(w, "          %s\n", o.ClientUnverified)
 		}
 	} else {
 		fmt.Fprintln(w, "client:   DOWN (start it with `satmux-flight up`)")

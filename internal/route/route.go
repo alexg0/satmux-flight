@@ -355,19 +355,20 @@ func (r *Router) Restore() error {
 	return os.Remove(r.SavedPath)
 }
 
-// ours reports whether a proxy points at one of the ports satmux-flight's client listens on. A loopback
-// proxy on any other port belongs to something else (a corporate agent, a debugging proxy) and is never touched.
-func ours(p sysproxy.Proxy, ports []int) bool {
-	if !p.Enabled || (p.Host != "127.0.0.1" && p.Host != "localhost") {
+// ours reports whether one proxy setting is exactly what Enable installs for its kind: 127.0.0.1 and the
+// client's HTTP port for web and secure web, 127.0.0.1 and its SOCKS port for SOCKS (ports is {http, socks}).
+// Anything else, including another port or kind and "localhost", belongs to someone else and is never touched.
+func ours(kind string, p sysproxy.Proxy, ports []int) bool {
+	if !p.Enabled || p.Host != "127.0.0.1" || len(ports) != 2 {
 		return false
 	}
-	for _, q := range ports {
-		if p.Port == q {
-			return true
-		}
+	if kind == "socksfirewallproxy" {
+		return p.Port == ports[1]
 	}
-	return false
+	return p.Port == ports[0]
 }
+
+var proxyLabel = map[string]string{"webproxy": "http", "securewebproxy": "https", "socksfirewallproxy": "socks"}
 
 // LocalProxies lists network services whose proxy points at one of ports on this machine, whether or not
 // satmux-flight put it there: the cause of "everything is down" when the client is not running.
@@ -385,16 +386,16 @@ func LocalProxies(ports []int) ([]string, error) {
 		for _, p := range []struct {
 			kind string
 			p    sysproxy.Proxy
-		}{{"http", snap.Web}, {"https", snap.Secure}, {"socks", snap.SOCKS}} {
-			if ours(p.p, ports) {
-				out = append(out, fmt.Sprintf("%s %s %s:%d", s, p.kind, p.p.Host, p.p.Port))
+		}{{"webproxy", snap.Web}, {"securewebproxy", snap.Secure}, {"socksfirewallproxy", snap.SOCKS}} {
+			if ours(p.kind, p.p, ports) {
+				out = append(out, fmt.Sprintf("%s %s %s:%d", s, proxyLabel[p.kind], p.p.Host, p.p.Port))
 			}
 		}
 	}
 	return out, nil
 }
 
-// ClearStale switches off every proxy that points at one of ports on this machine, for the case where
+// ClearStale switches off every proxy setting that exactly matches what Enable installs (see ours), for the case where
 // satmux-flight's saved settings are gone but a proxy still points at a client that is not running. The
 // caller must have checked that no client answers. only, when not nil, limits it to those services. It leaves proxies that point anywhere else alone.
 func ClearStale(ports []int, only []string) (int, error) {
@@ -417,7 +418,7 @@ func ClearStale(ports []int, only []string) (int, error) {
 			kind string
 			p    sysproxy.Proxy
 		}{{"webproxy", snap.Web}, {"securewebproxy", snap.Secure}, {"socksfirewallproxy", snap.SOCKS}} {
-			if ours(k.p, ports) {
+			if ours(k.kind, k.p, ports) {
 				if _, err := run("networksetup", "-set"+k.kind+"state", s, "off"); err != nil {
 					errs = append(errs, err)
 					continue

@@ -279,3 +279,27 @@ func TestGitProxyRestoredByteForByteAndDuplicatesRefused(t *testing.T) {
 		t.Errorf("a doubly set http.proxy was accepted: %v", err)
 	}
 }
+
+// Intent (review: recover only what the session wrote): within a recorded service, only the settings Enable
+// installs are switched off: an HTTP proxy moved to the SOCKS port, a SOCKS proxy on the HTTP port and a
+// "localhost" proxy on the right port are someone else's and stay on.
+func TestClearStaleMatchesEachKindExactly(t *testing.T) {
+	e := newEnv(t)
+	e.services("Wi-Fi")
+	e.ns1("-setwebproxy", "Wi-Fi", "127.0.0.1", "1080")
+	e.ns1("-setsocksfirewallproxy", "Wi-Fi", "127.0.0.1", "8118")
+	e.ns1("-setsecurewebproxy", "Wi-Fi", "localhost", "8118")
+	n, err := ClearStale(ports, []string{"Wi-Fi"})
+	if err != nil || n != 0 {
+		t.Fatalf("cleared %d, %v", n, err)
+	}
+	for _, g := range []string{"-getwebproxy", "-getsocksfirewallproxy", "-getsecurewebproxy"} {
+		if got := e.ns1(g, "Wi-Fi"); !strings.Contains(got, "Enabled: Yes") {
+			t.Errorf("%s was switched off though this tool never installed it: %s", g, got)
+		}
+	}
+	e.ns1("-setsocksfirewallproxy", "Wi-Fi", "127.0.0.1", "1080")
+	if n, err := ClearStale(ports, []string{"Wi-Fi"}); err != nil || n != 1 {
+		t.Fatalf("the exact SOCKS setting was not cleared: %d %v", n, err)
+	}
+}

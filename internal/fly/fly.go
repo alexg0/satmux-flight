@@ -369,14 +369,12 @@ func (f *Fly) sameApp(rows [][2]string, app string) bool {
 // app and never touched by another app's reads, requests or deletion.
 func (f *Fly) allocFile(app string) string { return "alloc-pending-" + app }
 
-// idUnreadable is true when app is listed but its id is empty, with an id recorded to compare it to.
+// idUnreadable is true when app is listed but either its id on Fly or the id this tool recorded is empty:
+// the app is visible yet cannot be compared, which is neither a deletion nor a replacement.
 func (f *Fly) idUnreadable(rows [][2]string, app string) bool {
-	if f.readFile("id-"+app) == "" {
-		return false
-	}
 	for _, r := range rows {
 		if r[0] == app {
-			return r[1] == ""
+			return r[1] == "" || f.readFile("id-"+app) == ""
 		}
 	}
 	return false
@@ -659,7 +657,7 @@ func (f *Fly) Up(ctx context.Context, key string) (backend.Endpoint, error) {
 		// The name is listed but Fly gave no id for it: that is neither a replacement nor a deletion, so the
 		// record is kept and no second app is made until a good read can tell.
 		return backend.Endpoint{}, backend.Errf(backend.ExitBackend, "run `satmux-flight up` again in a moment",
-			"Fly lists %s without an id, so it cannot be checked against the app this tool made; nothing was changed", app)
+			"%s is listed on Fly but its id is missing here or on Fly, so it cannot be checked against the app this tool made; nothing was changed", app)
 	}
 	if app != "" && !f.sameApp(rows, app) {
 		f.logf("%s no longer exists on Fly, or is a different app now", app)
@@ -763,7 +761,7 @@ func (f *Fly) Up(ctx context.Context, key string) (backend.Endpoint, error) {
 		return backend.Endpoint{}, err
 	}
 	if ip != "" {
-		_ = os.Remove(f.allocFile(app))
+		_ = os.Remove(filepath.Join(f.dir(), f.allocFile(app)))
 	} else {
 		// An allocation that failed ambiguously may still have been billed: until the list shows it, or the
 		// node is ended, no second address is requested.
@@ -858,7 +856,7 @@ func (f *Fly) destroyApp(ctx context.Context, app, shownID string, explicit bool
 	}
 	_ = os.Remove(filepath.Join(f.dir(), "key-"+app))
 	_ = os.Remove(filepath.Join(f.dir(), "id-"+app))
-	_ = os.Remove(f.allocFile(app))
+	_ = os.Remove(filepath.Join(f.dir(), f.allocFile(app)))
 	f.disown(app)
 	f.logf("deleted %s", app)
 	return nil

@@ -33,6 +33,24 @@ func readProc(path string) (pid int, start string) {
 	return n, strings.TrimSpace(s)
 }
 
+// readProcStrict separates a record that does not exist (nothing was started) from one that exists but cannot
+// be read or understood: the second may belong to a live process, so callers keep it and report it.
+func readProcStrict(path string) (pid int, start string, err error) {
+	b, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return 0, "", nil
+	}
+	if err != nil {
+		return 0, "", fmt.Errorf("cannot read %s: %v; it was left in place", path, err)
+	}
+	p, s, _ := strings.Cut(strings.TrimSpace(string(b)), "\t")
+	n, aerr := strconv.Atoi(strings.TrimSpace(p))
+	if aerr != nil || n <= 0 {
+		return 0, "", fmt.Errorf("%s does not hold a process id; it was left in place", path)
+	}
+	return n, strings.TrimSpace(s), nil
+}
+
 func readPID(path string) int { p, _ := readProc(path); return p }
 
 func procStart(pid int) string {
@@ -247,12 +265,21 @@ func stopDaemon(cfg *config.Config) error {
 		file    string
 		markers []string
 	}{{"client.pid", daemon}, {"client.child", child}} {
-		pid, start := readProc(stPath(cfg, t.file))
+		pid, start, err := readProcStrict(stPath(cfg, t.file))
+		if err != nil {
+			return err
+		}
 		switch {
 		case pid <= 0:
 		case start == "":
 			// Alive, with this tool's command line, but no recorded start time: it cannot be told apart from
-			// another instance, so it is neither signalled nor forgotten.
+			// another instance, so it is neither signalled nor forgotten. A live process whose command line
+			// cannot be read is the same: unknown, not absent.
+			if pidAlive(pid) {
+				if _, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "command=").Output(); err != nil {
+					return fmt.Errorf("cannot inspect process %d from the record %s; it was left running and the record kept", pid, t.file)
+				}
+			}
 			if pidIs(pid, t.markers...) {
 				return fmt.Errorf("process %d looks like this session's %s but its identity was not recorded; stop it yourself, then run off again", pid, t.markers[0])
 			}

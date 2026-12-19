@@ -128,7 +128,7 @@ asks you to run `off` first, so a failed replacement can never leave the Mac poi
 up with a different relay key is left untouched; `up` says so and tells you to run `off --now` or restore the key file.
 
 Before the Mac is routed, `up` checks that the client it started holds the proxy ports (using `lsof`); where `lsof` is
-missing it still starts the client for `--env` and `--no-route`, but refuses to route the Mac. Without `lsof`, `status` and `doctor` show that an answer on the client port could not be confirmed as this tool's client (neither down nor ready), `bench` and `doctor --fetch` fetch nothing through it, and the background supervisor neither counts it as a restart nor turns the session off because of it. A Fly app or address
+missing it still starts the client for `--env` and `--no-route`, but refuses to route the Mac. Without `lsof`, `status` (main line `UNVERIFIED`) and `doctor` show that an answer on the client port could not be confirmed as this tool's client (neither down nor ready), `bench` and `doctor --fetch` fetch nothing through it, and the background supervisor neither counts it as a restart nor turns the session off because of it. A Fly app or address
 request whose result is not yet visible stays pending: later `up` runs wait instead of making a second one, and
 only `nodes --delete` forgets an unconfirmed create, after ten minutes and on its own yes/no question (`--yes` answers it); an app that later appears under a proposed name is never adopted, only offered for deletion. Fly apps are deleted only while they still have the
 id recorded when this tool created them.

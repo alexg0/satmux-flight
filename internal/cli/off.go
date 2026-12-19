@@ -101,8 +101,8 @@ func (a *App) teardown(ctx context.Context, cfg *config.Config, delay time.Durat
 		return true, backend.Errf(backend.ExitBackend, "run `satmux-flight off` again", "could not stop the client: %v", err)
 	}
 	// Recovery from a lost saved-settings file needs a recorded session that routed the Mac, so a proxy on
-	// the same port that this tool never set is left alone. It also needs no client answering, and touches
-	// only proxies on this tool's own ports, which are what a dead client leaves behind.
+	// the same port that this tool never set is left alone. It also needs no client answering, and switches
+	// off only the recorded services' settings that match what up installed, kind by kind.
 	if runtime.GOOS == "darwin" && !hadSaved && routed && len(services) > 0 && daemonPID(cfg) == 0 {
 		if _, err := fetchStatus(cfg); err != nil {
 			n, cerr := route.ClearStale(proxyPorts(cfg), services)
@@ -111,7 +111,8 @@ func (a *App) teardown(ctx context.Context, cfg *config.Config, delay time.Durat
 					"could not switch off the stale proxy settings: %v", cerr)
 			}
 			if n > 0 {
-				a.say(cfg, "switched off %d stale proxy settings that pointed at this tool's client", n)
+				// The originals were not saved, so nothing was restored: the settings are only switched off.
+				a.say(cfg, "switched off %d proxy settings that pointed at this tool's client; the earlier values were not saved, so they were not restored", n)
 			}
 		}
 	}

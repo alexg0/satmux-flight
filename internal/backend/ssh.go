@@ -147,6 +147,8 @@ func stopCmd(d, port string) string {
 	unsure := `echo "cannot tell whether process $p is the relay; left running" >&2; exit 1`
 	return `p=$(sed -n 1p ` + d + `/pid 2>/dev/null); st=$(sed -n 2p ` + d + `/pid 2>/dev/null); ` +
 		`want="$(cd ` + d + ` 2>/dev/null && pwd -P)/relay relay --listen :` + port + `"; ` + ident +
+		// A record that exists but gives no process id is not "nothing started": it may name a live relay.
+		`if [ -e ` + d + `/pid ] && ! [ "$p" -gt 0 ] 2>/dev/null; then echo "the pid record exists but cannot be read; left in place" >&2; exit 1; fi; ` +
 		`if [ -n "$p" ]; then ident; r=$?; [ $r -eq 3 ] && { ` + unsure + `; }; ` +
 		`if [ $r -eq 0 ]; then kill "$p" || exit 1; i=0; while kill -0 "$p" 2>/dev/null && [ $i -lt 20 ]; do sleep 0.25; i=$((i+1)); done; ` +
 		`ident; r=$?; [ $r -eq 3 ] && { ` + unsure + `; }; ` +

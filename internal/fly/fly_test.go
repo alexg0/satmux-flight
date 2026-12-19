@@ -460,6 +460,62 @@ func TestListedAppWithoutIDIsNotTreatedAsGone(t *testing.T) {
 	}
 }
 
+// Intent (one app only): a listed current app whose own recorded id is lost is kept too: not reused, not
+// deleted, not replaced by a second app.
+func TestListedAppWithLostLocalIDIsKept(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	ep, err := r.f.Up(ctx, testKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(filepath.Join(r.f.dir(), "id-"+ep.ID))
+	if _, err := r.f.Up(ctx, testKey); err == nil || r.count("apps create") != 1 || r.f.Current() != ep.ID || !r.f.owned(ep.ID) {
+		t.Fatalf("err=%v creates=%d current=%q", err, r.count("apps create"), r.f.Current())
+	}
+	if r.count("apps destroy") != 0 {
+		t.Error("the app was deleted")
+	}
+}
+
+// Intent (one IPv4): confirming an address and deleting an app each remove that app's pending marker from the
+// state folder only: a same-named file in the working directory and another app's marker stay.
+func TestPendingAddressMarkerIsRemovedFromStateOnly(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	ep, err := r.f.Up(ctx, testKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wd := t.TempDir()
+	t.Chdir(wd)
+	decoy := filepath.Join(wd, r.f.allocFile(ep.ID))
+	os.WriteFile(decoy, []byte("keep"), 0o600)
+	other := r.f.allocFile("satmux-temp-lax-abcdef")
+	r.f.stamp(other, "id-other")
+	marker := filepath.Join(r.f.dir(), r.f.allocFile(ep.ID))
+	r.f.stamp(r.f.allocFile(ep.ID), r.f.readFile("id-"+ep.ID))
+	if _, err := r.f.Up(ctx, testKey); err != nil { // the address is listed: the pending marker is confirmed away
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("confirming the address left the marker in the state folder")
+	}
+	r.f.stamp(r.f.allocFile(ep.ID), r.f.readFile("id-"+ep.ID))
+	if _, err := r.f.Down(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("deleting the app left the marker in the state folder")
+	}
+	if _, err := os.Stat(decoy); err != nil {
+		t.Error("a same-named file outside the state folder was removed")
+	}
+	if p, _ := r.f.stamped(other); p == "" {
+		t.Error("another app's marker was removed")
+	}
+}
+
 // Intent (one app only): looking up an expired unseen proposal changes nothing; only the confirmed forget does,
 // and an unexpired one is never offered, so it cannot be forgotten early.
 func TestExpiredProposalIsReadOnlyUntilForgotten(t *testing.T) {
