@@ -1802,11 +1802,19 @@ func TestUpRefusesAnUnreadableDeadlineAndStatusShowsUnknownOwnership(t *testing.
 
 	os.WriteFile(sessionPath(st), []byte("{not json"), 0o600)
 	os.Remove(calls)
-	port, _ := statusStandIn(t) // something answers on the configured port, but with no pins it is not known to be ours
+	// Something answers on the configured port, but with no pins it is not known to be ours: it must not even be
+	// asked.
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		json.NewEncoder(w).Encode(client.Status{Relay: "203.0.113.7:8443", CarriersUp: 2, Carriers: []client.CarrierStatus{{}, {}}})
+	}))
+	t.Cleanup(srv.Close)
+	su, _ := url.Parse(srv.URL)
+	port := su.Port()
 	if c, _, errOut := run("config", "set", "http_port", port); c != 0 {
 		t.Fatalf("config set: %d\n%s", c, errOut)
 	}
-	t.Setenv("PATH", t.TempDir()) // no lsof: the answer is shown as unverified unless the record is unreadable
 	code, out, errOut := run("status")
 	if code != 0 || !strings.Contains(out, "client:   UNKNOWN") || !strings.Contains(out, "node:     UNKNOWN") || strings.Contains(out, "DOWN") || strings.Contains(out, "UP") || strings.Contains(out, "UNVERIFIED") || strings.Contains(out, "carriers") {
 		t.Errorf("text status: exit %d\n%s\n%s", code, out, errOut)
@@ -1818,5 +1826,8 @@ func TestUpRefusesAnUnreadableDeadlineAndStatusShowsUnknownOwnership(t *testing.
 	}
 	if b, _ := os.ReadFile(calls); len(b) != 0 {
 		t.Errorf("status addressed a backend without pins: %s", b)
+	}
+	if hits.Load() != 0 {
+		t.Errorf("status asked the listener %d times without pins", hits.Load())
 	}
 }

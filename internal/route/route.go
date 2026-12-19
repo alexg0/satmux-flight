@@ -575,12 +575,41 @@ func defaultScratchName(path string) string {
 	return path + ".satmux-flight-" + hex.EncodeToString(b[:])
 }
 
+// destState is what the config file held when a write or removal was decided: no file, or a file with this
+// checksum. It is checked again just before the file is replaced or removed.
+type destState struct {
+	missing bool
+	sum     string
+}
+
+func destOf(b []byte, missing bool) destState {
+	if missing {
+		return destState{missing: true}
+	}
+	return destState{sum: fileSum(b)}
+}
+
+func (d destState) check(path string) error {
+	b, err := os.ReadFile(path)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		if d.missing {
+			return nil
+		}
+	case err != nil:
+		return fmt.Errorf("cannot re-read gh's config file %s before changing it: %w", path, err)
+	case !d.missing && fileSum(b) == d.sum:
+		return nil
+	}
+	return fmt.Errorf("gh's config file %s changed while this was being done, so it was left as it is; run `satmux-flight off` again", path)
+}
+
 // replaceFile writes data to a temporary file beside path and renames it over, so an interrupted write never
 // leaves a truncated config file. The temporary name and the checksum of its contents are recorded (store)
 // before the file is created, and the file is created exclusively: a name that is already taken is not ours, is
 // left alone and is replaced in the record by a fresh one before anything is written. After a failed write it
 // removes only the file it created, and says so when it cannot.
-func replaceFile(f *ghFile, data []byte, mode os.FileMode, store func() error) error {
+func replaceFile(f *ghFile, data []byte, mode os.FileMode, store func() error, was destState) error {
 	var w *os.File
 	for try := 0; ; try++ {
 		f.Scratch, f.ScratchSum, f.ScratchID, f.ScratchLen = scratchName(f.Path), fileSum(data), "", len(data)
@@ -608,6 +637,7 @@ func replaceFile(f *ghFile, data []byte, mode os.FileMode, store func() error) e
 		}
 		return cause
 	}
+	ghInterrupt("after-create")
 	if fi, serr := w.Stat(); serr == nil {
 		f.ScratchID = fileID(fi)
 	}
@@ -642,6 +672,10 @@ func replaceFile(f *ghFile, data []byte, mode os.FileMode, store func() error) e
 	if fi, lerr := os.Lstat(f.Scratch); lerr != nil || !fi.Mode().IsRegular() || fileID(fi) != f.ScratchID {
 		return drop(fmt.Errorf("%s is no longer the temporary file this write created, so gh's config was not replaced", f.Scratch))
 	}
+	// A config edited since it was read is not replaced: that edit is not ours to lose.
+	if err := was.check(f.Path); err != nil {
+		return drop(err)
+	}
 	if err := os.Rename(f.Scratch, f.Path); err != nil {
 		return drop(err)
 	}
@@ -666,7 +700,12 @@ func removeScratch(f *ghFile) error {
 		return fmt.Errorf("the temporary file %s cannot be checked, so gh's setting is not restored: %w", f.Scratch, err)
 	}
 	notOurs := fmt.Errorf("%s is not the temporary file this session wrote, so it was left alone and gh's setting is not restored; remove it by hand if it is yours, then run `satmux-flight off` again", f.Scratch)
-	if !fi.Mode().IsRegular() || f.ScratchID == "" || fileID(fi) != f.ScratchID {
+	if f.ScratchID == "" && fi.Mode().IsRegular() {
+		// A stop between creating the file and recording its identity: the file cannot be told from another
+		// program's, so it is not removed.
+		return fmt.Errorf("%s was left by a write stopped before it could be recorded, so it cannot be told from another program's file and was left alone; if it is empty and yours, remove it by hand, then run `satmux-flight off` again", f.Scratch)
+	}
+	if !fi.Mode().IsRegular() || fileID(fi) != f.ScratchID {
 		return notOurs
 	}
 	b, err := os.ReadFile(f.Scratch)
@@ -736,7 +775,7 @@ func (r *Router) writeGhSocket(saved *Saved, sock string) error {
 	if f.Existed {
 		mode = os.FileMode(f.Mode)
 	}
-	if err := replaceFile(f, []byte(next), mode, func() error { return r.store(saved) }); err != nil {
+	if err := replaceFile(f, []byte(next), mode, func() error { return r.store(saved) }, destOf(cur, missing)); err != nil {
 		return err
 	}
 	out, err := runGh(filepath.Dir(f.Path), "config", "get", "http_unix_socket")
@@ -768,16 +807,16 @@ func (r *Router) restoreGh(saved *Saved) error {
 	}
 	switch {
 	case missing && !f.Existed:
-		return removeGhFile(f) // the write never happened; take away any directory made for it
+		return removeGhFile(f, destOf(cur, missing)) // the write never happened; take away any directory made for it
 	case !missing && f.Existed && bytes.Equal(cur, f.Bytes):
 		return nil // already as it was
 	case missing && f.Existed:
-		return writeGhFile(r, saved)
+		return writeGhFile(r, saved, destOf(cur, missing))
 	case f.PostSum != "" && fileSum(cur) == f.PostSum:
 		if !f.Existed {
-			return removeGhFile(f)
+			return removeGhFile(f, destOf(cur, missing))
 		}
-		return writeGhFile(r, saved)
+		return writeGhFile(r, saved, destOf(cur, missing))
 	}
 	r.logf("gh's config file changed during the session; only its http_unix_socket line was put back")
 	next, err := withKeyLine(string(cur), f.KeyLine)
@@ -788,11 +827,14 @@ func (r *Router) restoreGh(saved *Saved) error {
 	if f.Existed {
 		mode = os.FileMode(f.Mode)
 	}
-	return replaceFile(f, []byte(next), mode, func() error { return r.store(saved) })
+	return replaceFile(f, []byte(next), mode, func() error { return r.store(saved) }, destOf(cur, missing))
 }
 
 // removeGhFile deletes the file routing created and any directory it had to make, when they are empty.
-func removeGhFile(f *ghFile) error {
+func removeGhFile(f *ghFile, was destState) error {
+	if err := was.check(f.Path); err != nil {
+		return err
+	}
 	if err := os.Remove(f.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -805,9 +847,9 @@ func removeGhFile(f *ghFile) error {
 }
 
 // writeGhFile puts the original bytes and mode back in one atomic replacement.
-func writeGhFile(r *Router, saved *Saved) error {
+func writeGhFile(r *Router, saved *Saved, was destState) error {
 	f := saved.GhFile
-	return replaceFile(f, f.Bytes, os.FileMode(f.Mode), func() error { return r.store(saved) })
+	return replaceFile(f, f.Bytes, os.FileMode(f.Mode), func() error { return r.store(saved) }, was)
 }
 
 func haveTool(n string) bool { _, err := exec.LookPath(n); return err == nil }

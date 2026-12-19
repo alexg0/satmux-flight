@@ -3,11 +3,13 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"runtime"
 	"strings"
 	"time"
 
+	"github.com/alexg0/satmux-flight/internal/backend"
 	"github.com/alexg0/satmux-flight/internal/client"
 	"github.com/alexg0/satmux-flight/internal/route"
 )
@@ -45,7 +47,10 @@ func (s *StatusCmd) Run(a *App) error {
 		o.SessionUnknown = serr.Error()
 		o.Backend = "unknown"
 	}
-	if st, verified, err := ownedStatus(cfg); err == nil {
+	// Neither the listener nor the backend is contacted: without pins there is no way to say which is this
+	// session's, and building a plugin backend would already run it.
+	if o.SessionUnknown != "" {
+	} else if st, verified, err := ownedStatus(cfg); err == nil {
 		o.Client = &st
 		if !verified {
 			o.ClientUnverified = unverifiedNote
@@ -53,8 +58,12 @@ func (s *StatusCmd) Run(a *App) error {
 	} else {
 		o.ClientError = err.Error()
 	}
-	be, err := a.buildBackend(cfg)
-	if err == nil && o.SessionUnknown == "" {
+	var be backend.Backend
+	err = errors.New("no pins")
+	if o.SessionUnknown == "" {
+		be, err = a.buildBackend(cfg)
+	}
+	if err == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 		defer cancel()
 		if n, err := be.Status(ctx); err != nil {
@@ -75,10 +84,6 @@ func (s *StatusCmd) Run(a *App) error {
 	if dl := readInt(stPath(cfg, "deadline")); dl > 0 {
 		left := time.Until(time.Unix(dl, 0))
 		o.AutoOff = fmt.Sprintf("%s (%s left)", time.Unix(dl, 0).Format("2006-01-02 15:04 MST"), left.Round(time.Second))
-	}
-	if o.SessionUnknown != "" {
-		// Whatever answered, or whatever the default backend lists, is not known to be this session's.
-		o.Client, o.ClientError, o.ClientUnverified, o.Node, o.NodeError = nil, "", "", "", ""
 	}
 	if s.JSON {
 		enc := json.NewEncoder(a.Out)

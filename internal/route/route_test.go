@@ -1066,7 +1066,7 @@ func TestGhScratchIdentityIsCheckedByInodeNotContents(t *testing.T) {
 		dir := t.TempDir()
 		f := &ghFile{Path: filepath.Join(dir, "config.yml")}
 		os.MkdirAll(filepath.Join(f.Path, "inner"), 0o755) // a rename over a non-empty directory fails
-		err := replaceFile(f, []byte("a: b\n"), 0o600, func() error { return nil })
+		err := replaceFile(f, []byte("a: b\n"), 0o600, func() error { return nil }, destState{missing: true})
 		if err == nil {
 			t.Fatal("the rename should have failed")
 		}
@@ -1085,7 +1085,7 @@ func TestGhScratchIdentityIsCheckedByInodeNotContents(t *testing.T) {
 			}
 		}
 		t.Cleanup(func() { ghInterrupt = func(string) {} })
-		err := replaceFile(f, []byte("a: b\n"), 0o600, func() error { return nil })
+		err := replaceFile(f, []byte("a: b\n"), 0o600, func() error { return nil }, destState{missing: true})
 		if err == nil {
 			t.Fatal("the rename should have failed")
 		}
@@ -1148,4 +1148,96 @@ func TestGhStagingStoppedEarlyIsRecoverableAndReplacementIsNeverPublished(t *tes
 			t.Errorf("the replacement was removed or changed: %v", err)
 		}
 	})
+}
+
+// Intent (review: concurrent config edit, creation-to-record window): a config edited by another program
+// between the read and the replacement is never overwritten, on enable or on restore, and a retry then keeps
+// that edit; a stop between creating the staging file and recording its identity is refused with a message that
+// says so, never guessed at, and restore finishes once the file is removed by hand.
+func TestGhConcurrentEditIsKeptAndTheUnrecordedWindowIsRefusedPlainly(t *testing.T) {
+	edit := func(path string) {
+		b, _ := os.ReadFile(path)
+		os.WriteFile(path, append(b, []byte("pager: less\n")...), 0o600)
+	}
+	t.Run("edit during enable", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		e.gh1("editor: vim\n")
+		ghInterrupt = func(stage string) {
+			if stage == "before-rename" {
+				edit(e.gh)
+			}
+		}
+		t.Cleanup(func() { ghInterrupt = func(string) {} })
+		r := &Router{SavedPath: e.saved}
+		if err := r.Enable(Options{Gh: true}, target); err == nil {
+			t.Fatal("enable replaced a config that was edited meanwhile")
+		}
+		if got := e.ghBytes(); got != "editor: vim\npager: less\n" {
+			t.Errorf("the concurrent edit was lost or the config was changed: %q", got)
+		}
+	})
+	t.Run("edit during restore", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		e.gh1("editor: vim\n")
+		r := &Router{SavedPath: e.saved}
+		if err := r.Enable(Options{Gh: true}, target); err != nil {
+			t.Fatal(err)
+		}
+		ghInterrupt = func(stage string) {
+			if stage == "before-rename" {
+				edit(e.gh)
+			}
+		}
+		if err := r.Restore(); err == nil {
+			t.Fatal("restore replaced a config that was edited meanwhile")
+		}
+		if !strings.Contains(e.ghBytes(), "pager: less") || !r.Active() {
+			t.Errorf("edit lost or record dropped: %q active=%v", e.ghBytes(), r.Active())
+		}
+		ghInterrupt = func(string) {}
+		if err := r.Restore(); err != nil || e.ghBytes() != "editor: vim\npager: less\n" {
+			t.Errorf("retry: %v %q", err, e.ghBytes())
+		}
+	})
+	t.Run("stop before the identity is recorded", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		e.gh1("editor: vim\n")
+		stopAt(t, "after-create")
+		r := &Router{SavedPath: e.saved}
+		if !enableUntilStopped(r) {
+			t.Fatal("the write did not reach the stopping point")
+		}
+		saved, _ := r.load()
+		err := r.Restore()
+		if err == nil || !strings.Contains(err.Error(), "before it could be recorded") {
+			t.Fatalf("restore: %v", err)
+		}
+		if _, serr := os.Lstat(saved.GhFile.Scratch); serr != nil {
+			t.Error("the unrecorded file was removed")
+		}
+		os.Remove(saved.GhFile.Scratch)
+		if err := r.Restore(); err != nil || e.ghBytes() != "editor: vim\n" {
+			t.Errorf("after removing it by hand: %v %q", err, e.ghBytes())
+		}
+	})
+}
+
+// Intent (review: concurrent config edit): a config file that appears or changes after restore decided to take
+// away routing's own file is not removed.
+func TestGhRemovalRechecksTheFileItIsAboutToDelete(t *testing.T) {
+	dir := t.TempDir()
+	f := &ghFile{Path: filepath.Join(dir, "config.yml")}
+	os.WriteFile(f.Path, []byte("created by someone else\n"), 0o600)
+	if err := removeGhFile(f, destState{missing: true}); err == nil {
+		t.Error("a file that was not there when the removal was decided was removed")
+	}
+	if b, err := os.ReadFile(f.Path); err != nil || string(b) != "created by someone else\n" {
+		t.Errorf("the file changed: %v", err)
+	}
+	if err := removeGhFile(f, destOf([]byte("created by someone else\n"), false)); err != nil {
+		t.Errorf("the file that was decided on was not removed: %v", err)
+	}
 }
