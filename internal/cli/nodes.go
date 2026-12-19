@@ -34,6 +34,13 @@ func (n *NodesCmd) Run(a *App) error {
 	if err != nil {
 		return err
 	}
+	if n.Delete {
+		if forgot, err := f.ForgetUnconfirmed(ctx); err != nil {
+			return err
+		} else if forgot != "" {
+			a.printf("forgot the unconfirmed create of %s: Fly never showed it", forgot)
+		}
+	}
 	if len(nodes) == 0 {
 		fmt.Fprintln(a.Out, "no satmux nodes on this Fly account")
 		return nil

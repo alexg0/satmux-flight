@@ -162,11 +162,29 @@ func (a *App) loadActive(extra map[string]string) (*config.Config, error) {
 // are used; the backend is then addressed from the pins alone.
 func (a *App) loadForCleanup(extra map[string]string) (*config.Config, error) {
 	cfg, err := a.loadActive(extra)
-	if err != nil && cfg != nil && cfg.FileErr != nil {
-		a.say(cfg, "warning: the config file is unreadable (%v); restoring with the session's own settings", cfg.FileErr)
+	if err == nil {
 		return cfg, nil
 	}
-	return cfg, err
+	// Any setting the editable config or environment holds, valid or not, is unrelated to undoing the session
+	// that is recorded; only the session's pins and the explicit arguments of this command are used.
+	bare, berr := a.loadBare(extra)
+	if berr != nil {
+		return bare, berr
+	}
+	a.say(bare, "warning: the config is unusable (%v); restoring with the session's own settings", err)
+	return bare, nil
+}
+
+// loadBare resolves settings from defaults, the current pins and explicit arguments alone, ignoring the config
+// file and the environment.
+func (a *App) loadBare(extra map[string]string) (*config.Config, error) {
+	paths := config.FindPaths(os.Getenv)
+	paths.Config = filepath.Join(paths.State, "no-config-file")
+	cfg, err := config.Load(paths, func(string) string { return "" }, a.flags(extra))
+	if err != nil {
+		return cfg, usageErr("%v", err)
+	}
+	return cfg, nil
 }
 
 func (a *App) printf(format string, v ...any) { fmt.Fprintf(a.Err, format+"\n", v...) }

@@ -360,7 +360,8 @@ func TestRecoveryNeedsARecordedRoutedSession(t *testing.T) {
 		want    string
 	}{
 		{"no session", nil, "Yes|127.0.0.1|8118"},
-		{"routed session", &session{Pins: map[string]string{"backend": "manual", "manual.host": "127.0.0.1"}, Routed: true}, "No|127.0.0.1|8118"},
+		{"routed session", &session{Pins: map[string]string{"backend": "manual", "manual.host": "127.0.0.1"}, Routed: true, System: true}, "No|127.0.0.1|8118"},
+		{"session that changed only git", &session{Pins: map[string]string{"backend": "manual", "manual.host": "127.0.0.1"}, Routed: true}, "Yes|127.0.0.1|8118"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			home := setup(t)
@@ -536,7 +537,7 @@ func TestRetryAfterFailedNodeEndLeavesSamePortProxyAlone(t *testing.T) {
 	os.WriteFile(web, []byte("Yes|127.0.0.1|8118\n"), 0o600)
 	st := stateDir(home)
 	os.MkdirAll(st, 0o700)
-	writeSession(st, &session{Pins: map[string]string{"backend": "flaky2", "port": "8443"}, Routed: true})
+	writeSession(st, &session{Pins: map[string]string{"backend": "flaky2", "port": "8443"}, Routed: true, System: true})
 	if code, _, errOut := run("off", "0"); code != backendExit5 {
 		t.Fatalf("exit %d\n%s", code, errOut)
 	}
@@ -632,5 +633,43 @@ func TestRenewalWithChangedSettingsIsRefusedBeforeTheBackend(t *testing.T) {
 	}
 	if !pidAlive(c.Process.Pid) {
 		t.Error("the working client was stopped")
+	}
+}
+
+// Intent (off undoes the session up started): a config file that is valid TOML but holds an unusable value
+// unrelated to the session does not stop off from restoring and ending the recorded node.
+func TestOffIgnoresAnUnrelatedInvalidConfigValue(t *testing.T) {
+	home := setup(t)
+	calls := plugin(t, "cleanup", `exit 0`)
+	cf := filepath.Join(home, ".config", "satmux-flight", "config.toml")
+	os.MkdirAll(filepath.Dir(cf), 0o700)
+	os.WriteFile(cf, []byte("carriers = 0\n"), 0o600)
+	st := stateDir(home)
+	os.MkdirAll(st, 0o700)
+	writeSession(st, &session{Pins: map[string]string{"backend": "cleanup", "port": "8443"}})
+	if code, _, errOut := run("off", "0"); code != 0 {
+		t.Fatalf("exit %d\n%s", code, errOut)
+	}
+	if b, _ := os.ReadFile(calls); !strings.Contains(string(b), "down") {
+		t.Errorf("the recorded node was not ended:\n%s", b)
+	}
+}
+
+// Intent (test before routing): where the proxy ports cannot be tied to the client (no lsof), up refuses to
+// route before it acquires anything, and the backend is never called.
+func TestUpRefusesToRouteWithoutLsofBeforeAcquiring(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("routing is macOS only")
+	}
+	setup(t)
+	calls := plugin(t, "nolsof", `exit 0`)
+	first := strings.SplitN(os.Getenv("PATH"), string(os.PathListSeparator), 2)[0] // the plugin's folder
+	t.Setenv("PATH", first)
+	code, _, errOut := run("--backend", "nolsof", "up", "1h")
+	if code != 6 || !strings.Contains(errOut, "lsof") {
+		t.Fatalf("exit %d\n%s", code, errOut)
+	}
+	if b, _ := os.ReadFile(calls); len(b) != 0 {
+		t.Errorf("the backend was called before the refusal:\n%s", b)
 	}
 }

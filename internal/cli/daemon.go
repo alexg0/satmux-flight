@@ -138,7 +138,10 @@ func (d *DaemonCmd) Run(a *App) error {
 				shutdownReason = "timeout"
 			}
 			if shutdownReason == "" && !badSince.IsZero() {
-				if st, err := ownedStatus(cfg); err == nil && st.CarriersUp >= 1 {
+				if st, verified, err := ownedStatus(cfg); err == nil && st.CarriersUp >= 1 && (verified || procOwned(stPath(cfg, "client.child"), "_client", "--http "+httpAddr(cfg)) != 0) {
+					if !verified {
+						log.Warn(unverifiedNote + "; relying on the client process this supervisor started")
+					}
 					badSince = time.Time{}
 				} else if time.Since(badSince) > 90*time.Second {
 					log.Error("client did not reconnect; turning off")
@@ -216,7 +219,9 @@ type ReapCmd struct{}
 // Run loops until nothing is pending.
 func (ReapCmd) Run(a *App) error {
 	// The reaper only ever finishes a Fly delete, so it is pinned to fly whatever the config says now.
-	cfg, err := a.loadForCleanup(map[string]string{"backend": "fly"})
+	// A scheduled delete belongs to the Fly state that recorded it, so no session pin or config can retarget it.
+	a.pinned = nil
+	cfg, err := a.loadBare(map[string]string{"backend": "fly"})
 	if err != nil {
 		return err
 	}

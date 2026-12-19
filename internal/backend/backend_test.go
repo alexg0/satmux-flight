@@ -224,7 +224,7 @@ func TestSSHDownIgnoresForeignPid(t *testing.T) {
 	}
 	defer syscall.Kill(-sleeper.Process.Pid, syscall.SIGKILL)
 	os.MkdirAll(filepath.Join(home, ".satmux-flight"), 0o700)
-	os.WriteFile(filepath.Join(home, ".satmux-flight", "pid"), []byte(strconv.Itoa(sleeper.Process.Pid)+"\n"), 0o600)
+	os.WriteFile(filepath.Join(home, ".satmux-flight", "pid"), []byte(strconv.Itoa(sleeper.Process.Pid)+"\n"+startOf(t, sleeper.Process.Pid)+"\n"), 0o600)
 	fakessh, _ := filepath.Abs("testdata/fakessh.sh")
 	s := &SSH{Host: "me@vps", Dir: ".satmux-flight", SSHBin: fakessh}
 	if st, _ := s.Status(context.Background()); !strings.Contains(st, "stopped") {
@@ -251,7 +251,7 @@ func TestSSHDownIgnoresAnotherRelayInstance(t *testing.T) {
 	}
 	defer syscall.Kill(-sleeper.Process.Pid, syscall.SIGKILL)
 	os.MkdirAll(filepath.Join(home, ".satmux-flight"), 0o700)
-	os.WriteFile(filepath.Join(home, ".satmux-flight", "pid"), []byte(strconv.Itoa(sleeper.Process.Pid)+"\n"), 0o600)
+	os.WriteFile(filepath.Join(home, ".satmux-flight", "pid"), []byte(strconv.Itoa(sleeper.Process.Pid)+"\n"+startOf(t, sleeper.Process.Pid)+"\n"), 0o600)
 	fakessh, _ := filepath.Abs("testdata/fakessh.sh")
 	s := &SSH{Host: "me@vps", Dir: ".satmux-flight", SSHBin: fakessh}
 	if st, _ := s.Status(context.Background()); !strings.Contains(st, "stopped") {
@@ -262,5 +262,42 @@ func TestSSHDownIgnoresAnotherRelayInstance(t *testing.T) {
 	}
 	if err := syscall.Kill(sleeper.Process.Pid, 0); err != nil {
 		t.Errorf("down killed a process that is not the relay: %v", err)
+	}
+}
+
+// startOf reads a process's start time the way the remote script does.
+func startOf(t *testing.T, pid int) string {
+	t.Helper()
+	out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "lstart=").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Join(strings.Fields(string(out)), " ")
+}
+
+// Intent (review: process identity): a pid file whose process cannot be identified (no start time recorded)
+// is neither signalled nor forgotten, and down reports it so the stop can be retried.
+func TestSSHDownKeepsRecordsWhenIdentityIsUnreadable(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("FAKE_REMOTE_HOME", home)
+	sleeper := exec.Command("sleep", "30")
+	sleeper.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := sleeper.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Kill(-sleeper.Process.Pid, syscall.SIGKILL)
+	pidFile := filepath.Join(home, ".satmux-flight", "pid")
+	os.MkdirAll(filepath.Dir(pidFile), 0o700)
+	os.WriteFile(pidFile, []byte(strconv.Itoa(sleeper.Process.Pid)+"\n"), 0o600)
+	fakessh, _ := filepath.Abs("testdata/fakessh.sh")
+	s := &SSH{Host: "me@vps", Dir: ".satmux-flight", SSHBin: fakessh}
+	if _, err := s.Down(context.Background(), 0); err == nil {
+		t.Error("down claimed a stop it could not verify")
+	}
+	if _, err := os.Stat(pidFile); err != nil {
+		t.Error("the retry record was deleted")
+	}
+	if err := syscall.Kill(sleeper.Process.Pid, 0); err != nil {
+		t.Errorf("an unidentified process was signalled: %v", err)
 	}
 }

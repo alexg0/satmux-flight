@@ -158,6 +158,12 @@ func TestProposalNeverAdoptsAnExistingApp(t *testing.T) {
 	if _, err := r.f.Up(context.Background(), testKey); err == nil || r.count("apps create") != created {
 		t.Fatalf("an automatic up repeated a create that was never confirmed: %v", err)
 	}
+	if _, err := r.f.Down(context.Background(), 0); err == nil {
+		t.Fatal("down forgot an unconfirmed create by itself")
+	}
+	if name, err := r.f.ForgetUnconfirmed(context.Background()); err != nil || name == "" {
+		t.Fatalf("the explicit acknowledgement did not forget it: %q %v", name, err)
+	}
 	if _, err := r.f.Down(context.Background(), 0); err != nil {
 		t.Fatal(err)
 	}
@@ -313,25 +319,35 @@ func TestCheckExitCodes(t *testing.T) {
 	}
 }
 
-// Intent (spec, one app only): when flyctl fails after Fly may have made the app, the name is already the
-// current node, so off deletes it instead of stranding a paid app.
-func TestAmbiguousCreateIsStillDeletedByDown(t *testing.T) {
+// Intent (spec, delete only its own): when flyctl fails after Fly may have made the app, an app that later
+// shows under the proposed name is not proven to be ours, so up and down leave it alone; the person can still
+// delete it after confirming it, which also settles the proposal.
+func TestAmbiguousCreateIsNeverAdoptedButCanBeDeletedWhenConfirmed(t *testing.T) {
 	r := newRig(t)
+	ctx := context.Background()
 	t.Setenv("FAKE_CREATE_AMBIG", "1")
-	if _, err := r.f.Up(context.Background(), testKey); err == nil {
+	if _, err := r.f.Up(ctx, testKey); err == nil {
 		t.Fatal("create failure not reported")
 	}
 	if len(r.apps()) != 1 {
 		t.Fatalf("fake should hold the app Fly made: %v", r.apps())
 	}
-	if _, err := r.f.Down(context.Background(), 0); err != nil {
-		t.Fatal(err)
+	if _, err := r.f.Down(ctx, 0); err == nil || len(r.apps()) != 1 || r.count("apps destroy") != 0 {
+		t.Fatalf("down touched an app it cannot prove it made: %v %v", err, r.apps())
 	}
-	if len(r.apps()) != 0 {
-		t.Errorf("app left on Fly: %v", r.apps())
+	if _, err := r.f.Up(ctx, testKey); err == nil || r.count("apps create") != 1 {
+		t.Fatalf("up went on while an unverified app held the proposal: %v", err)
 	}
-	if b, _ := os.ReadFile(filepath.Join(r.f.dir(), "owned-apps")); strings.TrimSpace(string(b)) != "" {
-		t.Errorf("deleted app still in the journal: %q", b)
+	nodes, err := r.f.Nodes(ctx)
+	if err != nil || len(nodes) != 1 || !nodes[0].Leftover || nodes[0].Owned || nodes[0].Current {
+		t.Fatalf("the unverified app must be a plain leftover: %+v %v", nodes, err)
+	}
+	if gone, err := r.f.DeleteLeftovers(ctx, nodes); err != nil || len(gone) != 1 || len(r.apps()) != 0 {
+		t.Fatalf("confirmed deletion: %v %v %v", gone, err, r.apps())
+	}
+	t.Setenv("FAKE_CREATE_AMBIG", "")
+	if _, err := r.f.Up(ctx, testKey); err != nil {
+		t.Fatalf("up after the proposal was settled: %v", err)
 	}
 }
 
@@ -399,5 +415,24 @@ func TestAutomaticDeleteNeedsARecordedIDAndAddressRequestStaysPending(t *testing
 	r2.now = r2.now.Add(3 * settleWindow)
 	if _, err := r2.f.Up(ctx, testKey); err == nil || r2.count("ips allocate-v4") != 0 {
 		t.Fatalf("a second address was requested: err=%v", err)
+	}
+}
+
+// Intent (one IPv4): deleting an unrelated leftover never clears the pending address request of the current app.
+func TestDeletingALeftoverKeepsTheCurrentAppsPendingAddress(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	ep, err := r.f.Up(ctx, testKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.f.stamp("alloc-pending", ep.ID)
+	os.WriteFile(filepath.Join(r.fake, "apps"), []byte(ep.ID+"\nsatmux-temp-lax-abcdef\n"), 0o600)
+	nodes, _ := r.f.Nodes(ctx)
+	if _, err := r.f.DeleteLeftovers(ctx, nodes[1:]); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := r.f.stamped("alloc-pending"); p != ep.ID {
+		t.Errorf("the current app's pending address request was dropped: %q", p)
 	}
 }

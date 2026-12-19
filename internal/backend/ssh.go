@@ -139,10 +139,16 @@ func aliveCmd(d, port string) string {
 // files. It never signals a process it cannot identify as this relay.
 func stopCmd(d, port string) string {
 	// The identity is checked again before the forced kill and after it, so a number reused meanwhile is
-	// neither signalled nor reported as this relay.
+	// neither signalled nor reported as this relay. A live process whose identity cannot be read is neither
+	// stopped nor forgotten: the files stay so the stop can be retried.
+	cur := `cur=$(` + lstart + `)`
 	mine := `{ [ "$(` + lstart + `)" = "$st" ] && ps -p "$p" -o args= 2>/dev/null | grep -F -q -- "$want"; }`
-	return aliveCmd(d, port) + `; if [ $? -eq 0 ]; then kill "$p" || exit 1; i=0; while kill -0 "$p" 2>/dev/null && [ $i -lt 20 ]; do sleep 0.25; i=$((i+1)); done; ` +
-		`if kill -0 "$p" 2>/dev/null; then ` + mine + ` && kill -9 "$p" 2>/dev/null; sleep 0.5; ` + mine + ` && exit 1; fi; fi; ` +
+	return `p=$(sed -n 1p ` + d + `/pid 2>/dev/null); st=$(sed -n 2p ` + d + `/pid 2>/dev/null); ` +
+		`want="$(cd ` + d + ` 2>/dev/null && pwd -P)/relay relay --listen :` + port + `"; ` +
+		`if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then ` + cur + `; ` +
+		`if [ -z "$st" ] || [ -z "$cur" ]; then echo "cannot tell whether process $p is the relay; left running" >&2; exit 1; fi; ` +
+		`if ` + mine + `; then kill "$p" || exit 1; i=0; while kill -0 "$p" 2>/dev/null && [ $i -lt 20 ]; do sleep 0.25; i=$((i+1)); done; ` +
+		`if kill -0 "$p" 2>/dev/null; then ` + mine + ` && kill -9 "$p" 2>/dev/null; sleep 0.5; ` + mine + ` && exit 1; fi; fi; fi; ` +
 		`rm -f ` + d + `/pid ` + d + `/version ` + d + `/key`
 }
 
@@ -174,7 +180,9 @@ func (s *SSH) Up(ctx context.Context, key string) (Endpoint, error) {
 		if _, err := s.run(ctx, bytes.NewReader(bb), "cat > "+d+"/relay.new && chmod 700 "+d+"/relay.new && mv "+d+"/relay.new "+d+"/relay"); err != nil {
 			return Endpoint{}, err
 		}
-		start := fmt.Sprintf("cd %s && { SATMUX_FLIGHT_KEY=\"$(cat key)\" nohup \"$(pwd -P)/relay\" relay --listen :%s </dev/null >relay.log 2>&1 & p=$!; { echo $p; %s; } > pid; echo %s > version; }",
+		start := fmt.Sprintf("cd %s && { SATMUX_FLIGHT_KEY=\"$(cat key)\" nohup \"$(pwd -P)/relay\" relay --listen :%s </dev/null >relay.log 2>&1 & p=$!; st=$(%s); "+
+			"if [ -z \"$st\" ]; then kill \"$p\" 2>/dev/null; echo 'cannot read the relay start time' >&2; exit 1; fi; "+
+			"{ echo $p; echo \"$st\"; } > pid; echo %s > version; }",
 			d, port, lstart, want)
 		if _, err := s.run(ctx, nil, start); err != nil {
 			return Endpoint{}, err

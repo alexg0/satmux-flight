@@ -106,6 +106,12 @@ func (u *UpCmd) Run(a *App) error {
 	if working && strings.TrimSpace(readFile(stPath(cfg, "client.endpoint"))) != identFor(old.Addr) {
 		return usageErr(changedClient)
 	}
+	// Routing needs the client's ports proven to be its own, so a missing `lsof` is found before anything is acquired.
+	if routing || working && old.Routed {
+		if _, err := exec.LookPath("lsof"); err != nil {
+			return backend.Errf(backend.ExitClient, "install lsof, or use --env or --no-route", "cannot confirm which program holds the proxy ports without lsof, so this Mac will not be routed")
+		}
+	}
 	if err := a.ensureLogin(ctx, cfg, be); err != nil {
 		return err
 	}
@@ -200,13 +206,13 @@ func (u *UpCmd) Run(a *App) error {
 		return rollback(err)
 	}
 	st, _ := fetchStatus(cfg)
-	routedNow := false
+	routedNow, systemNow := false, false
 	switch {
 	case working && old.Routed:
 		// The existing routing points at this same client and relay (the settings were compared before the
 		// renewal), so it stays exactly as it is.
 		a.say(cfg, "renewed; this Mac keeps going through the relay (%d/%d carriers)", st.CarriersUp, len(st.Carriers))
-		routedNow = true
+		routedNow, systemNow = true, old.System
 	case u.Env || runtime.GOOS != "darwin":
 		a.say(cfg, "client up (%d/%d carriers). Export lines on stdout; satmux-flight off stops it.", st.CarriersUp, len(st.Carriers))
 		printEnv(a, cfg)
@@ -230,13 +236,13 @@ func (u *UpCmd) Run(a *App) error {
 			}
 			return rollback(backend.Errf(backend.ExitBackend, "run `satmux-flight doctor`", "could not change this Mac's settings: %v", err))
 		}
-		routedNow = true
+		routedNow, systemNow = true, opts.System
 		a.say(cfg, "satmux ON: this Mac now goes through the relay (%d/%d carriers)", st.CarriersUp, len(st.Carriers))
 	}
 	// Routed is recorded only now that the settings are really changed, so recovery never takes a proxy that
 	// this session did not install.
 	if working || routedNow { // the renewal succeeded, so its settings become the session's
-		_ = writeSession(cfg.Paths.State, &session{Pins: pins, Addr: addr, ID: ep.ID, Routed: routedNow})
+		_ = writeSession(cfg.Paths.State, &session{Pins: pins, Addr: addr, ID: ep.ID, Routed: routedNow, System: systemNow})
 	}
 	a.say(cfg, "auto-off at %s (%s from now); stop early: satmux-flight off", deadline.Format("2006-01-02 15:04 MST"), dur.Round(time.Second))
 	return nil

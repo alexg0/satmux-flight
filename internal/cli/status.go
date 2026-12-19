@@ -17,14 +17,15 @@ type StatusCmd struct {
 }
 
 type statusOut struct {
-	Client      *client.Status `json:"client,omitempty"`
-	ClientError string         `json:"client_error,omitempty"`
-	Backend     string         `json:"backend"`
-	Node        string         `json:"node,omitempty"`
-	NodeError   string         `json:"node_error,omitempty"`
-	RoutingOn   bool           `json:"routing_on"`
-	LocalProxy  []string       `json:"local_proxies,omitempty"`
-	AutoOff     string         `json:"auto_off,omitempty"`
+	Client           *client.Status `json:"client,omitempty"`
+	ClientError      string         `json:"client_error,omitempty"`
+	Backend          string         `json:"backend"`
+	Node             string         `json:"node,omitempty"`
+	NodeError        string         `json:"node_error,omitempty"`
+	ClientUnverified string         `json:"client_unverified,omitempty"`
+	RoutingOn        bool           `json:"routing_on"`
+	LocalProxy       []string       `json:"local_proxies,omitempty"`
+	AutoOff          string         `json:"auto_off,omitempty"`
 }
 
 // Run prints status. It exits 0 whatever it finds: a missing client is a fact to report, not a failure.
@@ -35,8 +36,11 @@ func (s *StatusCmd) Run(a *App) error {
 	}
 	var o statusOut
 	o.Backend = cfg.Get("backend")
-	if st, err := ownedStatus(cfg); err == nil {
+	if st, verified, err := ownedStatus(cfg); err == nil {
 		o.Client = &st
+		if !verified {
+			o.ClientUnverified = unverifiedNote
+		}
 	} else {
 		o.ClientError = err.Error()
 	}
@@ -74,6 +78,9 @@ func (s *StatusCmd) Run(a *App) error {
 		}
 		fmt.Fprintf(w, "client:   UP, relay %s, carriers %d/%d (%s), saved %.0f%% of bytes, %d fetches %d tunnels %d errors\n",
 			c.Relay, c.CarriersUp, len(c.Carriers), strings.Join(rtts, " "), c.SavedPercent, c.Fetches, c.Tunnels, c.Errors)
+		if o.ClientUnverified != "" {
+			fmt.Fprintf(w, "          unverified: %s\n", o.ClientUnverified)
+		}
 	} else {
 		fmt.Fprintln(w, "client:   DOWN (start it with `satmux-flight up`)")
 	}

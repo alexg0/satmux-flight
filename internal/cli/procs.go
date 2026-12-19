@@ -106,7 +106,8 @@ type session struct {
 	Pins   map[string]string `json:"pins"`
 	Addr   string            `json:"addr,omitempty"`
 	ID     string            `json:"id,omitempty"`
-	Routed bool              `json:"routed"` // `up` was allowed to change this Mac's settings
+	Routed bool              `json:"routed"`           // `up` changed this Mac's settings and has not yet restored them
+	System bool              `json:"system,omitempty"` // ... including the system proxy settings, the only ones recovery may clear
 }
 
 // pinKeys are the settings that decide which node a session lives on and how its client listens.
@@ -146,7 +147,7 @@ func writeSession(state string, s *session) error {
 // tool's port with no such session was set by something else and is reported, never changed.
 func routedByUs(cfg *config.Config) bool {
 	s := readSession(cfg.Paths.State)
-	return s != nil && s.Routed
+	return s != nil && s.Routed && s.System
 }
 
 func pinsOf(cfg *config.Config) map[string]string {
@@ -263,20 +264,59 @@ func stopDaemon(cfg *config.Config) error {
 // time) is checked before the first signal and again before the forced kill, because the number may have been
 // reused while the polite signal was pending.
 func stopPID(pid int, start string, markers ...string) error {
-	same := func() bool { return start != "" && pidIs(pid, markers...) && procStart(pid) == start }
-	if !same() {
-		return nil // already gone, or no longer the process that was recorded
+	// who separates a confirmed answer from an inability to ask: a process that cannot be inspected is
+	// reported, never taken for gone or for another process.
+	const (
+		gone = iota
+		mine
+		other
+		unknown
+	)
+	who := func() int {
+		if !pidAlive(pid) {
+			return gone
+		}
+		out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "command=").Output()
+		st := procStart(pid)
+		if err != nil || st == "" || start == "" {
+			if !pidAlive(pid) { // it ended while being inspected
+				return gone
+			}
+			return unknown
+		}
+		if st != start {
+			return other
+		}
+		for _, m := range markers {
+			if !strings.Contains(string(out), m) {
+				return other
+			}
+		}
+		return mine
+	}
+	cannot := fmt.Errorf("cannot tell whether process %d is this session's client; it was not signalled", pid)
+	switch who() {
+	case gone, other:
+		return nil
+	case unknown:
+		return cannot
 	}
 	_ = syscall.Kill(pid, syscall.SIGTERM)
 	for i := 0; i < 25 && pidAlive(pid); i++ {
 		time.Sleep(200 * time.Millisecond)
 	}
-	if same() {
+	switch who() {
+	case mine:
 		_ = syscall.Kill(pid, syscall.SIGKILL)
 		time.Sleep(500 * time.Millisecond)
+	case unknown:
+		return cannot
 	}
-	if same() {
+	switch who() {
+	case mine:
 		return fmt.Errorf("process %d did not stop", pid)
+	case unknown:
+		return cannot
 	}
 	return nil
 }
@@ -313,23 +353,22 @@ func clientOwnsListeners(cfg *config.Config) (owns, known bool) {
 	return true, true
 }
 
-// ownedStatus is fetchStatus for a decision that trusts the answer: it fails unless the answering client is
-// this session's own child (confirmed by its listeners, or by the recorded child process where the system
-// cannot list listeners).
-func ownedStatus(cfg *config.Config) (client.Status, error) {
-	st, err := fetchStatus(cfg)
+// ownedStatus is fetchStatus for a decision that relies on the answer. It fails when something that is not
+// this session's client holds the proxy ports. verified is false where the system cannot list listeners
+// (lsof is missing): the answer is then shown, but no one can say who gave it, and callers say so.
+func ownedStatus(cfg *config.Config) (st client.Status, verified bool, err error) {
+	st, err = fetchStatus(cfg)
 	if err != nil {
-		return st, err
+		return st, false, err
 	}
 	owns, known := clientOwnsListeners(cfg)
 	if known && !owns {
-		return client.Status{}, fmt.Errorf("something answers on %s but this session's client does not hold the proxy ports", httpAddr(cfg))
+		return client.Status{}, false, fmt.Errorf("something answers on %s but this session's client does not hold the proxy ports", httpAddr(cfg))
 	}
-	if !known && procOwned(stPath(cfg, "client.child"), "_client", "--http "+httpAddr(cfg)) == 0 {
-		return client.Status{}, fmt.Errorf("an answer on %s cannot be tied to this session's client", httpAddr(cfg))
-	}
-	return st, nil
+	return st, known && owns, nil
 }
+
+const unverifiedNote = "the program answering could not be confirmed as this session's client (lsof is missing)"
 
 func contains(l []int, n int) bool {
 	for _, x := range l {

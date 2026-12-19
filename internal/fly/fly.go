@@ -284,38 +284,62 @@ func (f *Fly) stamp(file, name string) error {
 	return f.writeFile(file, fmt.Sprintf("%s %d", name, f.now().Unix()))
 }
 
-// reconcile settles an interrupted create against Fly's app list. A proposed name that now exists was made by
-// this tool (it was random and absent when proposed), so it becomes ours, with Fly's id recorded as its
-// identity. One that does not show yet stays open for settleWindow and is returned, so no second app is made
-// meanwhile. It is forgotten only when forget is set (the user is ending the node) and settleWindow has
-// passed, so an automatic retry can never repeat a create or a billable request that may have happened.
-func (f *Fly) reconcile(rows [][2]string, forget bool) (open string, err error) {
+// reconcile settles an interrupted create against Fly's app list. A proposed name that shows up proves an app
+// of that name exists, not that this tool made it, so it is never adopted: the proposal stays open and is
+// reported as unverified until the person deletes that app (`nodes --delete`), and no second app is made
+// meanwhile. One that does not show yet also stays open, and is forgotten only when forget is set (the user
+// is ending the node) and settleWindow has passed, so an automatic retry can never repeat a create or a
+// billable request that may have happened.
+func (f *Fly) reconcile(rows [][2]string) (open string, appeared bool) {
+	p, _ := f.stamped("create-proposal")
+	if p == "" {
+		return "", false
+	}
+	for _, r := range rows {
+		if r[0] == p {
+			return p, true
+		}
+	}
+	return p, false
+}
+
+// ForgetUnconfirmed drops an unconfirmed create once settleWindow has passed and Fly's list still lacks it. It
+// is the person's explicit acknowledgement (`nodes --delete`); no automatic step, rollback or timed delete
+// ever forgets one. It returns the forgotten name, or "" when there was nothing to forget.
+func (f *Fly) ForgetUnconfirmed(ctx context.Context) (string, error) {
+	unlock, err := f.lock()
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
 	p, at := f.stamped("create-proposal")
 	if p == "" {
 		return "", nil
 	}
+	rows, err := f.appRows(ctx)
+	if err != nil {
+		return "", err
+	}
 	for _, r := range rows {
-		if r[0] == p && NameRE.MatchString(p) {
-			if err := f.addOwned(p); err != nil {
-				return "", err
-			}
-			if err := f.recordID(p, r[1]); err != nil {
-				return "", err
-			}
-			if f.Current() == "" {
-				if err := f.writeFile("current-app", p); err != nil {
-					return "", err
-				}
-			}
-			_ = os.Remove(filepath.Join(f.dir(), "create-proposal"))
-			return "", nil
+		if r[0] == p {
+			return "", nil // it exists now: deleting it (it is listed as a leftover) settles the proposal
 		}
 	}
-	if !forget || f.now().Sub(at) < settleWindow {
-		return p, nil
+	if f.now().Sub(at) < settleWindow {
+		return "", backend.Errf(backend.ExitBackend, "run `satmux-flight nodes --delete` again in a few minutes", "the create of %s may still be settling", p)
 	}
 	_ = os.Remove(filepath.Join(f.dir(), "create-proposal"))
-	return "", nil
+	return p, nil
+}
+
+// unverified is the error for an open proposal.
+func unverified(open string, appeared bool) error {
+	if appeared {
+		return backend.Errf(backend.ExitBackend, "if that app is yours, delete it with `satmux-flight nodes --delete`, then run `up` again",
+			"an app named %s exists, but this tool cannot prove it made it, so it is neither used nor deleted", open)
+	}
+	return backend.Errf(backend.ExitBackend, "wait a few minutes and run `satmux-flight up` again; if it never appears, run `satmux-flight nodes --delete` after ten minutes",
+		"an earlier create of %s was not confirmed; no second app is made until it is", open)
 }
 
 // sameApp is true when app is in the list and still has the id recorded when this tool made it. Without a
@@ -598,11 +622,8 @@ func (f *Fly) Up(ctx context.Context, key string) (backend.Endpoint, error) {
 	if err != nil {
 		return backend.Endpoint{}, err // cannot see Fly: never guess "none" and create a duplicate
 	}
-	if open, err := f.reconcile(rows, false); err != nil {
-		return backend.Endpoint{}, err
-	} else if open != "" {
-		return backend.Endpoint{}, backend.Errf(backend.ExitBackend, "wait a few minutes and run `satmux-flight up` again; if it never appears, run `satmux-flight off --now` after ten minutes",
-			"an earlier create of %s was not confirmed; no second app is made until it is", open)
+	if open, appeared := f.reconcile(rows); open != "" {
+		return backend.Endpoint{}, unverified(open, appeared)
 	}
 	var existing []string
 	for _, r := range rows {
@@ -806,7 +827,9 @@ func (f *Fly) destroyApp(ctx context.Context, app, shownID string, explicit bool
 	}
 	_ = os.Remove(filepath.Join(f.dir(), "key-"+app))
 	_ = os.Remove(filepath.Join(f.dir(), "id-"+app))
-	_ = os.Remove(filepath.Join(f.dir(), "alloc-pending"))
+	if p, _ := f.stamped("alloc-pending"); p == app {
+		_ = os.Remove(filepath.Join(f.dir(), "alloc-pending"))
+	}
 	f.disown(app)
 	f.logf("deleted %s", app)
 	return nil
@@ -863,11 +886,8 @@ func (f *Fly) Down(ctx context.Context, delay time.Duration) (string, error) {
 		}
 		// An unconfirmed create is a cleanup still owed: it is reported as an error so the caller keeps its
 		// retry state, and is forgotten only once the settle window has passed.
-		if open, err := f.reconcile(rows, true); err != nil {
-			return "", err
-		} else if open != "" {
-			return "", backend.Errf(backend.ExitBackend, "run `satmux-flight off` again in a few minutes",
-				"an earlier create of %s is not confirmed on Fly yet, so it cannot be ended", open)
+		if open, appeared := f.reconcile(rows); open != "" {
+			return "", unverified(open, appeared)
 		}
 	}
 	app := f.Current()
@@ -948,7 +968,7 @@ func (f *Fly) Nodes(ctx context.Context) ([]Node, error) {
 	var out []Node
 	for _, r := range rows {
 		if n := r[0]; NameRE.MatchString(n) {
-			out = append(out, Node{App: n, ID: r[1], Current: n == cur, Owned: f.owned(n) && f.readFile("id-"+n) == r[1], Leftover: n != cur})
+			out = append(out, Node{App: n, ID: r[1], Current: n == cur && f.sameApp(rows, n), Owned: f.owned(n) && f.sameApp(rows, n), Leftover: !(n == cur && f.sameApp(rows, n))})
 		}
 	}
 	return out, nil
@@ -975,6 +995,9 @@ func (f *Fly) DeleteLeftovers(ctx context.Context, confirmed []Node) ([]string, 
 		}
 		if err := f.destroyApp(ctx, n.App, n.ID, true); err != nil {
 			return gone, err
+		}
+		if p, _ := f.stamped("create-proposal"); p == n.App {
+			_ = os.Remove(filepath.Join(f.dir(), "create-proposal")) // the app it proposed is gone
 		}
 		gone = append(gone, n.App)
 	}

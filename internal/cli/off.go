@@ -68,20 +68,17 @@ func (a *App) teardown(ctx context.Context, cfg *config.Config, delay time.Durat
 	}
 	r := router(cfg, a)
 	hadSaved := r.Active()
-	if err := r.Restore(); err != nil {
-		return true, backend.Errf(backend.ExitBackend, "the client was left running so the Mac keeps working; fix the error and run off again",
-			"could not restore this Mac's settings: %v", err)
-	}
-	// Once the saved settings are back they are no longer this tool's, so a retry after a failed stop or node
-	// end must not treat a proxy on the same port as a leftover of ours. This is recorded before anything else
-	// can fail. Without saved settings the same record is made after the stale-proxy recovery below.
+	// Completion is recorded before the saved settings are removed, not after: a failed restore keeps the
+	// saved settings, so a retry still has them, and no failure between the two steps can leave a routed
+	// marker without them. Without saved settings the same record is made after the stale-proxy recovery.
 	routed := sess != nil && sess.Routed
+	system := routed && sess.System
 	markRestored := func() error {
 		if !routed {
 			return nil
 		}
 		routed = false
-		sess.Routed = false
+		sess.Routed, sess.System = false, false
 		if err := writeSession(cfg.Paths.State, sess); err != nil {
 			return fmt.Errorf("could not record that the Mac's settings were restored: %w", err)
 		}
@@ -92,13 +89,17 @@ func (a *App) teardown(ctx context.Context, cfg *config.Config, delay time.Durat
 			return true, err
 		}
 	}
+	if err := r.Restore(); err != nil {
+		return true, backend.Errf(backend.ExitBackend, "the client was left running so the Mac keeps working; fix the error and run off again",
+			"could not restore this Mac's settings: %v", err)
+	}
 	if err := stopClient(cfg); err != nil {
 		return true, backend.Errf(backend.ExitBackend, "run `satmux-flight off` again", "could not stop the client: %v", err)
 	}
 	// Recovery from a lost saved-settings file needs a recorded session that routed the Mac, so a proxy on
 	// the same port that this tool never set is left alone. It also needs no client answering, and touches
 	// only proxies on this tool's own ports, which are what a dead client leaves behind.
-	if runtime.GOOS == "darwin" && !hadSaved && routed && daemonPID(cfg) == 0 {
+	if runtime.GOOS == "darwin" && !hadSaved && routed && system && daemonPID(cfg) == 0 {
 		if _, err := fetchStatus(cfg); err != nil {
 			n, cerr := route.ClearStale(proxyPorts(cfg))
 			if cerr != nil {

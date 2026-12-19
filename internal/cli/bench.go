@@ -31,8 +31,10 @@ func (b *BenchCmd) Run(a *App) error {
 	if err != nil {
 		return err
 	}
-	if _, err := ownedStatus(cfg); err != nil {
-		return backend.Errf(backend.ExitClient, "run `satmux-flight up` first", "the client is not running on %s", httpAddr(cfg))
+	if _, verified, err := ownedStatus(cfg); err != nil {
+		return backend.Errf(backend.ExitClient, "run `satmux-flight up` first", "the client is not running on %s: %v", httpAddr(cfg), err)
+	} else if !verified {
+		a.printf("warning: %s", unverifiedNote)
 	}
 	px, _ := url.Parse("http://" + httpAddr(cfg))
 	direct := &http.Client{Timeout: 60 * time.Second, Transport: &http.Transport{Proxy: nil}}
