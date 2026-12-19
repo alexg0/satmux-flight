@@ -1300,6 +1300,21 @@ func TestDiagnosticsReportUnreadableProxySettings(t *testing.T) {
 	}
 }
 
+// Intent (review: Linux status): where there are no system proxy settings, a missing networksetup is not a
+// failure, so neither status format reports one.
+func TestStatusOnAPlatformWithoutMacProxiesReportsNoProxyFailure(t *testing.T) {
+	setup(t)
+	macProxySettings = false
+	t.Cleanup(func() { macProxySettings = runtime.GOOS == "darwin" })
+	t.Setenv("PATH", t.TempDir()) // no networksetup here, as on Linux
+	for _, args := range [][]string{{"status"}, {"status", "--json"}} {
+		_, out, errOut := run(args...)
+		if all := out + errOut; strings.Contains(all, "could not read every service") || strings.Contains(all, "local_proxy_error") {
+			t.Errorf("%v reported a proxy failure on a platform without system proxies:\n%s", args, all)
+		}
+	}
+}
+
 // Intent (review: process identity): a ps that succeeds but prints nothing tells nothing about a live process,
 // so both stop paths (record with and without a start time) keep the record and signal nothing.
 func TestEmptyCommandLineReadIsUnknownForBothStopPaths(t *testing.T) {

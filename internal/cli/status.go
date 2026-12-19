@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"runtime"
 	"strings"
 	"time"
 
@@ -56,10 +57,13 @@ func (s *StatusCmd) Run(a *App) error {
 		}
 	}
 	o.RoutingOn = router(cfg, a).Active()
-	var lerr error
-	o.LocalProxy, lerr = route.LocalProxies(proxyPorts(cfg))
-	if lerr != nil {
-		o.LocalProxyError = lerr.Error()
+	// System proxies exist only on macOS; elsewhere networksetup is absent and that is not a failure.
+	if macProxySettings {
+		var lerr error
+		o.LocalProxy, lerr = route.LocalProxies(proxyPorts(cfg))
+		if lerr != nil {
+			o.LocalProxyError = lerr.Error()
+		}
 	}
 	if dl := readInt(stPath(cfg, "deadline")); dl > 0 {
 		left := time.Until(time.Unix(dl, 0))
@@ -124,3 +128,7 @@ func (s *StatusCmd) Run(a *App) error {
 	}
 	return nil
 }
+
+// macProxySettings is true where system proxy settings exist to be read. It is a variable so a test can stand in
+// for another platform.
+var macProxySettings = runtime.GOOS == "darwin"

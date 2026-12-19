@@ -105,8 +105,9 @@ locked-down Mac. If it cannot change them, or you would rather not, use `satmux-
 and prints `HTTPS_PROXY` export lines for the shell) or `--no-route`. A network service whose proxy has a password
 cannot be saved and restored exactly, so `up` refuses to route that Mac and says which service; use `--env` there.
 Routing is undone exactly. For `gh`, which cannot tell an unset setting from an empty one, `up` keeps a copy of its
-config file and `off` puts the file back byte for byte (or removes a file `gh` created), so an unset `http_unix_socket`
-stays unset; if you edited that file during the session, only the one key goes back and your edit stays. `launchctl`
+config file by its absolute path and `off` puts that file back byte for byte (or removes a file, and any directory, that
+`up` created), so an unset `http_unix_socket` stays unset, wherever `off` runs from. `up` writes the file itself, as one
+atomic replacement whose checksum is recorded first, so an interruption at any point is recoverable; if you edited that file during the session, only the one key goes back and your edit stays. `launchctl`
 tells an empty variable from a missing one, and each comes back as it was. If `gh` and its file disagree, or the file
 holds the setting twice, `up` refuses before changing anything; use `--no-route` or set `route.gh = false`.
 
@@ -151,10 +152,13 @@ it says so, keeps what it needs, and running `off` again retries. The 30
 minute delay lets you run `up` again without making a new node. If the laptop sleeps through the delete, the next `up`
 or `nodes --delete` removes the old node. If an `up` fails after it confirmed making a node, it deletes that node again before
 exiting; if it cannot, `off` finishes the job. A node `up` only found (a reused Fly app or relay), or one it cannot
-confirm making, is left running, and no `off` or auto-off ends it. What to do depends on the backend: Fly nodes appear
-in `satmux-flight nodes`, and `nodes --delete` ends the ones you confirm (it also releases a create it could not
-confirm, after asking); an ssh relay keeps running on its server until you stop it there; a manual relay is never
-started or stopped by satmux-flight; a plugin node is reviewed with the plugin's own tools.
+confirm making, is held: the hold is written before `up` asks the backend for anything, it survives `off` (also a second
+`off --now`), and no `off` or auto-off ends the node. A successful `up` lifts it. What to do depends on the backend: a
+leftover Fly node appears in `satmux-flight nodes`, and `nodes --delete` ends the ones you confirm (it also releases a
+create it could not confirm, after asking); the verified current Fly app is never offered there, so end it with
+`fly apps destroy <app>` or keep using it with `up`; an ssh relay keeps running on its server until you stop it there;
+a manual relay is never started or stopped by satmux-flight; a plugin node is reviewed with the plugin's own tools.
+When you have dealt with the node, `satmux-flight off --release` clears the hold without ending anything.
 
 ## Commands
 
@@ -166,6 +170,7 @@ started or stopped by satmux-flight; a plugin node is reviewed with the plugin's
 | `doctor` | Checks and fixes, as above. |
 | `config [show\|init\|set\|unset\|path\|edit\|key]` | See below. |
 | `nodes [--delete]` | List satmux nodes on your Fly account; `--delete` shows the leftovers and deletes exactly those you confirm. |
+| `off --release` | Clear the hold on a node a failed start kept for review, without ending it. |
 | `bench` | Time a few URLs directly and through the client. |
 | `--version` | Print the version. |
 
