@@ -118,9 +118,18 @@ func serveGh(path, proxyAddr string, log *slog.Logger) (func(), error) {
 		}
 		// The path is per user, not per session: a socket that still answers belongs to a live session,
 		// whose gh routing this one must not break.
-		if c, err := net.DialTimeout("unix", path, 500*time.Millisecond); err == nil {
+		c, derr := net.DialTimeout("unix", path, 500*time.Millisecond)
+		if derr == nil {
 			c.Close()
 			return nil, fmt.Errorf("gh socket %s is in use by another running satmux-flight session; stop it first or turn off route.gh", path)
+		}
+		// Only a refused connection proves nobody listens; a timeout or any other error may be a busy
+		// session, so the path is left alone. The owner is checked again at removal.
+		if !errors.Is(derr, syscall.ECONNREFUSED) {
+			return nil, fmt.Errorf("gh socket %s could not be checked (%v); not replacing it", path, derr)
+		}
+		if li2, err := os.Lstat(path); err != nil || li2.Mode()&os.ModeSocket == 0 || li2.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
+			return nil, fmt.Errorf("gh socket path %s is not a socket of yours", path)
 		}
 		_ = os.Remove(path)
 	}

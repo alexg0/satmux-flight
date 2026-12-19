@@ -25,7 +25,7 @@ func (o *OffCmd) Run(a *App) error {
 	if o.Delay != "" {
 		extra["delete_after"] = o.Delay
 	}
-	cfg, err := a.loadActive(extra)
+	cfg, err := a.loadForCleanup(extra)
 	if err != nil {
 		return err
 	}
@@ -60,7 +60,12 @@ func (a *App) teardown(ctx context.Context, cfg *config.Config, delay time.Durat
 	if guard != nil && !guard() {
 		return false, nil
 	}
+	// The recorded session is read under the lock, and the backend is rebuilt from it: a session that an
+	// `up` replaced while this waited is the one that gets ended.
 	sess := readSession(cfg.Paths.State)
+	if fresh, err := a.loadForCleanup(nil); err == nil {
+		cfg = fresh
+	}
 	r := router(cfg, a)
 	hadSaved := r.Active()
 	if err := r.Restore(); err != nil {
@@ -86,6 +91,14 @@ func (a *App) teardown(ctx context.Context, cfg *config.Config, delay time.Durat
 		}
 	}
 	a.say(cfg, "satmux OFF (%s): this Mac's settings restored, client stopped", reason)
+	// From here the Mac's settings are back and no longer this tool's, so a retry after a failed node end
+	// must not treat a proxy on the same port as a leftover of ours.
+	if sess != nil && sess.Routed {
+		sess.Routed = false
+		if err := writeSession(cfg.Paths.State, sess); err != nil {
+			return true, fmt.Errorf("could not record that the Mac's settings were restored: %w", err)
+		}
+	}
 
 	// A Fly session ends through the delayed-delete state even when nothing was recorded; any other backend
 	// with no session has nothing of ours to end.

@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -42,7 +43,7 @@ func (d *DaemonCmd) Run(a *App) error {
 		return err
 	}
 	log := logger()
-	if err := os.WriteFile(stPath(cfg, "client.pid"), []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600); err != nil {
+	if err := writePIDFile(stPath(cfg, "client.pid"), os.Getpid()); err != nil {
 		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
@@ -58,28 +59,45 @@ func (d *DaemonCmd) Run(a *App) error {
 			exited <- err
 			return
 		}
-		_ = os.WriteFile(stPath(cfg, "client.child"), []byte(strconv.Itoa(child.Process.Pid)+"\n"), 0o600)
 		c := child
 		go func() { exited <- c.Wait() }()
-	}
-	killChild := func() {
-		if child != nil && child.Process != nil {
-			_ = child.Process.Signal(syscall.SIGTERM)
-			time.Sleep(300 * time.Millisecond)
+		// Without the child's pid file `off` could not find a client left behind, so a failure ends the child.
+		if err := writePIDFile(stPath(cfg, "client.child"), child.Process.Pid); err != nil {
+			log.Error("cannot record the client's pid; stopping it", "err", err)
 			_ = child.Process.Kill()
 		}
+	}
+	// killChild ends the client and confirms it is gone; a client that survives is an error, so the shutdown
+	// that called it keeps its retry state and never ends the node while a client still runs.
+	killChild := func() error {
+		if child == nil || child.Process == nil {
+			return nil
+		}
+		pid := child.Process.Pid
+		_ = child.Process.Signal(syscall.SIGTERM)
+		for i := 0; i < 25 && pidAlive(pid); i++ {
+			time.Sleep(200 * time.Millisecond)
+		}
+		if pidAlive(pid) {
+			_ = child.Process.Kill()
+			time.Sleep(500 * time.Millisecond)
+		}
+		if pidAlive(pid) {
+			return fmt.Errorf("client process %d did not stop", pid)
+		}
+		return nil
 	}
 	// shutdown runs the shared teardown. A failure keeps the reason, so every tick retries the same
 	// restore, stop, end-node sequence until it completes; the client is not restarted meanwhile.
 	shutdownReason := ""
 	shutdown := func(guard func() bool) (done bool) {
-		scfg, err := a.loadActive(nil)
+		scfg, err := a.loadForCleanup(nil)
 		if err != nil {
 			log.Error("shutdown: cannot read the config; will retry", "err", err)
 			return false
 		}
 		delay, _ := duration.Parse(scfg.Get("delete_after"), true)
-		ran, err := a.teardown(ctx, scfg, delay, shutdownReason, func() error { killChild(); return nil }, guard)
+		ran, err := a.teardown(ctx, scfg, delay, shutdownReason, killChild, guard)
 		if err != nil {
 			log.Error("shutdown failed; will retry", "err", err)
 			return false
@@ -99,7 +117,7 @@ func (d *DaemonCmd) Run(a *App) error {
 	for {
 		select {
 		case <-ctx.Done():
-			killChild()
+			_ = killChild()
 			return nil
 		case err := <-exited:
 			if shutdownReason != "" {

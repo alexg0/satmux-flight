@@ -63,6 +63,9 @@ func (u *UpCmd) Run(a *App) error {
 	if created {
 		a.say(cfg, "made a new relay key at %s (mode 0600)", cfg.Paths.Key)
 	}
+	if p, ok := be.(*backend.Plugin); ok {
+		p.Secret = key.Encode() // the key may be new, so the sanitizer built from the key file could be empty
+	}
 	unlock, err := lockState(cfg)
 	if err != nil {
 		return err
@@ -76,22 +79,30 @@ func (u *UpCmd) Run(a *App) error {
 		return usageErr("a session on the %q backend is still recorded; run `satmux-flight off` before starting one on %q", old.Pins["backend"], pins["backend"])
 	}
 	// A client that is already running belongs to a working session: a failed attempt now must not tear it down.
-	working := old != nil && daemonPID(cfg) != 0
+	// It is looked for on the ports the old session used, not the ones requested now, and a changed port is
+	// refused before anything is acquired or recorded.
+	working := false
+	if old != nil {
+		working = daemonPIDAt(cfg, "127.0.0.1:"+old.Pins["http_port"]) != 0
+		if working && (old.Pins["http_port"] != pins["http_port"] || old.Pins["socks_port"] != pins["socks_port"]) {
+			return usageErr("a client is already running on ports %s and %s; run `satmux-flight off`, then `up` again to change them", old.Pins["http_port"], old.Pins["socks_port"])
+		}
+	}
 
 	if err := a.ensureLogin(ctx, cfg, be); err != nil {
 		return err
 	}
 	// The session is written before the node is acquired, so whatever the attempt acquires, `off` finds it.
-	pre := &session{Pins: pins, Routed: routing}
-	if working {
-		pre.Addr, pre.ID = old.Addr, old.ID // a renewal keeps addressing the node it is running on
-	}
-	if err := writeSession(cfg.Paths.State, pre); err != nil {
-		return err
+	// A working session's record stays exactly as it was until the renewal has succeeded.
+	if !working {
+		if err := writeSession(cfg.Paths.State, &session{Pins: pins, Routed: routing}); err != nil {
+			return err
+		}
 	}
 	// rollback undoes this attempt after a failure. It never touches a session that was already working.
 	rollback := func(cause error) error {
-		if working {
+		var berr *backend.Error
+		if working || (errors.As(cause, &berr) && berr.Untouched) { // an existing node left as it was is not ours to undo
 			return cause
 		}
 		bg, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -127,7 +138,9 @@ func (u *UpCmd) Run(a *App) error {
 	addr := relayAddr(ep.Host, ep.Port)
 	a.say(cfg, "node %s at %s", ep.ID, addr)
 	_ = os.WriteFile(stPath(cfg, "endpoint"), []byte(fmt.Sprintf("%s %d %s\n", ep.Host, ep.Port, ep.ID)), 0o600)
-	_ = writeSession(cfg.Paths.State, &session{Pins: pins, Addr: addr, ID: ep.ID, Routed: routing})
+	if !working {
+		_ = writeSession(cfg.Paths.State, &session{Pins: pins, Addr: addr, ID: ep.ID, Routed: routing})
+	}
 
 	// gh's socket is served only when routing will point gh at it. The client is reused only when it was
 	// started for this exact relay, key and listener settings.
@@ -159,7 +172,7 @@ func (u *UpCmd) Run(a *App) error {
 		}
 		// Recorded here as well as by the daemon: waitReady must not see "no process" in the instant before
 		// the daemon writes its own pid file.
-		_ = os.WriteFile(stPath(cfg, "client.pid"), []byte(strconv.Itoa(pid)+"\n"), 0o600)
+		_ = writePIDFile(stPath(cfg, "client.pid"), pid)
 		_ = os.WriteFile(stPath(cfg, "client.endpoint"), []byte(ident+"\n"), 0o600)
 	}
 	a.printf("waiting for carriers...")
@@ -198,6 +211,9 @@ func (u *UpCmd) Run(a *App) error {
 			return rollback(backend.Errf(backend.ExitBackend, "run `satmux-flight doctor`", "could not change this Mac's settings: %v", err))
 		}
 		a.say(cfg, "satmux ON: this Mac now goes through the relay (%d/%d carriers)", st.CarriersUp, len(st.Carriers))
+	}
+	if working { // the renewal succeeded, so its settings become the session's
+		_ = writeSession(cfg.Paths.State, &session{Pins: pins, Addr: addr, ID: ep.ID, Routed: routing || old.Routed})
 	}
 	a.say(cfg, "auto-off at %s (%s from now); stop early: satmux-flight off", deadline.Format("2006-01-02 15:04 MST"), dur.Round(time.Second))
 	return nil
@@ -256,8 +272,8 @@ func waitReady(ctx context.Context, cfg *config.Config, addr string, want int) e
 		if daemonPID(cfg) == 0 && time.Since(t0) > 3*time.Second { // ps may not yet show the new command line
 			return errors.New("the client process exited")
 		}
-		child := readPID(stPath(cfg, "client.child"))
-		if st, err := fetchStatus(cfg); err == nil && st.Relay == addr && pidIs(child, "_client") {
+		owns, known := clientOwnsListeners(cfg)
+		if st, err := fetchStatus(cfg); err == nil && st.Relay == addr && (owns || !known && procOwned(stPath(cfg, "client.child"), "_client") != 0) {
 			if st.CarriersUp >= want || (st.CarriersUp >= 1 && time.Since(t0) >= 45*time.Second) {
 				return nil
 			}

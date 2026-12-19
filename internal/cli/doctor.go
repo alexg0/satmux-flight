@@ -253,6 +253,10 @@ func (a *App) checkClient(cfg *config.Config, add adder) bool {
 		}
 		return false
 	}
+	if owns, known := clientOwnsListeners(cfg); known && !owns {
+		add(doctor.Fail, "client", "something answers on "+httpAddr(cfg)+" but this tool's client does not hold the proxy ports", "satmux-flight off, then stop whatever uses the ports")
+		return false
+	}
 	lvl := doctor.OK
 	fix := ""
 	if st.CarriersUp < len(st.Carriers) {

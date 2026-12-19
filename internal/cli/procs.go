@@ -21,13 +21,40 @@ import (
 
 func stPath(cfg *config.Config, name string) string { return filepath.Join(cfg.Paths.State, name) }
 
-func readPID(path string) int {
+// A pid file holds "pid<TAB>start time". The start time is what tells this process from a later one that was
+// given the same number, so every lookup and every signal checks it as well as the command line.
+func readProc(path string) (pid int, start string) {
 	b, err := os.ReadFile(path)
 	if err != nil {
+		return 0, ""
+	}
+	p, s, _ := strings.Cut(strings.TrimSpace(string(b)), "\t")
+	n, _ := strconv.Atoi(strings.TrimSpace(p))
+	return n, strings.TrimSpace(s)
+}
+
+func readPID(path string) int { p, _ := readProc(path); return p }
+
+func procStart(pid int) string {
+	out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "lstart=").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func writePIDFile(path string, pid int) error {
+	return os.WriteFile(path, []byte(strconv.Itoa(pid)+"\t"+procStart(pid)+"\n"), 0o600)
+}
+
+// procOwned returns the pid in a pid file when that process is alive, has every marker in its command line and,
+// when a start time was recorded, started at that time. Otherwise 0.
+func procOwned(path string, markers ...string) int {
+	pid, start := readProc(path)
+	if !pidIs(pid, markers...) || (start != "" && procStart(pid) != start) {
 		return 0
 	}
-	n, _ := strconv.Atoi(strings.TrimSpace(string(b)))
-	return n
+	return pid
 }
 
 // pidAlive is true for a running process. A zombie (dead, but not yet collected by its parent) answers
@@ -59,13 +86,12 @@ func pidIs(pid int, markers ...string) bool {
 }
 
 // daemonPID is the supervisor's pid, or 0 when none is running.
-func daemonPID(cfg *config.Config) int {
-	// The listener address is part of the identity: another instance of this program on other ports is not
-	// this session's supervisor.
-	if p := readPID(stPath(cfg, "client.pid")); pidIs(p, "_daemon", "--http "+httpAddr(cfg)) {
-		return p
-	}
-	return 0
+func daemonPID(cfg *config.Config) int { return daemonPIDAt(cfg, httpAddr(cfg)) }
+
+// daemonPIDAt looks for the supervisor listening on http. The listener address is part of the identity:
+// another instance of this program on other ports is not this session's supervisor.
+func daemonPIDAt(cfg *config.Config, http string) int {
+	return procOwned(stPath(cfg, "client.pid"), "_daemon", "--http "+http)
 }
 
 // session is what `up` started, kept so `off`, `status` and the supervisor act on the target that was really
@@ -188,14 +214,14 @@ func (a *App) globalArgs() []string {
 
 // spawnReaper starts the delayed-delete process unless one is already running.
 func (a *App) spawnReaper(cfg *config.Config) error {
-	if pidIs(readPID(stPath(cfg, "reaper.pid")), "_reap") {
+	if procOwned(stPath(cfg, "reaper.pid"), "_reap") != 0 {
 		return nil
 	}
 	pid, err := a.spawn(cfg, "events.log", "_reap")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(stPath(cfg, "reaper.pid"), []byte(strconv.Itoa(pid)+"\n"), 0o600)
+	return writePIDFile(stPath(cfg, "reaper.pid"), pid)
 }
 
 // stopDaemon asks the supervisor to stop (it stops the client too) and waits up to 5 s, then kills it. It
@@ -205,12 +231,14 @@ func (a *App) spawnReaper(cfg *config.Config) error {
 // child's own pid file is followed too, after the supervisor is gone and can no longer restart it.
 func stopDaemon(cfg *config.Config) error {
 	if pid := daemonPID(cfg); pid != 0 {
-		if err := stopPID(pid, "_daemon"); err != nil {
+		_, start := readProc(stPath(cfg, "client.pid"))
+		if err := stopPID(pid, start, "_daemon"); err != nil {
 			return err
 		}
 	}
-	if pid := readPID(stPath(cfg, "client.child")); pidIs(pid, "_client") {
-		if err := stopPID(pid, "_client"); err != nil {
+	if pid := procOwned(stPath(cfg, "client.child"), "_client", "--http "+httpAddr(cfg)); pid != 0 {
+		_, start := readProc(stPath(cfg, "client.child"))
+		if err := stopPID(pid, start, "_client"); err != nil {
 			return err
 		}
 	}
@@ -219,21 +247,64 @@ func stopDaemon(cfg *config.Config) error {
 	return nil
 }
 
-// stopPID signals a process this tool started and waits for it to end. The identity is checked again before
-// the forced kill, because the number may have been reused while the polite signal was pending.
-func stopPID(pid int, marker string) error {
+// stopPID signals a process this tool started and waits for it to end. Its identity (command line and start
+// time) is checked again before the forced kill, because the number may have been reused while the polite
+// signal was pending.
+func stopPID(pid int, start string, markers ...string) error {
+	same := func() bool { return pidIs(pid, markers...) && (start == "" || procStart(pid) == start) }
 	_ = syscall.Kill(pid, syscall.SIGTERM)
 	for i := 0; i < 25 && pidAlive(pid); i++ {
 		time.Sleep(200 * time.Millisecond)
 	}
-	if pidIs(pid, marker) {
+	if same() {
 		_ = syscall.Kill(pid, syscall.SIGKILL)
 		time.Sleep(500 * time.Millisecond)
 	}
-	if pidIs(pid, marker) {
+	if same() {
 		return fmt.Errorf("process %d did not stop", pid)
 	}
 	return nil
+}
+
+// listeners returns the pids that listen on addr, and whether the system could say (lsof exists).
+func listeners(addr string) ([]int, bool) {
+	if _, err := exec.LookPath("lsof"); err != nil {
+		return nil, false
+	}
+	out, _ := exec.Command("lsof", "-nP", "-a", "-iTCP@"+addr, "-sTCP:LISTEN", "-t").Output() // exit 1 means none
+	var pids []int
+	for _, f := range strings.Fields(string(out)) {
+		if n, err := strconv.Atoi(f); err == nil {
+			pids = append(pids, n)
+		}
+	}
+	return pids, true
+}
+
+// clientOwnsListeners is true when the supervisor's own client process listens on both proxy ports, so a
+// status answer or a fetch cannot come from another program that holds them. known is false where lsof is
+// missing; callers then rely on the other checks.
+func clientOwnsListeners(cfg *config.Config) (owns, known bool) {
+	child := procOwned(stPath(cfg, "client.child"), "_client", "--http "+httpAddr(cfg))
+	for _, addr := range []string{httpAddr(cfg), socksAddr(cfg)} {
+		pids, ok := listeners(addr)
+		if !ok {
+			return false, false
+		}
+		if child == 0 || !contains(pids, child) {
+			return false, true
+		}
+	}
+	return true, true
+}
+
+func contains(l []int, n int) bool {
+	for _, x := range l {
+		if x == n {
+			return true
+		}
+	}
+	return false
 }
 
 func httpAddr(cfg *config.Config) string  { return fmt.Sprintf("127.0.0.1:%d", cfg.Int("http_port")) }

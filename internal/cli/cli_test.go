@@ -404,7 +404,7 @@ func TestStopDaemonEndsTheClientChildAndIgnoresOtherInstances(t *testing.T) {
 		t.Cleanup(func() { c.Process.Kill() })
 		return c
 	}
-	child := start("satmux-flight _client --addr 1.2.3.4:8443")
+	child := start("satmux-flight _client --addr 1.2.3.4:8443 --http 127.0.0.1:8118")
 	other := start("satmux-flight _daemon --addr 5.6.7.8:8443 --http 127.0.0.1:9999")
 	st := stateDir(home)
 	os.MkdirAll(st, 0o700)
@@ -448,5 +448,68 @@ func TestPluginCleanupOutputNeverShowsTheKey(t *testing.T) {
 	}
 	if strings.Contains(out+errOut, k.Encode()) || !strings.Contains(errOut, "[key]") {
 		t.Errorf("the key reached the output (or the redaction marker is missing):\n%s", errOut)
+	}
+}
+
+// Intent (approved matching-key rule): when up refuses an existing Fly node because its key differs, it must
+// not then delete that node in its failure cleanup.
+func TestKeyMismatchRefusalDoesNotDeleteTheNode(t *testing.T) {
+	home := setup(t)
+	fakeFly(t, "ok")
+	app := "satmux-temp-lhr-abc123"
+	fake := os.Getenv("FAKE_DIR")
+	os.WriteFile(filepath.Join(fake, "apps"), []byte(app+"\n"), 0o600)
+	os.WriteFile(filepath.Join(fake, "machines-"+app), []byte("started\n"), 0o600)
+	os.WriteFile(filepath.Join(fake, "ips-"+app), []byte("203.0.113.5\n"), 0o600)
+	fd := filepath.Join(stateDir(home), "fly")
+	os.MkdirAll(fd, 0o700)
+	os.WriteFile(filepath.Join(fd, "current-app"), []byte(app+"\n"), 0o600)
+	os.WriteFile(filepath.Join(fd, "owned-apps"), []byte(app+"\n"), 0o600)
+	os.WriteFile(filepath.Join(fd, "key-"+app), []byte("hash-of-another-key\n"), 0o600)
+	code, _, errOut := run("up", "1h")
+	if code != 5 || !strings.Contains(errOut, "different relay key") {
+		t.Fatalf("exit %d\n%s", code, errOut)
+	}
+	if b, _ := os.ReadFile(filepath.Join(fake, "calls.log")); strings.Contains(string(b), "apps destroy") {
+		t.Errorf("the refused node was deleted by the failure cleanup:\n%s", b)
+	}
+}
+
+// Intent (exact restore, review): once the Mac's settings are restored and only ending the node failed, a
+// retry must not take a proxy someone else set on the same port for a leftover of this tool.
+func TestRetryAfterFailedNodeEndLeavesSamePortProxyAlone(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("system proxies are macOS only")
+	}
+	home := setup(t)
+	ns := t.TempDir()
+	bin, _ := filepath.Abs("../route/testdata/bin")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FAKE_NS", ns)
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(t.TempDir(), "gitconfig"))
+	t.Setenv("FAKE_GH", filepath.Join(t.TempDir(), "gh"))
+	fail := filepath.Join(t.TempDir(), "fail")
+	os.WriteFile(fail, nil, 0o600)
+	t.Setenv("FAIL_DOWN", fail)
+	plugin(t, "flaky2", `if [ "$1" = down ] && [ -f "$FAIL_DOWN" ]; then echo boom >&2; exit 5; fi`)
+	os.WriteFile(filepath.Join(ns, "services"), []byte("Wi-Fi\n"), 0o600)
+	web := filepath.Join(ns, "Wi_Fi.web")
+	os.WriteFile(web, []byte("Yes|127.0.0.1|8118\n"), 0o600)
+	st := stateDir(home)
+	os.MkdirAll(st, 0o700)
+	writeSession(st, &session{Pins: map[string]string{"backend": "flaky2", "port": "8443"}, Routed: true})
+	if code, _, errOut := run("off", "0"); code != backendExit5 {
+		t.Fatalf("exit %d\n%s", code, errOut)
+	}
+	if s := readSession(st); s == nil || s.Routed {
+		t.Fatalf("session after restore: %+v (it must stay for the retry, no longer marked routed)", s)
+	}
+	os.WriteFile(web, []byte("Yes|127.0.0.1|8118\n"), 0o600) // someone else sets it meanwhile
+	os.Remove(fail)
+	if code, _, errOut := run("off", "0"); code != 0 {
+		t.Fatalf("retry: exit %d\n%s", code, errOut)
+	}
+	if got, _ := os.ReadFile(web); strings.TrimSpace(string(got)) != "Yes|127.0.0.1|8118" {
+		t.Errorf("the retry switched off a proxy this tool does not own: %q", got)
 	}
 }

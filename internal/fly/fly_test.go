@@ -198,10 +198,10 @@ func TestOwnershipAndLeftovers(t *testing.T) {
 	ep, _ := r.f.Up(context.Background(), testKey)
 	os.WriteFile(filepath.Join(r.fake, "apps"), []byte(ep.ID+"\nsatmux-temp-lax-abcdef\nmy-production-app\nsatmux-temp-lhr-XYZ123\n"), 0o600)
 	ctx := context.Background()
-	if err := r.f.destroyApp(ctx, "satmux-temp-lax-abcdef", false); err == nil {
+	if err := r.f.destroyApp(ctx, "satmux-temp-lax-abcdef", "", false); err == nil {
 		t.Error("deleted a satmux-named app this tool did not create")
 	}
-	if err := r.f.destroyApp(ctx, "my-production-app", true); err == nil {
+	if err := r.f.destroyApp(ctx, "my-production-app", "x", true); err == nil {
 		t.Error("deleted an app whose name is not a node name, even when asked")
 	}
 	nodes, _ := r.f.Nodes(ctx)

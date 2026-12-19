@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
@@ -285,6 +286,9 @@ func Set(path, key, value string) error {
 	if err != nil {
 		return err
 	}
+	if out == string(text) {
+		return nil
+	}
 	return writeFile(path, []byte(out))
 }
 
@@ -306,6 +310,9 @@ func Unset(path, key string) error {
 	out, err := editLines(string(text), key, "")
 	if err != nil {
 		return err
+	}
+	if out == string(text) {
+		return nil
 	}
 	return writeFile(path, []byte(out))
 }
@@ -376,6 +383,9 @@ func editLines(text, key, newLine string) (string, error) {
 	default:
 		lines = append(lines, "", "["+sec+"]", newLine)
 	}
+	if found < 0 && newLine == "" {
+		return text, nil // nothing to remove: leave the file byte for byte as it is
+	}
 	out := strings.Join(lines, "\n") + "\n"
 	if err := verifyEdit(text, out, key, newLine); err != nil {
 		return "", err
@@ -383,61 +393,54 @@ func editLines(text, key, newLine string) (string, error) {
 	return out, nil
 }
 
-func flatten(text string) (map[string]string, error) {
-	var raw map[string]any
+func decode(text string) (map[string]any, error) {
+	raw := map[string]any{}
 	if err := toml.Unmarshal([]byte(text), &raw); err != nil {
 		return nil, err
 	}
-	out := map[string]string{}
-	var walk func(prefix string, m map[string]any)
-	walk = func(prefix string, m map[string]any) {
-		for k, v := range m {
-			if sub, ok := v.(map[string]any); ok {
-				walk(prefix+k+".", sub)
-				continue
-			}
-			out[prefix+k] = fmt.Sprint(v)
-		}
-	}
-	walk("", raw)
-	return out, nil
+	return raw, nil
 }
 
-// verifyEdit parses the file before and after a line edit and refuses unless exactly the requested key
-// changed. Line matching cannot see TOML's own structure (a multi-line string that holds an assignment-like
-// line, a quoted table header), so the parsed result decides whether the edit is safe to write.
+// verifyEdit parses the file before and after a line edit and refuses unless the decoded result is the
+// original with only the requested key set or removed. Line matching cannot see TOML's own structure (a
+// multi-line string holding an assignment-like line, a quoted table header), so the decoded tree, compared as
+// a whole, decides whether the edit is safe to write.
 func verifyEdit(before, after, key, newLine string) error {
-	b, err := flatten(before)
+	refuse := func(why string) error {
+		return fmt.Errorf("%s cannot be edited line by line in this file (%s); change it by hand", key, why)
+	}
+	want, err := decode(before) // an independent copy to apply the expected change to
 	if err != nil {
 		return err
 	}
-	a, err := flatten(after)
+	got, err := decode(after)
 	if err != nil {
-		return fmt.Errorf("%s cannot be edited line by line in this file (the result would not be valid TOML); change it by hand", key)
+		return refuse("the result would not be valid TOML")
 	}
-	want, remove := "", newLine == ""
-	if !remove {
-		w, err := flatten(newLine)
-		if err != nil || len(w) != 1 {
+	sec, leaf, dotted := strings.Cut(key, ".")
+	if !dotted {
+		sec, leaf = "", key
+	}
+	table := want
+	if sec != "" {
+		t, ok := want[sec].(map[string]any)
+		if !ok {
+			t = map[string]any{}
+			want[sec] = t
+		}
+		table = t
+	}
+	if newLine == "" {
+		delete(table, leaf)
+	} else {
+		nl, err := decode(newLine)
+		if err != nil || len(nl) != 1 {
 			return fmt.Errorf("internal: bad setting line %q", newLine)
 		}
-		for _, v := range w {
-			want = v
-		}
+		table[leaf] = nl[leaf]
 	}
-	for k, v := range b {
-		if k != key && a[k] != v {
-			return fmt.Errorf("%s cannot be edited line by line in this file (another setting would change); change it by hand", key)
-		}
-	}
-	for k := range a {
-		if _, had := b[k]; !had && k != key {
-			return fmt.Errorf("%s cannot be edited line by line in this file (another setting would appear); change it by hand", key)
-		}
-	}
-	got, has := a[key]
-	if remove && has || !remove && (!has || got != want) {
-		return fmt.Errorf("%s cannot be edited line by line in this file; change it by hand", key)
+	if !reflect.DeepEqual(want, got) {
+		return refuse("another setting would change")
 	}
 	return nil
 }

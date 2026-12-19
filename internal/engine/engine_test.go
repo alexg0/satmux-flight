@@ -10,8 +10,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -128,4 +130,72 @@ func TestServeGhRefusesLiveIncumbentAndClearsStale(t *testing.T) {
 		t.Fatalf("stale socket not cleared: %v", err)
 	}
 	stop2()
+}
+
+// Intent (review: real gh client): the gh binary itself, configured with http_unix_socket in a scratch config
+// folder and a throwaway token, sends its request over the socket and gets the proxied answer back. No
+// account, network or real GitHub host is involved. Skipped where gh is not installed.
+func TestRealGhClientUsesTheSocket(t *testing.T) {
+	ghBin, err := exec.LookPath("gh")
+	if err != nil {
+		t.Skip("gh is not installed")
+	}
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"seen_path":"`+r.URL.Path+`","auth":"`+r.Header.Get("Authorization")+`"}`)
+	}))
+	defer origin.Close()
+	pool := x509.NewCertPool()
+	pool.AddCert(origin.Certificate())
+	ghTLS = &tls.Config{RootCAs: pool, ServerName: "example.com"}
+	defer func() { ghTLS = nil }()
+	var mu sync.Mutex
+	var connects []string
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		connects = append(connects, r.Host)
+		mu.Unlock()
+		up, err := net.Dial("tcp", origin.Listener.Addr().String())
+		if err != nil {
+			http.Error(w, err.Error(), 502)
+			return
+		}
+		c, _, _ := w.(http.Hijacker).Hijack()
+		io.WriteString(c, "HTTP/1.1 200 Connection established\r\n\r\n")
+		go io.Copy(up, c)
+		io.Copy(c, up)
+		c.Close()
+		up.Close()
+	}))
+	defer proxy.Close()
+	dir, _ := os.MkdirTemp("/tmp", "sf-gh-")
+	defer os.RemoveAll(dir)
+	os.Chmod(dir, 0o700)
+	sock := filepath.Join(dir, "gh.sock")
+	stop, err := serveGh(sock, strings.TrimPrefix(proxy.URL, "http://"), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+
+	env := append(os.Environ(), "GH_CONFIG_DIR="+t.TempDir(), "GH_ENTERPRISE_TOKEN=throwaway", "GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1", "GH_HOST=example.com")
+	set := exec.Command(ghBin, "config", "set", "http_unix_socket", sock)
+	set.Env = env
+	if out, err := set.CombinedOutput(); err != nil {
+		t.Fatalf("gh config set: %v\n%s", err, out)
+	}
+	cmd := exec.Command(ghBin, "api", "--hostname", "example.com", "/user")
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("gh api: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), `"auth": "token throwaway"`) && !strings.Contains(string(out), `"auth":"token throwaway"`) {
+		t.Errorf("gh's request did not arrive through the socket with its token: %s", out)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(connects) == 0 || !strings.HasPrefix(connects[0], "example.com") {
+		t.Errorf("the proxy never saw a CONNECT to the gh host: %v", connects)
+	}
 }

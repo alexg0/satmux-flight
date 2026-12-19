@@ -133,8 +133,11 @@ func aliveCmd(d, port string) string {
 // stopCmd stops that relay, waits for it to exit, fails if it will not, then removes the pid, version and key
 // files. It never signals a process it cannot identify as this relay.
 func stopCmd(d, port string) string {
+	// The identity is checked again before the forced kill and after it, so a number reused meanwhile is
+	// neither signalled nor reported as this relay.
+	mine := `{ ps -p "$p" -o args= 2>/dev/null | grep -F -q -- "$want"; }`
 	return aliveCmd(d, port) + `; if [ $? -eq 0 ]; then kill "$p" || exit 1; i=0; while kill -0 "$p" 2>/dev/null && [ $i -lt 20 ]; do sleep 0.25; i=$((i+1)); done; ` +
-		`if kill -0 "$p" 2>/dev/null; then kill -9 "$p" 2>/dev/null; sleep 0.5; kill -0 "$p" 2>/dev/null && exit 1; fi; fi; ` +
+		`if kill -0 "$p" 2>/dev/null; then ` + mine + ` && kill -9 "$p" 2>/dev/null; sleep 0.5; ` + mine + ` && exit 1; fi; fi; ` +
 		`rm -f ` + d + `/pid ` + d + `/version ` + d + `/key`
 }
 

@@ -237,3 +237,21 @@ func TestSetRefusesStructureLineEditingCannotSee(t *testing.T) {
 		})
 	}
 }
+
+// Intent (review: single-key edits): unsetting a key that is not in the file leaves the file byte for byte
+// as it was (no trailing-line rewrite), and a quoted dotted key is not mistaken for a nested table.
+func TestUnsetAbsentKeyIsANoOpAndQuotedDottedKeyIsKept(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "config.toml")
+	text := "# mine\nport = 9100\n\n\n\"fly.region\" = \"ams\"\n\n"
+	os.WriteFile(p, []byte(text), 0o600)
+	if err := Unset(p, "carriers"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(p); string(got) != text {
+		t.Errorf("file rewritten: %q", got)
+	}
+	if err := Set(p, "fly.region", "lhr"); err == nil {
+		got, _ := os.ReadFile(p)
+		t.Errorf("a quoted dotted key was treated as a nested table: %q", got)
+	}
+}

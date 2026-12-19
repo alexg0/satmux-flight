@@ -22,6 +22,8 @@ type Error struct {
 	Code int
 	Msg  string
 	Hint string
+	// Untouched marks a refusal that left an existing resource exactly as it was; a caller must not undo it.
+	Untouched bool
 }
 
 func (e *Error) Error() string {

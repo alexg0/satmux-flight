@@ -157,6 +157,18 @@ func (a *App) loadActive(extra map[string]string) (*config.Config, error) {
 	return cfg, err
 }
 
+// loadForCleanup is loadActive for the commands that end a session. A broken config file must not stop the
+// local restore, so when only the file is at fault the settings without it (the session's pins still win)
+// are used; the backend is then addressed from the pins alone.
+func (a *App) loadForCleanup(extra map[string]string) (*config.Config, error) {
+	cfg, err := a.loadActive(extra)
+	if err != nil && cfg != nil && cfg.FileErr != nil {
+		a.say(cfg, "warning: the config file is unreadable (%v); restoring with the session's own settings", cfg.FileErr)
+		return cfg, nil
+	}
+	return cfg, err
+}
+
 func (a *App) printf(format string, v ...any) { fmt.Fprintf(a.Err, format+"\n", v...) }
 
 // eventLog appends to the state folder's events.log.
