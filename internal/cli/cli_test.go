@@ -1497,6 +1497,20 @@ func TestReviewHintNamesEachBackendsOwnPath(t *testing.T) {
 	}
 }
 
+// Intent (review: guidance names only a verified app): a current app whose id Fly no longer shows is listed but
+// unverified, and is not named for deleting.
+func TestReviewHintDoesNotNameAnUnverifiedFlyApp(t *testing.T) {
+	heldFlyApp(t)
+	t.Setenv("FAKE_NO_ID", "1")
+	cfg, err := testApp().load(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := testApp().reviewHint(cfg); strings.Contains(got, "fly apps destroy") || !strings.Contains(got, "will not name it") {
+		t.Errorf("an unverified app was named: %q", got)
+	}
+}
+
 // Intent (review: guidance names only a verified app): a current app that Fly confirms is named for
 // `fly apps destroy`, never for `nodes --delete`.
 func TestReviewHintNamesAVerifiedCurrentFlyApp(t *testing.T) {
