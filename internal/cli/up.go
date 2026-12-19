@@ -79,6 +79,12 @@ func (u *UpCmd) Run(a *App) error {
 	if oldErr != nil {
 		return usageErr("%v; %s", oldErr, unreadableHint(cfg))
 	}
+	// An existing auto-off deadline that cannot be read is an unknown value: it is neither replaced nor removed,
+	// and nothing is acquired over it.
+	prevDeadline, noDeadline := os.ReadFile(stPath(cfg, "deadline"))
+	if noDeadline != nil && !errors.Is(noDeadline, os.ErrNotExist) {
+		return usageErr("cannot read the auto-off deadline %s (%v); it was left alone and nothing was started. Repair or move that file, then run `satmux-flight up` again", stPath(cfg, "deadline"), noDeadline)
+	}
 	if old != nil && old.Keep && !sameTarget(old.Pins, pins) {
 		return usageErr("a node on the %q backend is held for review and stays held after `satmux-flight off`; deal with it as that message says, then run `satmux-flight off --release` before starting one on %q", old.Pins["backend"], pins["backend"])
 	}
@@ -192,12 +198,6 @@ func (u *UpCmd) Run(a *App) error {
 	}
 
 	deadline := time.Now().Add(dur)
-	prevDeadline, noDeadline := os.ReadFile(stPath(cfg, "deadline"))
-	if noDeadline != nil && !errors.Is(noDeadline, os.ErrNotExist) {
-		// An earlier deadline that cannot be read is an unknown value: it is neither replaced nor removed.
-		return rollback(backend.Errf(backend.ExitBackend, "fix the file or run `satmux-flight off`",
-			"cannot read the existing auto-off deadline %s, so it was left alone: %v", stPath(cfg, "deadline"), noDeadline))
-	}
 	if err := os.WriteFile(stPath(cfg, "deadline"), []byte(strconv.FormatInt(deadline.Unix(), 10)+"\n"), 0o600); err != nil {
 		return rollback(err)
 	}
@@ -240,7 +240,7 @@ func (u *UpCmd) Run(a *App) error {
 				// Settings are only partly back and the saved originals are kept: leave the client and node so
 				// the Mac keeps working and `off` can finish the restore. A node this attempt did not confirm
 				// making stays held, as the session already records.
-				return backend.Errf(backend.ExitBackend, "run `satmux-flight off`", "could not change this Mac's settings: %v%s", err, undoOutcome(rerr, derr))
+				return backend.Errf(backend.ExitBackend, undoHint(rerr), "could not change this Mac's settings: %v%s", err, undoOutcome(rerr, derr))
 			}
 			return rollback(backend.Errf(backend.ExitBackend, "run `satmux-flight doctor`", "could not change this Mac's settings: %v", err))
 		}
@@ -337,7 +337,7 @@ func (a *App) recordStart(cfg *config.Config, working, newRouting bool, s *sessi
 			derr := revertDeadline()
 			rerr := router(cfg, a).Restore()
 			if rerr != nil || derr != nil {
-				return backend.Errf(backend.ExitBackend, "run `satmux-flight off`; the client keeps running and the saved settings are kept for it",
+				return backend.Errf(backend.ExitBackend, undoHint(rerr),
 					"this renewal started routing but its session record could not be written (%v)%s", err, undoOutcome(rerr, derr))
 			}
 			return backend.Errf(backend.ExitBackend, "run `satmux-flight doctor`",
@@ -362,6 +362,15 @@ func putDeadlineBack(cfg *config.Config, prev []byte, had bool) error {
 		return err
 	}
 	return nil
+}
+
+// undoHint says what to do after a failed renewal's undo: the saved settings are kept only when restoring them
+// failed.
+func undoHint(restoreErr error) string {
+	if restoreErr != nil {
+		return "run `satmux-flight off`; the client keeps running and the saved settings are kept for it"
+	}
+	return "the Mac's settings were restored and the client keeps running; repair the deadline file named above, or run `satmux-flight off`"
 }
 
 // undoOutcome says, for each part of a failed renewal's undo, whether it did not happen, so an error never

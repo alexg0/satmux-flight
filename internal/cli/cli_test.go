@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/alexg0/satmux-flight/internal/backend"
 	"github.com/alexg0/satmux-flight/internal/client"
 	"github.com/alexg0/satmux-flight/internal/config"
 	"github.com/alexg0/satmux-flight/internal/doctor"
@@ -984,7 +985,7 @@ func TestOffWithAnUnreadableSessionRecordKeepsTheClientRecords(t *testing.T) {
 	if code, _, errOut := run("off"); code == 0 || !strings.Contains(errOut, "left alone") {
 		t.Errorf("exit %d\n%s", code, errOut)
 	} else if !strings.Contains(errOut, "keep ") || strings.Contains(errOut, "fix or remove") ||
-		strings.Contains(errOut, "then delete") || strings.Contains(errOut, "and run `satmux-flight off`") || !strings.Contains(errOut, "unverified") {
+		strings.Contains(errOut, "then delete") || strings.Contains(errOut, "and run `satmux-flight off`") || !strings.Contains(errOut, "does not identify a target") {
 		t.Errorf("the guidance must keep the record, not tell people to remove it first:\n%s", errOut)
 	}
 	for _, f := range []string{"client.pid", "client.child", "session.json"} {
@@ -1754,6 +1755,10 @@ func TestRecordStartUndoesWithTheWriteStillFailing(t *testing.T) {
 		os.Remove(filepath.Join(f.st, "deadline"))
 		os.MkdirAll(filepath.Join(f.st, "deadline", "inner"), 0o755)
 		err := record(f, true, true)
+		var be *backend.Error
+		if !errors.As(err, &be) || strings.Contains(be.Hint, "saved settings are kept") || !strings.Contains(be.Hint, "were restored") {
+			t.Errorf("the hint must say the settings were restored, not that they are kept: %v", err)
+		}
 		if err == nil || f.announced || strings.Contains(err.Error(), "deadline is back") || !strings.Contains(err.Error(), "could not be put back") {
 			t.Fatalf("the error claimed more than happened: %v", err)
 		}
@@ -1773,4 +1778,45 @@ func TestRecordStartUndoesWithTheWriteStillFailing(t *testing.T) {
 			t.Error("a start that recorded fine was undone")
 		}
 	})
+}
+
+// Intent (review: unreadable deadline and unreadable session): an auto-off deadline that cannot be read stops
+// `up` before anything is acquired and is left as it was; and status over a session record that cannot be read
+// shows the client and node as unknown, in text and JSON, and addresses no backend.
+func TestUpRefusesAnUnreadableDeadlineAndStatusShowsUnknownOwnership(t *testing.T) {
+	home := setup(t)
+	calls := plugin(t, "flaky", `case "$1" in up) cat >/dev/null; echo "ENDPOINT 127.0.0.1 1 flaky-1 new";; esac`)
+	t.Setenv("SATMUX_BACKEND", "flaky")
+	st := stateDir(home)
+	os.MkdirAll(filepath.Join(st, "deadline", "inner"), 0o755) // exists but cannot be read as a file
+	if code, _, errOut := run("up", "--no-route"); code == 0 || !strings.Contains(errOut, "auto-off deadline") {
+		t.Errorf("exit %d\n%s", code, errOut)
+	}
+	if b, _ := os.ReadFile(calls); strings.Contains(string(b), "up") {
+		t.Errorf("a node was asked for over an unreadable deadline: %s", b)
+	}
+	if fi, err := os.Stat(filepath.Join(st, "deadline")); err != nil || !fi.IsDir() {
+		t.Errorf("the deadline was removed or replaced: %v", err)
+	}
+	os.RemoveAll(filepath.Join(st, "deadline"))
+
+	os.WriteFile(sessionPath(st), []byte("{not json"), 0o600)
+	os.Remove(calls)
+	port, _ := statusStandIn(t) // something answers on the configured port, but with no pins it is not known to be ours
+	if c, _, errOut := run("config", "set", "http_port", port); c != 0 {
+		t.Fatalf("config set: %d\n%s", c, errOut)
+	}
+	t.Setenv("PATH", t.TempDir()) // no lsof: the answer is shown as unverified unless the record is unreadable
+	code, out, errOut := run("status")
+	if code != 0 || !strings.Contains(out, "client:   UNKNOWN") || !strings.Contains(out, "node:     UNKNOWN") || strings.Contains(out, "DOWN") || strings.Contains(out, "UP") || strings.Contains(out, "UNVERIFIED") || strings.Contains(out, "carriers") {
+		t.Errorf("text status: exit %d\n%s\n%s", code, out, errOut)
+	}
+	code, out, _ = run("status", "--json")
+	var j map[string]any
+	if err := json.Unmarshal([]byte(out), &j); err != nil || j["session_unknown"] == nil || j["backend"] != "unknown" || j["client"] != nil || j["node"] != nil {
+		t.Errorf("json status: exit %d %v\n%s", code, err, out)
+	}
+	if b, _ := os.ReadFile(calls); len(b) != 0 {
+		t.Errorf("status addressed a backend without pins: %s", b)
+	}
 }

@@ -24,6 +24,7 @@ type statusOut struct {
 	Node             string         `json:"node,omitempty"`
 	NodeError        string         `json:"node_error,omitempty"`
 	ClientUnverified string         `json:"client_unverified,omitempty"`
+	SessionUnknown   string         `json:"session_unknown,omitempty"` // the session record cannot be read, so which client and node are this session's is unknown
 	RoutingOn        bool           `json:"routing_on"`
 	LocalProxy       []string       `json:"local_proxies,omitempty"`
 	LocalProxyError  string         `json:"local_proxy_error,omitempty"` // some service's settings could not be read, so "none" is unknown
@@ -38,6 +39,12 @@ func (s *StatusCmd) Run(a *App) error {
 	}
 	var o statusOut
 	o.Backend = cfg.Get("backend")
+	// With no readable record there are no pins: whatever answers on the default ports or whatever the default
+	// backend lists is not known to be this session's, so neither is read or presented as it.
+	if _, serr := readSessionStrict(cfg.Paths.State); serr != nil {
+		o.SessionUnknown = serr.Error()
+		o.Backend = "unknown"
+	}
 	if st, verified, err := ownedStatus(cfg); err == nil {
 		o.Client = &st
 		if !verified {
@@ -47,7 +54,7 @@ func (s *StatusCmd) Run(a *App) error {
 		o.ClientError = err.Error()
 	}
 	be, err := a.buildBackend(cfg)
-	if err == nil {
+	if err == nil && o.SessionUnknown == "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 		defer cancel()
 		if n, err := be.Status(ctx); err != nil {
@@ -69,13 +76,20 @@ func (s *StatusCmd) Run(a *App) error {
 		left := time.Until(time.Unix(dl, 0))
 		o.AutoOff = fmt.Sprintf("%s (%s left)", time.Unix(dl, 0).Format("2006-01-02 15:04 MST"), left.Round(time.Second))
 	}
+	if o.SessionUnknown != "" {
+		// Whatever answered, or whatever the default backend lists, is not known to be this session's.
+		o.Client, o.ClientError, o.ClientUnverified, o.Node, o.NodeError = nil, "", "", "", ""
+	}
 	if s.JSON {
 		enc := json.NewEncoder(a.Out)
 		enc.SetIndent("", "  ")
 		return enc.Encode(o)
 	}
 	w := a.Out
-	if o.Client != nil {
+	if o.SessionUnknown != "" {
+		fmt.Fprintf(w, "client:   UNKNOWN: the session record cannot be read (%s), so which client is this session's is not known\n", o.SessionUnknown)
+		fmt.Fprintf(w, "node:     UNKNOWN: no pins, so no backend is addressed. %s\n", unreadableHint(cfg))
+	} else if o.Client != nil {
 		c := o.Client
 		var rtts []string
 		for _, cs := range c.Carriers {
@@ -98,6 +112,7 @@ func (s *StatusCmd) Run(a *App) error {
 		fmt.Fprintln(w, "client:   DOWN (start it with `satmux-flight up`)")
 	}
 	switch {
+	case o.SessionUnknown != "":
 	case o.NodeError != "":
 		fmt.Fprintf(w, "node:     could not read: %s\n", o.NodeError)
 	case o.Node != "":
@@ -111,7 +126,7 @@ func (s *StatusCmd) Run(a *App) error {
 	if o.LocalProxyError != "" {
 		fmt.Fprintf(w, "warning:  could not read every service's proxy settings, so proxies may be on that are not listed: %s\n", o.LocalProxyError)
 	}
-	if len(o.LocalProxy) > 0 && o.Client == nil {
+	if len(o.LocalProxy) > 0 && o.Client == nil && o.SessionUnknown == "" {
 		eligible, eligErr := route.LocalProxiesFor(proxyPorts(cfg), append([]string{}, recordedServices(cfg)...))
 		if eligErr != nil && len(eligible) == 0 {
 			fmt.Fprintf(w, "warning:  a proxy points at this Mac and whether it can be cleaned up could not be checked: %v\n          run `satmux-flight off` again\n", eligErr)

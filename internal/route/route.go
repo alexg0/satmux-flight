@@ -186,7 +186,10 @@ type ghFile struct {
 	// a replacement at the same name has the same contents at best, never the same inode.
 	Scratch    string `json:"scratch,omitempty"`
 	ScratchSum string `json:"scratch_sum,omitempty"`
+	// ScratchLen is how many bytes the write will put in it: a file of the recorded inode that is shorter was
+	// stopped part-way, which is the session's own incomplete staging and not an unknown entry.
 	ScratchID  string `json:"scratch_id,omitempty"`
+	ScratchLen int    `json:"scratch_len,omitempty"`
 }
 
 // ghConfigPath names gh's config file as an absolute path. A relative GH_CONFIG_DIR or XDG_CONFIG_HOME would
@@ -580,7 +583,7 @@ func defaultScratchName(path string) string {
 func replaceFile(f *ghFile, data []byte, mode os.FileMode, store func() error) error {
 	var w *os.File
 	for try := 0; ; try++ {
-		f.Scratch, f.ScratchSum, f.ScratchID = scratchName(f.Path), fileSum(data), ""
+		f.Scratch, f.ScratchSum, f.ScratchID, f.ScratchLen = scratchName(f.Path), fileSum(data), "", len(data)
 		if err := store(); err != nil {
 			return fmt.Errorf("cannot record the temporary file for gh's config, so nothing was written: %w", err)
 		}
@@ -616,17 +619,29 @@ func replaceFile(f *ghFile, data []byte, mode os.FileMode, store func() error) e
 		w.Close()
 		return drop(fmt.Errorf("cannot record the temporary file for gh's config, so nothing was written: %w", err))
 	}
-	_, err := w.Write(data)
+	ghInterrupt("before-write")
+	half := len(data) / 2
+	_, err := w.Write(data[:half])
+	ghInterrupt("mid-write")
+	if err == nil {
+		_, err = w.Write(data[half:])
+	}
+	// The mode is applied through the open file, not by name, so it can never land on a replacement.
+	if err == nil {
+		err = w.Chmod(mode)
+	}
 	if cerr := w.Close(); err == nil {
 		err = cerr
-	}
-	if err == nil {
-		err = os.Chmod(f.Scratch, mode)
 	}
 	if err != nil {
 		return drop(err)
 	}
 	ghInterrupt("before-rename")
+	// Only the file this write created is published as the config: a replacement at the staging name is left
+	// alone and nothing is renamed over the real file.
+	if fi, lerr := os.Lstat(f.Scratch); lerr != nil || !fi.Mode().IsRegular() || fileID(fi) != f.ScratchID {
+		return drop(fmt.Errorf("%s is no longer the temporary file this write created, so gh's config was not replaced", f.Scratch))
+	}
 	if err := os.Rename(f.Scratch, f.Path); err != nil {
 		return drop(err)
 	}
@@ -635,7 +650,8 @@ func replaceFile(f *ghFile, data []byte, mode os.FileMode, store func() error) e
 }
 
 // removeScratch takes away the temporary file of an interrupted write, but only the very file that write
-// created: a regular file with the recorded inode and the recorded contents. A symbolic link, a replacement
+// created: a regular file with the recorded inode that holds the recorded contents or less (a write stopped
+// part-way). A symbolic link, a replacement
 // with identical contents, a different type, or a name whose creation was never recorded is not ours: it is
 // left alone and stops the restore.
 func removeScratch(f *ghFile) error {
@@ -657,7 +673,9 @@ func removeScratch(f *ghFile) error {
 	if err != nil {
 		return fmt.Errorf("the temporary file %s cannot be checked, so gh's setting is not restored: %w", f.Scratch, err)
 	}
-	if fileSum(b) != f.ScratchSum {
+	// Our own file stopped before its data was complete is removed too; one that is complete must hold exactly
+	// the recorded bytes.
+	if fileSum(b) != f.ScratchSum && len(b) >= f.ScratchLen {
 		return notOurs
 	}
 	if err := os.Remove(f.Scratch); err != nil {

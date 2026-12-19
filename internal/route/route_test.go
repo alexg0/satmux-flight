@@ -991,11 +991,12 @@ func TestGhScratchNameTakenOrReplacedIsNeverRemoved(t *testing.T) {
 			t.Fatal("the write did not reach the stopping point")
 		}
 		saved, _ := r.load()
-		os.WriteFile(saved.GhFile.Scratch, []byte("someone else's\n"), 0o600)
+		os.Remove(saved.GhFile.Scratch) // another file, not the one the write created
+		os.WriteFile(saved.GhFile.Scratch, []byte("someone else's, and longer than the write's own contents so that it is no partial write of ours\n"+strings.Repeat("x", 200)), 0o600)
 		if err := r.Restore(); err == nil {
 			t.Fatal("restore removed or accepted a file that is not the write's own")
 		}
-		if b, _ := os.ReadFile(saved.GhFile.Scratch); string(b) != "someone else's\n" {
+		if b, _ := os.ReadFile(saved.GhFile.Scratch); !strings.HasPrefix(string(b), "someone else's") {
 			t.Errorf("the file changed: %q", b)
 		}
 		if !r.Active() {
@@ -1090,6 +1091,61 @@ func TestGhScratchIdentityIsCheckedByInodeNotContents(t *testing.T) {
 		}
 		if b, serr := os.ReadFile(f.Scratch); serr != nil || string(b) != "a: b\n" {
 			t.Errorf("the replacement was removed or changed: %v", serr)
+		}
+	})
+}
+
+// Intent (review: publication and partial staging): a stop before the staging file is complete leaves the
+// session's own empty or half-written file, which restore removes while the config is exactly as before; and a
+// staging name replaced by another file with identical contents is never published as the config.
+func TestGhStagingStoppedEarlyIsRecoverableAndReplacementIsNeverPublished(t *testing.T) {
+	for _, stage := range []string{"before-write", "mid-write"} {
+		t.Run("stop at "+stage, func(t *testing.T) {
+			e := newEnv(t)
+			e.services("Wi-Fi")
+			e.gh1("editor: vim\n")
+			stopAt(t, stage)
+			r := &Router{SavedPath: e.saved}
+			if !enableUntilStopped(r) {
+				t.Fatal("the write did not reach the stopping point")
+			}
+			saved, _ := r.load()
+			if fi, err := os.Stat(saved.GhFile.Scratch); err != nil || int(fi.Size()) >= saved.GhFile.ScratchLen {
+				t.Fatalf("the fixture left no incomplete staging file: %v", err)
+			}
+			if err := r.Restore(); err != nil || e.ghBytes() != "editor: vim\n" {
+				t.Fatalf("restore: %v, config %q", err, e.ghBytes())
+			}
+			if _, err := os.Lstat(saved.GhFile.Scratch); err == nil {
+				t.Error("the incomplete staging file was left behind")
+			}
+		})
+	}
+	t.Run("replacement at the staging name", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		e.gh1("editor: vim\n")
+		var staged string
+		ghInterrupt = func(stage string) {
+			if stage != "before-rename" {
+				return
+			}
+			saved, _ := (&Router{SavedPath: e.saved}).load()
+			staged = saved.GhFile.Scratch
+			same, _ := os.ReadFile(staged)
+			os.Remove(staged)
+			os.WriteFile(staged, same, 0o600) // identical bytes, another file
+		}
+		t.Cleanup(func() { ghInterrupt = func(string) {} })
+		r := &Router{SavedPath: e.saved}
+		if err := r.Enable(Options{Gh: true}, target); err == nil {
+			t.Fatal("a replaced staging file was published")
+		}
+		if e.ghBytes() != "editor: vim\n" {
+			t.Errorf("the config changed: %q", e.ghBytes())
+		}
+		if b, err := os.ReadFile(staged); err != nil || !strings.Contains(string(b), "http_unix_socket") {
+			t.Errorf("the replacement was removed or changed: %v", err)
 		}
 	})
 }
