@@ -2,6 +2,7 @@ package backend
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -362,5 +363,29 @@ func TestSSHDownKeepsAnUnreadableOrMalformedPidRecord(t *testing.T) {
 	s := &SSH{Host: "me@vps", Dir: ".satmux-flight", SSHBin: fakessh}
 	if _, err := s.Down(context.Background(), 0); err != nil {
 		t.Errorf("a missing record is nothing to stop, got %v", err)
+	}
+}
+
+// Intent (review: confirmed acquisition needs a usable process record): when the relay's pid record cannot be
+// written, Up fails, does not claim to have made the relay, and does not leave it running unrecorded.
+func TestSSHUpFailsWhenTheProcessRecordCannotBeWritten(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("FAKE_REMOTE_HOME", home)
+	t.Setenv("FAKE_BREAK_PID", "1")
+	fakessh, _ := filepath.Abs("testdata/fakessh.sh")
+	fakerelay, _ := filepath.Abs("testdata/fakerelay.sh")
+	s := &SSH{Host: "me@vps.example.com", Dir: ".satmux-flight", Binary: fakerelay, Port: freePort(t), SSHBin: fakessh}
+	ep, err := s.Up(context.Background(), "KEYKEYKEY")
+	if err == nil || ep.Created {
+		t.Fatalf("up claimed success without a process record: %+v %v", ep, err)
+	}
+	var be *Error
+	if errors.As(err, &be) && be.Acquired {
+		t.Errorf("the failed start was marked as a confirmed acquisition: %v", err)
+	}
+	time.Sleep(500 * time.Millisecond)
+	if c, derr := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(s.Port)), time.Second); derr == nil {
+		c.Close()
+		t.Error("the relay was left running with no record to stop it by")
 	}
 }

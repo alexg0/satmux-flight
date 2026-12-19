@@ -135,7 +135,10 @@ func (a *App) teardown(ctx context.Context, cfg *config.Config, delay time.Durat
 	}
 	// A Fly session ends through the delayed-delete state even when nothing was recorded; any other backend
 	// with no session has nothing of ours to end.
-	if sess != nil || (!degraded && cfg.Get("backend") == "fly") {
+	if sess != nil && sess.Keep {
+		// A failed start that did not confirm making this node left it for review; no teardown ends it.
+		a.say(cfg, "the node was kept: this tool did not confirm making it. %s", reviewHint(cfg))
+	} else if sess != nil || (!degraded && cfg.Get("backend") == "fly") {
 		be, err := a.buildBackend(cfg)
 		if err != nil {
 			return true, fmt.Errorf("could not end the node (%s): %w", done, err)

@@ -151,7 +151,10 @@ it says so, keeps what it needs, and running `off` again retries. The 30
 minute delay lets you run `up` again without making a new node. If the laptop sleeps through the delete, the next `up`
 or `nodes --delete` removes the old node. If an `up` fails after it confirmed making a node, it deletes that node again before
 exiting; if it cannot, `off` finishes the job. A node `up` only found (a reused Fly app or relay), or one it cannot
-confirm making, is left running with its record: `satmux-flight nodes` shows it and `off` ends it.
+confirm making, is left running, and no `off` or auto-off ends it. What to do depends on the backend: Fly nodes appear
+in `satmux-flight nodes`, and `nodes --delete` ends the ones you confirm (it also releases a create it could not
+confirm, after asking); an ssh relay keeps running on its server until you stop it there; a manual relay is never
+started or stopped by satmux-flight; a plugin node is reviewed with the plugin's own tools.
 
 ## Commands
 

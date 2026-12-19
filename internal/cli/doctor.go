@@ -335,8 +335,11 @@ func (a *App) checkProxies(cfg *config.Config, cs clientState, add adder) {
 	}
 	local, err := route.LocalProxies(proxyPorts(cfg))
 	if err != nil {
-		add(doctor.Warn, "Mac proxies", "could not read the settings", "")
-		return
+		// Unknown is not off: a service that could not be read may still have a proxy on it.
+		add(doctor.Warn, "Mac proxies", "could not read every service's settings, so proxies may be on that are not listed: "+err.Error(), "run `satmux-flight doctor` again")
+		if len(local) == 0 {
+			return
+		}
 	}
 	eligible, eligErr := route.LocalProxiesFor(proxyPorts(cfg), append([]string{}, recordedServices(cfg)...))
 	switch {

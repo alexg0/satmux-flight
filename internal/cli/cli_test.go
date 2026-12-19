@@ -228,8 +228,8 @@ func TestFailedUpEndsTheNodeItConfirmedMaking(t *testing.T) {
 }
 
 // Intent (captain's choice): a failed start never ends a node it did not confirm making: a node the backend
-// merely found, and one whose creation is uncertain because the backend broke its contract, both stay, with
-// the session record so `off` can still end them.
+// merely found, and one whose creation is uncertain because the backend broke its contract, both stay. The
+// session is marked kept, so no later teardown ends them, and off names each backend's own review path.
 func TestFailedUpKeepsNodesItDidNotConfirmMaking(t *testing.T) {
 	for name, body := range map[string]string{
 		"found, not made": `case "$1" in up) cat >/dev/null; echo "ENDPOINT 127.0.0.1 1 flaky-1";; esac`,
@@ -247,14 +247,22 @@ func TestFailedUpKeepsNodesItDidNotConfirmMaking(t *testing.T) {
 			if strings.Contains(string(b), "down") {
 				t.Errorf("a node this attempt did not confirm making was ended:\n%s", b)
 			}
-			if readSession(stateDir(home)) == nil {
-				t.Error("session record dropped, so off could no longer find the node")
+			if sess := readSession(stateDir(home)); sess == nil || !sess.Keep {
+				t.Fatalf("the failed start must record that the node is kept for review: %+v", sess)
 			}
-			if code, _, errOut := run("off", "0"); code != 0 {
+			// Later teardown (auto-off runs the same code) restores settings but never ends a kept node.
+			code, out, errOut := run("off", "0")
+			if code != 0 {
 				t.Fatalf("off after the failed start: %d\n%s", code, errOut)
 			}
-			if b, _ := os.ReadFile(calls); !strings.Contains(string(b), "down 0s") {
-				t.Errorf("off did not end the kept node:\n%s", b)
+			if b, _ := os.ReadFile(calls); strings.Contains(string(b), "down") {
+				t.Errorf("teardown ended a node the failed start did not confirm making:\n%s", b)
+			}
+			if !strings.Contains(out+errOut, "kept") || !strings.Contains(out+errOut, "satmux-flight-backend-flaky down 0s") {
+				t.Errorf("no per-backend review path was given:\n%s%s", out, errOut)
+			}
+			if readSession(stateDir(home)) != nil {
+				t.Error("session record left after the kept node was handed over")
 			}
 		})
 	}
@@ -1195,6 +1203,38 @@ func TestOffKeepsRecoveryRecordWhenAServiceCannotBeRead(t *testing.T) {
 	}
 }
 
+// Intent (review: diagnostics must tell unknown from off): when one proxy setting of a service cannot be read,
+// doctor and status say so instead of reporting all proxies off or omitting the warning, and still list the
+// matches they could read.
+func TestDiagnosticsReportUnreadableProxySettings(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("system proxies are macOS only")
+	}
+	setup(t)
+	ns := t.TempDir()
+	real, _ := filepath.Abs("../route/testdata/bin/networksetup")
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "networksetup"), []byte("#!/bin/sh\ncase \"$1\" in -getsocksfirewallproxy) exit 1;; esac\nexec '"+real+"' \"$@\"\n"), 0o700)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FAKE_NS", ns)
+	os.WriteFile(filepath.Join(ns, "services"), []byte("Wi-Fi\nEthernet\n"), 0o600)
+	os.WriteFile(filepath.Join(ns, "Wi_Fi.web"), []byte("Yes|127.0.0.1|8118\n"), 0o600)
+
+	_, out, errOut := run("doctor", "--offline")
+	all := out + errOut
+	if strings.Contains(all, "off on all services") || !strings.Contains(all, "could not read every service") {
+		t.Errorf("doctor reported unreadable settings as off:\n%s", all)
+	}
+	_, out, errOut = run("status")
+	if all = out + errOut; !strings.Contains(all, "could not read every service") {
+		t.Errorf("status omitted the warning:\n%s", all)
+	}
+	_, out, _ = run("status", "--json")
+	if !strings.Contains(out, "local_proxy_error") {
+		t.Errorf("status --json omitted the read error:\n%s", out)
+	}
+}
+
 // Intent (review: process identity): a ps that succeeds but prints nothing tells nothing about a live process,
 // so both stop paths (record with and without a start time) keep the record and signal nothing.
 func TestEmptyCommandLineReadIsUnknownForBothStopPaths(t *testing.T) {
@@ -1222,6 +1262,30 @@ func TestEmptyCommandLineReadIsUnknownForBothStopPaths(t *testing.T) {
 		}
 		if _, err := os.Stat(child); err != nil {
 			t.Errorf("%s: the record was forgotten", name)
+		}
+	}
+}
+
+// Intent (review: guidance must name what exists): only Fly nodes are listed by `nodes`, a manual relay is not
+// managed, and an ssh relay is stopped on its host, so each kept-node message points at its own path.
+func TestReviewHintNamesEachBackendsOwnPath(t *testing.T) {
+	setup(t)
+	for backendName, want := range map[string]string{
+		"fly":    "nodes --delete",
+		"manual": "never started or stopped",
+		"ssh":    "keeps running on me@vps",
+		"other":  "satmux-flight-backend-other down 0s",
+	} {
+		if backendName == "ssh" {
+			run("config", "set", "ssh.host", "me@vps")
+		}
+		run("config", "set", "backend", backendName)
+		cfg, err := testApp().load(nil)
+		if err != nil {
+			t.Fatal(backendName, err)
+		}
+		if got := reviewHint(cfg); !strings.Contains(got, want) || strings.Contains(got, "`satmux-flight off` ends") {
+			t.Errorf("%s: %q lacks %q", backendName, got, want)
 		}
 	}
 }

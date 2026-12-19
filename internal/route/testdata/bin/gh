@@ -2,6 +2,7 @@
 # Stand-in for gh config get/set of http_unix_socket. Like gh it keeps the setting in $GH_CONFIG_DIR/config.yml,
 # answers an unset key with nothing, writes a default file when none exists, and writes an emptied key as a bare
 # "http_unix_socket:" line.
+[ -n "$GH_CONFIG_DIR" ] || { echo "stand-in gh: GH_CONFIG_DIR must name a scratch directory" >&2; exit 2; }
 f="$GH_CONFIG_DIR/config.yml"
 case "$1 $2" in
   "config get")

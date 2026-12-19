@@ -197,7 +197,8 @@ func (s *SSH) up(ctx context.Context, key string, started *bool) (Endpoint, erro
 		}
 		start := fmt.Sprintf("cd %s && { SATMUX_FLIGHT_KEY=\"$(cat key)\" nohup \"$(pwd -P)/relay\" relay --listen :%s </dev/null >relay.log 2>&1 & p=$!; st=$(%s); "+
 			"if [ -z \"$st\" ]; then kill \"$p\" 2>/dev/null; echo 'cannot read the relay start time' >&2; exit 1; fi; "+
-			"{ echo $p; echo \"$st\"; } > pid; echo %s > version; }",
+			"{ echo $p; echo \"$st\"; } > pid && [ -s pid ] || { kill \"$p\" 2>/dev/null; echo 'cannot record the relay process' >&2; exit 1; }; "+
+			"echo %s > version || { kill \"$p\" 2>/dev/null; rm -f pid; echo 'cannot record the relay version' >&2; exit 1; }; }",
 			d, port, lstart, want)
 		if _, err := s.run(ctx, nil, start); err != nil {
 			return Endpoint{}, err

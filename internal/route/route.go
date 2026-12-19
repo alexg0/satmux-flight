@@ -159,6 +159,9 @@ type ghFile struct {
 	Existed bool   `json:"existed"`
 	Mode    uint32 `json:"mode,omitempty"`
 	Bytes   []byte `json:"bytes,omitempty"`
+	// KeyLine is the http_unix_socket line exactly as it was ("" when the key was absent), so an edited file can
+	// still get that one line back, or lose it, without touching the rest.
+	KeyLine string `json:"key_line,omitempty"`
 	PostSum string `json:"post_sum,omitempty"`
 }
 
@@ -176,22 +179,37 @@ func ghConfigPath() (string, error) {
 	return filepath.Join(h, ".config", "gh", "config.yml"), nil
 }
 
-// ghKeyLine finds gh's top-level http_unix_socket entry in config.yml text and returns its value.
-func ghKeyLine(text string) (value string, present bool, err error) {
-	n := 0
-	for _, l := range strings.Split(text, "\n") {
-		if rest, ok := strings.CutPrefix(l, "http_unix_socket:"); ok {
-			n++
-			value = strings.TrimSpace(rest)
-			if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') && value[len(value)-1] == value[0] {
-				value = value[1 : len(value)-1]
-			}
+// ghKeyLines returns the indexes of gh's top-level http_unix_socket lines in config.yml text.
+func ghKeyLines(lines []string) []int {
+	var idx []int
+	for i, l := range lines {
+		if strings.HasPrefix(l, "http_unix_socket:") {
+			idx = append(idx, i)
 		}
 	}
-	if n > 1 {
-		return "", false, errors.New("http_unix_socket appears more than once in gh's config file")
+	return idx
+}
+
+// ghValue is the value a key line holds, without quotes.
+func ghValue(line string) string {
+	v := strings.TrimSpace(strings.TrimPrefix(line, "http_unix_socket:"))
+	if len(v) >= 2 && (v[0] == '"' || v[0] == '\'') && v[len(v)-1] == v[0] {
+		v = v[1 : len(v)-1]
 	}
-	return value, n == 1, nil
+	return v
+}
+
+// runGh runs gh against one named config directory, so the file that was saved is the file that is changed
+// whatever the environment says later.
+func runGh(dir string, args ...string) (string, error) {
+	cmd := exec.Command("gh", args...)
+	cmd.Env = append(os.Environ(), "GH_CONFIG_DIR="+dir)
+	var o, e bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &o, &e
+	if err := cmd.Run(); err != nil {
+		return o.String(), fmt.Errorf("gh %s: %s: %w", strings.Join(args, " "), strings.TrimSpace(e.String()), err)
+	}
+	return o.String(), nil
 }
 
 // ghGet reads gh's http_unix_socket together with whether the key exists, and keeps the file for restoring it.
@@ -208,24 +226,31 @@ func ghGet() (Value, *ghFile, error) {
 	var text string
 	if b, rerr := os.ReadFile(path); rerr == nil {
 		f.Existed, f.Bytes, text = true, b, string(b)
-		if fi, serr := os.Stat(path); serr == nil {
-			f.Mode = uint32(fi.Mode().Perm())
+		fi, serr := os.Stat(path)
+		if serr != nil {
+			return refuse("config file metadata unreadable", serr)
 		}
+		f.Mode = uint32(fi.Mode().Perm())
 	} else if !errors.Is(rerr, os.ErrNotExist) {
 		return refuse("config file unreadable", rerr)
 	}
-	raw, present, err := ghKeyLine(text)
-	if err != nil {
-		return refuse("config file ambiguous", err)
+	lines := strings.Split(text, "\n")
+	idx := ghKeyLines(lines)
+	if len(idx) > 1 {
+		return refuse("config file ambiguous", errors.New("http_unix_socket appears more than once in gh's config file"))
 	}
-	out, err := run("gh", "config", "get", "http_unix_socket")
+	raw := ""
+	if len(idx) == 1 {
+		f.KeyLine, raw = lines[idx[0]], ghValue(lines[idx[0]])
+	}
+	out, err := runGh(filepath.Dir(path), "config", "get", "http_unix_socket")
 	if err != nil {
 		return refuse("gh could not read it", err)
 	}
 	if strings.TrimSpace(out) != raw {
 		return refuse("gh and its config file disagree", fmt.Errorf("gh reports %q, file holds %q", strings.TrimSpace(out), raw))
 	}
-	return Value{Set: present, Value: raw}, f, nil
+	return Value{Set: len(idx) == 1, Value: raw}, f, nil
 }
 
 func fileSum(b []byte) string {
@@ -330,7 +355,9 @@ func (r *Router) Enable(o Options, t Target) error {
 		}
 	}
 	if saved.Gh != nil && t.GhSocket != "" {
-		if _, err := run("gh", "config", "set", "http_unix_socket", t.GhSocket); err != nil {
+		if saved.GhFile == nil {
+			errs = append(errs, errors.New("gh's saved config file record is missing; its setting was not changed"))
+		} else if _, err := runGh(filepath.Dir(saved.GhFile.Path), "config", "set", "http_unix_socket", t.GhSocket); err != nil {
 			errs = append(errs, err)
 		} else if err := r.markGhWritten(saved); err != nil {
 			errs = append(errs, err)
@@ -389,33 +416,68 @@ func (r *Router) markGhWritten(saved *Saved) error {
 	return r.store(saved)
 }
 
-// restoreGh puts gh's config file back byte for byte (or removes the file gh created) when nothing else has
-// changed it since routing wrote it, and treats a file already in its original state as done, so a retry after
-// a later failed step does not write the key again. If someone else edited the file during the session, only
-// the one key goes back through gh, with its original value; a key that was absent is then left empty, which gh
-// reads as unset, because rewriting the whole file would discard their edit.
+// restoreGh puts gh's setting back in the config file that was saved, never in whatever file the environment
+// names now. When nothing has changed that file since routing wrote it, the original bytes (or the absence of
+// the file) come back exactly. When something has, or when the write's outcome is unknown because the record of
+// it was never made, only the one http_unix_socket line is put back or removed and everything else stays, so an
+// originally absent key is absent again rather than empty. A state that cannot be resolved this way is an error,
+// which keeps the saved record for a retry.
 func (r *Router) restoreGh(saved *Saved) error {
 	f := saved.GhFile
-	if f != nil && f.PostSum != "" {
-		cur, err := os.ReadFile(f.Path)
-		switch {
-		case err != nil && errors.Is(err, os.ErrNotExist) && !f.Existed:
-			return nil
-		case err == nil && f.Existed && bytes.Equal(cur, f.Bytes):
-			return nil
-		case err == nil && fileSum(cur) == f.PostSum:
-			if !f.Existed {
-				return os.Remove(f.Path)
-			}
-			if err := os.WriteFile(f.Path, f.Bytes, os.FileMode(f.Mode)); err != nil {
-				return err
-			}
-			return os.Chmod(f.Path, os.FileMode(f.Mode)) // WriteFile keeps whatever mode gh gave the rewritten file
-		}
-		r.logf("gh's config file changed during the session; only http_unix_socket was put back")
+	if f == nil || f.Path == "" {
+		return errors.New("gh's saved config file record is missing, so its setting cannot be restored exactly")
 	}
-	_, err := run("gh", "config", "set", "http_unix_socket", saved.Gh.Value)
-	return err
+	cur, err := os.ReadFile(f.Path)
+	missing := errors.Is(err, os.ErrNotExist)
+	if err != nil && !missing {
+		return fmt.Errorf("cannot read gh's config file %s: %w", f.Path, err)
+	}
+	switch {
+	case missing && !f.Existed, !missing && f.Existed && bytes.Equal(cur, f.Bytes):
+		return nil // already as it was, or the write never happened
+	case missing && f.Existed:
+		return writeGhFile(f)
+	case f.PostSum != "" && fileSum(cur) == f.PostSum:
+		if !f.Existed {
+			return os.Remove(f.Path)
+		}
+		return writeGhFile(f)
+	}
+	r.logf("gh's config file changed during the session; only its http_unix_socket line was put back")
+	lines := strings.Split(string(cur), "\n")
+	idx := ghKeyLines(lines)
+	if len(idx) > 1 {
+		return errors.New("gh's config file now holds http_unix_socket more than once, so it cannot be restored exactly; fix it by hand and run `satmux-flight off` again")
+	}
+	switch {
+	case f.KeyLine == "" && len(idx) == 1:
+		lines = append(lines[:idx[0]], lines[idx[0]+1:]...)
+	case f.KeyLine != "" && len(idx) == 1:
+		lines[idx[0]] = f.KeyLine
+	case f.KeyLine != "":
+		if n := len(lines); n > 0 && lines[n-1] == "" {
+			lines = append(lines[:n-1], f.KeyLine, "")
+		} else {
+			lines = append(lines, f.KeyLine)
+		}
+	default:
+		return nil
+	}
+	if err := os.WriteFile(f.Path, []byte(strings.Join(lines, "\n")), 0o600); err != nil { // an existing file keeps its mode
+		return err
+	}
+	if f.Existed {
+		return os.Chmod(f.Path, os.FileMode(f.Mode))
+	}
+	return nil
+}
+
+// writeGhFile puts the original bytes and mode back; WriteFile alone keeps the mode gh gave the rewritten file.
+func writeGhFile(f *ghFile) error {
+	if err := os.WriteFile(f.Path, f.Bytes, os.FileMode(f.Mode)); err != nil {
+		return err
+	}
+	return os.Chmod(f.Path, os.FileMode(f.Mode))
 }
 
 func haveTool(n string) bool { _, err := exec.LookPath(n); return err == nil }
@@ -509,7 +571,7 @@ func eligible(service string, only []string) (bool, error) {
 	return !auth, nil
 }
 
-// LocalProxiesFor (its error lists services it could not check) is LocalProxies limited, when only is not nil, to the settings recovery could switch off
+// LocalProxiesFor (its error lists services it could not read or check, beside the matches it did find) is LocalProxies limited, when only is not nil, to the settings recovery could switch off
 // (see eligible), so a diagnostic never offers cleanup of what cleanup would leave alone.
 func LocalProxiesFor(ports []int, only []string) ([]string, error) {
 	svcs, err := Services()
@@ -529,6 +591,7 @@ func LocalProxiesFor(ports []int, only []string) ([]string, error) {
 		}
 		snap, err := sysproxy.Snapshot(s)
 		if err != nil {
+			errs = append(errs, fmt.Errorf("cannot read the proxy settings of %s: %w", s, err))
 			continue
 		}
 		for _, p := range []struct {

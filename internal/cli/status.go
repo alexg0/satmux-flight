@@ -25,6 +25,7 @@ type statusOut struct {
 	ClientUnverified string         `json:"client_unverified,omitempty"`
 	RoutingOn        bool           `json:"routing_on"`
 	LocalProxy       []string       `json:"local_proxies,omitempty"`
+	LocalProxyError  string         `json:"local_proxy_error,omitempty"` // some service's settings could not be read, so "none" is unknown
 	AutoOff          string         `json:"auto_off,omitempty"`
 }
 
@@ -55,7 +56,11 @@ func (s *StatusCmd) Run(a *App) error {
 		}
 	}
 	o.RoutingOn = router(cfg, a).Active()
-	o.LocalProxy, _ = route.LocalProxies(proxyPorts(cfg))
+	var lerr error
+	o.LocalProxy, lerr = route.LocalProxies(proxyPorts(cfg))
+	if lerr != nil {
+		o.LocalProxyError = lerr.Error()
+	}
 	if dl := readInt(stPath(cfg, "deadline")); dl > 0 {
 		left := time.Until(time.Unix(dl, 0))
 		o.AutoOff = fmt.Sprintf("%s (%s left)", time.Unix(dl, 0).Format("2006-01-02 15:04 MST"), left.Round(time.Second))
@@ -99,6 +104,9 @@ func (s *StatusCmd) Run(a *App) error {
 		state = "ON (settings saved; `satmux-flight off` restores them)"
 	}
 	fmt.Fprintf(w, "routing:  %s\n", state)
+	if o.LocalProxyError != "" {
+		fmt.Fprintf(w, "warning:  could not read every service's proxy settings, so proxies may be on that are not listed: %s\n", o.LocalProxyError)
+	}
 	if len(o.LocalProxy) > 0 && o.Client == nil {
 		eligible, eligErr := route.LocalProxiesFor(proxyPorts(cfg), append([]string{}, recordedServices(cfg)...))
 		if eligErr != nil && len(eligible) == 0 {

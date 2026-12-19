@@ -531,3 +531,73 @@ func TestEnableRefusesWhenGhAndItsFileDisagree(t *testing.T) {
 		t.Errorf("a refused enable changed something: %q active=%v", e.ghBytes(), r.Active())
 	}
 }
+
+// Intent (review: exact restoration after edits): an originally absent key is absent again after the user
+// edits gh's config during the session and even after GH_CONFIG_DIR points elsewhere; the saved file is the one
+// restored, the other directory is untouched, and the edit stays.
+func TestGhAbsentKeyStaysAbsentAfterAnEditAndAChangedConfigDir(t *testing.T) {
+	e := newEnv(t)
+	e.services("Wi-Fi")
+	e.gh1("editor: vim\n")
+	r := &Router{SavedPath: e.saved}
+	if err := r.Enable(Options{Gh: true}, target); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(e.gh, append([]byte(e.ghBytes()), []byte("pager: less\n")...), 0o640)
+	other := t.TempDir()
+	t.Setenv("GH_CONFIG_DIR", other)
+	if err := r.Restore(); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := e.ghBytes(), "editor: vim\npager: less\n"; got != want {
+		t.Errorf("got %q want %q", got, want)
+	}
+	if fi, _ := os.Stat(e.gh); fi == nil || fi.Mode().Perm() != 0o640 {
+		t.Errorf("mode not kept: %v", fi)
+	}
+	if ents, _ := os.ReadDir(other); len(ents) != 0 {
+		t.Errorf("restore wrote into the environment's config directory: %v", ents)
+	}
+}
+
+// Intent (review: interrupted write): if the process dies after gh wrote the socket but before the record of
+// the written file was made, restore still removes just that key from the saved file; and if gh's write failed
+// without any effect, restore creates nothing.
+func TestGhRestoreAfterAnInterruptedOrFailedWrite(t *testing.T) {
+	e := newEnv(t)
+	e.services("Wi-Fi")
+	e.gh1("editor: vim\n")
+	r := &Router{SavedPath: e.saved}
+	if err := r.Enable(Options{Gh: true}, target); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := r.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved.GhFile.PostSum = "" // the record of the written file was never made
+	if err := r.store(saved); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Restore(); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.ghBytes(); got != "editor: vim\n" {
+		t.Errorf("interrupted write not undone: %q", got)
+	}
+
+	// A write that failed without effect, with no config file at all.
+	os.Remove(e.gh)
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "gh"), []byte("#!/bin/sh\n[ \"$2\" = set ] && exit 1\nexit 0\n"), 0o700)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := r.Enable(Options{Gh: true}, target); err == nil {
+		t.Fatal("a failing gh write was reported as done")
+	}
+	if err := r.Restore(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(e.gh); !os.IsNotExist(err) {
+		t.Errorf("restore created a config file after a write that changed nothing: %v", err)
+	}
+}

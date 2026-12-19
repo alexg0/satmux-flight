@@ -139,6 +139,9 @@ type session struct {
 	Routed bool              `json:"routed"` // `up` changed this Mac's settings and has not yet restored them
 	// Services are the network services whose system proxy this session changed, the only ones recovery may clear.
 	Services []string `json:"services,omitempty"`
+	// Keep marks a failed start that did not confirm making its node: no teardown, timed or manual, may end the
+	// node through the backend, because it may be one that was found or whose creation is uncertain.
+	Keep bool `json:"keep,omitempty"`
 }
 
 // pinKeys are the settings that decide which node a session lives on and how its client listens.
