@@ -239,6 +239,18 @@ func (r *RelayCmd) Run(a *App) error {
 	return engine.RunRelay(ctx, r.Listen, k, r.Quality, logger())
 }
 
+// reapLocked runs one reaper pass under the state lock, the lock up holds while it records a hold and then
+// reaches Fly. The hold is read and the delete issued without a hold being written in between: a hold written
+// first is seen, and one written after waits for the delete to finish and then finds the app gone.
+func reapLocked(cfg *config.Config, f *fly.Fly) (bool, error) {
+	unlock, err := lockState(cfg)
+	if err != nil {
+		return true, err
+	}
+	defer unlock()
+	return f.Reap(context.Background())
+}
+
 // ReapCmd deletes a node whose delayed delete has come due, retrying until it is gone.
 type ReapCmd struct{}
 
@@ -261,7 +273,7 @@ func (ReapCmd) Run(a *App) error {
 	}
 	defer os.Remove(stPath(cfg, "reaper.pid"))
 	for {
-		pending, err := f.Reap(context.Background())
+		pending, err := reapLocked(cfg, f)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			a.say(cfg, "delete failed, retrying in a minute: %v", err)
 		}

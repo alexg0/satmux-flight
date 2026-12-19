@@ -12,16 +12,19 @@ import (
 	"time"
 )
 
-// stopFixtureRelay ends the stand-in relay this test started, found by the port the test chose and the stand-in's
-// own command line, never by the product's pid record, which is what the test may find missing.
-func stopFixtureRelay(t *testing.T, port int, relay string) {
+// stopFixtureRelay ends the stand-in relay this test started. The relay wrote its own pid to a file the test owns
+// (not the product's record, which is what the test may find missing), and the pid is signalled only while its
+// command line is still the stand-in's on this test's port, so a recycled pid is never touched. It needs no lsof.
+func stopFixtureRelay(t *testing.T, ownPID string, port int) {
 	t.Helper()
-	out, _ := exec.Command("lsof", "-nP", "-t", "-iTCP:"+strconv.Itoa(port), "-sTCP:LISTEN").Output()
-	for _, pid := range strings.Fields(string(out)) {
-		args, _ := exec.Command("ps", "-p", pid, "-o", "args=").Output()
-		if strings.Contains(string(args), relay) && strings.Contains(string(args), "--listen :"+strconv.Itoa(port)) {
-			_ = exec.Command("kill", "-9", pid).Run()
-		}
+	b, err := os.ReadFile(ownPID)
+	if err != nil {
+		return // the relay never started
+	}
+	pid := strings.TrimSpace(string(b))
+	args, _ := exec.Command("ps", "-p", pid, "-o", "args=").Output()
+	if strings.Contains(string(args), "--listen :"+strconv.Itoa(port)) && strings.Contains(string(args), "relay") {
+		_ = exec.Command("kill", "-9", pid).Run()
 	}
 }
 
@@ -48,7 +51,9 @@ func TestSSHUpKeepsTheProcessRecordUntilTheRelayHasExited(t *testing.T) {
 			fakessh, _ := filepath.Abs("testdata/fakessh.sh")
 			fakerelay, _ := filepath.Abs("testdata/fakerelay.sh")
 			s := &SSH{Host: "me@vps.example.com", Dir: ".satmux-flight", Binary: fakerelay, Port: freePort(t), SSHBin: fakessh}
-			t.Cleanup(func() { stopFixtureRelay(t, s.Port, "/.satmux-flight/relay") })
+			ownPID := filepath.Join(t.TempDir(), "relay-own-pid")
+			t.Setenv("FAKE_RELAY_OWN_PID", ownPID)
+			t.Cleanup(func() { stopFixtureRelay(t, ownPID, s.Port) })
 			if _, err := s.Up(context.Background(), "KEYKEYKEY"); err == nil {
 				t.Fatal("up succeeded without recording the relay version")
 			}

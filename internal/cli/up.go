@@ -246,17 +246,26 @@ func (u *UpCmd) Run(a *App) error {
 	st, _ := fetchStatus(cfg)
 	routedNow := false
 	var services []string
+	// What the session reports as done is said only after its record is written, so a failed write is never
+	// preceded by a claim that the Mac is routed.
+	announce := func() {}
 	switch {
 	case working && old.Routed:
 		// The existing routing points at this same client and relay (the settings were compared before the
 		// renewal), so it stays exactly as it is.
-		a.say(cfg, "renewed; this Mac keeps going through the relay (%d/%d carriers)", st.CarriersUp, len(st.Carriers))
+		announce = func() {
+			a.say(cfg, "renewed; this Mac keeps going through the relay (%d/%d carriers)", st.CarriersUp, len(st.Carriers))
+		}
 		routedNow, services = true, old.Services
 	case u.Env || runtime.GOOS != "darwin":
-		a.say(cfg, "client up (%d/%d carriers). Export lines on stdout; satmux-flight off stops it.", st.CarriersUp, len(st.Carriers))
-		printEnv(a, cfg)
+		announce = func() {
+			a.say(cfg, "client up (%d/%d carriers). Export lines on stdout; satmux-flight off stops it.", st.CarriersUp, len(st.Carriers))
+			printEnv(a, cfg)
+		}
 	case u.NoRoute:
-		a.say(cfg, "client up (%d/%d carriers); this Mac's settings were left unchanged", st.CarriersUp, len(st.Carriers))
+		announce = func() {
+			a.say(cfg, "client up (%d/%d carriers); this Mac's settings were left unchanged", st.CarriersUp, len(st.Carriers))
+		}
 	default:
 		opts := route.Options{
 			System: cfg.Bool("route.system"), Git: cfg.Bool("route.git"), Gh: cfg.Bool("route.gh"), Launchd: cfg.Bool("route.launchd"),
@@ -280,17 +289,45 @@ func (u *UpCmd) Run(a *App) error {
 		if opts.System {
 			services = router(cfg, a).SavedServices()
 		}
-		a.say(cfg, "satmux ON: this Mac now goes through the relay (%d/%d carriers)", st.CarriersUp, len(st.Carriers))
+		announce = func() {
+			a.say(cfg, "satmux ON: this Mac now goes through the relay (%d/%d carriers)", st.CarriersUp, len(st.Carriers))
+		}
 	}
 	// Routed is recorded only now that the settings are really changed, so recovery never takes a proxy that
 	// this session did not install.
-	// The start succeeded: the hold is lifted and the session's settings are recorded. If that cannot be written
-	// the hold stays, and nothing claims otherwise.
-	if err := writeSession(cfg.Paths.State, &session{Pins: pins, Addr: addr, ID: ep.ID, Routed: routedNow, Services: services}); err != nil {
-		return backend.Errf(backend.ExitBackend, "run `satmux-flight off` to undo it",
-			"the relay is up but its session could not be recorded (%v), so the node stays held and this Mac's routing is not recorded", err)
+	if err := a.recordStart(cfg, working, &session{Pins: pins, Addr: addr, ID: ep.ID, Routed: routedNow, Services: services}, announce, rollback); err != nil {
+		return err
 	}
 	a.say(cfg, "auto-off at %s (%s from now); stop early: satmux-flight off", deadline.Format("2006-01-02 15:04 MST"), dur.Round(time.Second))
+	return nil
+}
+
+// recordStart writes the session of a start that succeeded, which lifts the hold, and only then announces it.
+// A renewal already has a working record, which stands if it cannot be refreshed. A new session whose record
+// cannot be written is undone like any failed start, so nothing stays routed or armed under a record that does
+// not say so: the settings go back first, then the node is ended only if this attempt confirmed making it and
+// kept for review otherwise.
+func (a *App) recordStart(cfg *config.Config, working bool, s *session, announce func(), rollback func(error) error) error {
+	if err := writeSession(cfg.Paths.State, s); err != nil {
+		if working {
+			a.say(cfg, "the session record could not be refreshed (%v); the earlier record stands", err)
+		} else {
+			cause := backend.Errf(backend.ExitBackend, "run `satmux-flight off` if anything above says it could not undo the start",
+				"the relay is up but its session could not be recorded (%v), so the start is being undone", err)
+			if s.Routed {
+				if rerr := router(cfg, a).Restore(); rerr != nil {
+					a.say(cfg, "could not restore this Mac's settings (%v); run `satmux-flight off`", rerr)
+					return cause
+				}
+			}
+			if serr := stopDaemon(cfg); serr != nil {
+				a.say(cfg, "could not stop the client (%v); run `satmux-flight off`", serr)
+				return cause
+			}
+			return rollback(cause)
+		}
+	}
+	announce()
 	return nil
 }
 

@@ -103,6 +103,16 @@ func (a *App) teardown(ctx context.Context, cfg *config.Config, delay time.Durat
 		return true, backend.Errf(backend.ExitBackend, "the client was left running so the Mac keeps working; fix the error and run off again",
 			"could not restore this Mac's settings: %v", err)
 	}
+	if sessErr != nil {
+		// The ports and process records this session pinned are unknown, so settings that fall back to the
+		// defaults could not tell this session's client from another; its records are kept as they are.
+		restored := "this Mac's settings were not changed"
+		if hadSaved {
+			restored = "this Mac's settings were restored"
+		}
+		return true, backend.Errf(backend.ExitBackend, "fix or remove "+sessionPath(cfg.Paths.State)+" and run `satmux-flight off` again",
+			"%s; %s. The client, its process records and the node were left alone", sessErr, restored)
+	}
 	if err := stopClient(cfg); err != nil {
 		return true, backend.Errf(backend.ExitBackend, "run `satmux-flight off` again", "could not stop the client: %v", err)
 	}
@@ -140,11 +150,6 @@ func (a *App) teardown(ctx context.Context, cfg *config.Config, delay time.Durat
 	}
 	// A Fly session ends through the delayed-delete state even when nothing was recorded; any other backend
 	// with no session has nothing of ours to end.
-	if sessErr != nil {
-		// What was started is unknown, so the backend is never asked to end anything; the record stays to be fixed.
-		return true, backend.Errf(backend.ExitBackend, "fix or remove "+sessionPath(cfg.Paths.State)+" and run `satmux-flight off` again",
-			"%s; %s. The node was left alone", sessErr, done)
-	}
 	if sess != nil && sess.Keep {
 		// A failed start that did not confirm making this node left it for review; no teardown ends it.
 		a.say(cfg, "the node was kept: this tool did not confirm making it. %s", a.reviewHint(cfg))
@@ -176,8 +181,11 @@ func (a *App) release(cfg *config.Config) error {
 		return err
 	}
 	defer unlock()
-	sess := readSession(cfg.Paths.State)
+	sess, serr := readSessionStrict(cfg.Paths.State)
 	switch {
+	case serr != nil:
+		return backend.Errf(backend.ExitBackend, "fix or remove "+sessionPath(cfg.Paths.State)+" first",
+			"%v; nothing was released, so whether a node is held is unknown", serr)
 	case sess == nil || !sess.Keep:
 		a.say(cfg, "no node is being held")
 		return nil

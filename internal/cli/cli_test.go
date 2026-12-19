@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/alexg0/satmux-flight/internal/backend"
 	"github.com/alexg0/satmux-flight/internal/client"
 	"github.com/alexg0/satmux-flight/internal/config"
 	"github.com/alexg0/satmux-flight/internal/doctor"
@@ -22,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -957,6 +959,40 @@ func TestOffWithAnUnreadableSessionRecordLeavesTheFlyAppAlone(t *testing.T) {
 	if code, _, _ := run("up", "1h"); code != 2 {
 		t.Errorf("up started over an unreadable record: exit %d", code)
 	}
+	if code, out, errOut := run("off", "--release"); code == 0 || strings.Contains(out+errOut, "no node is being held") {
+		t.Errorf("release said nothing is held although the record cannot be read: exit %d\n%s%s", code, out, errOut)
+	}
+}
+
+// Intent (review: unknown ownership keeps records): with a session record that cannot be read, the pins that
+// say which ports and process records belong to the session are unknown, so off with default settings leaves
+// the client records in place and signals nothing.
+func TestOffWithAnUnreadableSessionRecordKeepsTheClientRecords(t *testing.T) {
+	home := setup(t)
+	st := stateDir(home)
+	os.MkdirAll(st, 0o700)
+	cmd := exec.Command("sleep", "60")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	for _, f := range []string{"client.pid", "client.child"} {
+		if err := writePIDFile(filepath.Join(st, f), cmd.Process.Pid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	os.WriteFile(filepath.Join(st, "session.json"), []byte("{not json"), 0o600)
+	if code, _, errOut := run("off"); code == 0 || !strings.Contains(errOut, "left alone") {
+		t.Errorf("exit %d\n%s", code, errOut)
+	}
+	for _, f := range []string{"client.pid", "client.child", "session.json"} {
+		if _, err := os.Stat(filepath.Join(st, f)); err != nil {
+			t.Errorf("%s was removed: %v", f, err)
+		}
+	}
+	if err := cmd.Process.Signal(syscall.Signal(0)); err != nil {
+		t.Errorf("the process was signalled: %v", err)
+	}
 }
 
 // Intent (review: a hold covers delayed deletes): a delete scheduled by an earlier off that has come due is not
@@ -975,6 +1011,37 @@ func TestReaperLeavesAHeldAppWhoseScheduledDeleteCameDue(t *testing.T) {
 	os.Remove(filepath.Join(st, "session.json"))
 	if code, _, errOut := run("_reap"); code != 0 || !destroyed(fake) {
 		t.Fatalf("without a hold the due delete must run: exit %d destroyed=%v\n%s", code, destroyed(fake), errOut)
+	}
+}
+
+// Intent (review: hold racing a due delete): while up holds the state lock to record a hold, a due reaper does
+// not read the hold and delete; it waits, and once the hold is on record it leaves the app alone.
+func TestReaperWaitsForAHoldBeingRecordedAndThenLeavesTheApp(t *testing.T) {
+	home, fake, app := heldFlyApp(t)
+	st := stateDir(home)
+	os.WriteFile(filepath.Join(st, "fly", "destroy-at"), []byte("1 "+app+"\n"), 0o600)
+	lk, err := os.OpenFile(filepath.Join(st, "lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lk.Close()
+	if err := syscall.Flock(int(lk.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan int)
+	go func() { code, _, _ := run("_reap"); done <- code }()
+	select {
+	case <-done:
+		t.Fatal("the reaper ran while up held the state lock")
+	case <-time.After(700 * time.Millisecond):
+	}
+	if destroyed(fake) {
+		t.Fatal("the app was deleted while the hold was being recorded")
+	}
+	writeSession(st, &session{Pins: map[string]string{"backend": "fly"}, Keep: true})
+	syscall.Flock(int(lk.Fd()), syscall.LOCK_UN)
+	if code := <-done; code != 0 || destroyed(fake) {
+		t.Fatalf("reaper exit %d; destroyed=%v after the hold landed", code, destroyed(fake))
 	}
 }
 
@@ -1522,4 +1589,51 @@ func TestReviewHintNamesAVerifiedCurrentFlyApp(t *testing.T) {
 	if got := testApp().reviewHint(cfg); !strings.Contains(got, "fly apps destroy "+app) || strings.Contains(got, "nodes --delete` ends") {
 		t.Errorf("verified current app hint: %q", got)
 	}
+}
+
+// Intent (review: final session write): when the record of a successful start cannot be written, the start is
+// undone through the failed-start rollback and nothing is announced as on; when it can, the announcement follows
+// the write; and a renewal keeps its earlier record and still announces.
+func TestRecordStartAnnouncesOnlyAfterTheSessionIsWritten(t *testing.T) {
+	cfgFor := func(t *testing.T) *config.Config {
+		home := setup(t)
+		os.MkdirAll(stateDir(home), 0o700)
+		cfg, err := (&App{Globals: &Globals{}}).loadForCleanup(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	a := &App{Globals: &Globals{}, Err: new(bytes.Buffer), Out: new(bytes.Buffer)}
+	blockWrite := func(cfg *config.Config) { os.MkdirAll(sessionPath(cfg.Paths.State)+".tmp", 0o700) }
+	sess := &session{Pins: map[string]string{"backend": "manual"}, Addr: "127.0.0.1:1", ID: "n"}
+	t.Run("new session, write fails", func(t *testing.T) {
+		cfg := cfgFor(t)
+		blockWrite(cfg)
+		announced, rolled := false, false
+		err := a.recordStart(cfg, false, sess, func() { announced = true }, func(c error) error { rolled = true; return c })
+		if err == nil || announced || !rolled {
+			t.Errorf("err=%v announced=%v rolledBack=%v", err, announced, rolled)
+		}
+		if backend.CodeOf(err) != backend.ExitBackend {
+			t.Errorf("exit %d, want %d", backend.CodeOf(err), backend.ExitBackend)
+		}
+	})
+	t.Run("renewal, write fails", func(t *testing.T) {
+		cfg := cfgFor(t)
+		blockWrite(cfg)
+		announced := false
+		err := a.recordStart(cfg, true, sess, func() { announced = true }, func(c error) error { t.Error("a renewal must not roll back"); return c })
+		if err != nil || !announced {
+			t.Errorf("err=%v announced=%v", err, announced)
+		}
+	})
+	t.Run("write succeeds", func(t *testing.T) {
+		cfg := cfgFor(t)
+		var sawRecord bool
+		err := a.recordStart(cfg, false, sess, func() { sawRecord = readSession(cfg.Paths.State) != nil }, func(c error) error { return c })
+		if err != nil || !sawRecord {
+			t.Errorf("err=%v the record existed when announced=%v", err, sawRecord)
+		}
+	})
 }

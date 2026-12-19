@@ -752,11 +752,108 @@ func TestGhRestoreRefusesAReplacedTargetAndKeepsItsRecord(t *testing.T) {
 			t.Errorf("got %q", e.ghBytes())
 		}
 	})
+	t.Run("directory replaced by another ordinary directory", func(t *testing.T) {
+		e, r, dir := setup(t)
+		moved := dir + ".moved"
+		if err := os.Rename(dir, moved); err != nil {
+			t.Fatal(err)
+		}
+		os.Mkdir(dir, 0o755)
+		os.WriteFile(filepath.Join(dir, "config.yml"), []byte("other: config\n"), 0o600)
+		if err := r.Restore(); err == nil {
+			t.Fatal("restore went into a different directory at the same name")
+		}
+		if b, _ := os.ReadFile(filepath.Join(dir, "config.yml")); string(b) != "other: config\n" {
+			t.Errorf("the replacement directory's config was changed: %q", b)
+		}
+		if ents, _ := os.ReadDir(dir); len(ents) != 1 {
+			t.Errorf("something was left in the replacement directory: %v", ents)
+		}
+		os.RemoveAll(dir)
+		os.Rename(moved, dir)
+		if err := r.Restore(); err != nil || e.ghBytes() != "editor: vim\n" {
+			t.Fatalf("with the saved directory back restore works: %v %q", err, e.ghBytes())
+		}
+	})
 	t.Run("unrelated edit is still fine", func(t *testing.T) {
 		e, r, _ := setup(t)
 		os.WriteFile(e.gh, append([]byte(e.ghBytes()), []byte("pager: less\n")...), 0o640)
 		if err := r.Restore(); err != nil || e.ghBytes() != "editor: vim\npager: less\n" {
 			t.Errorf("%v %q", err, e.ghBytes())
+		}
+	})
+}
+
+// Intent (review: scratch ownership): a file that happens to sit beside the config under the name an earlier
+// version used is never written over or removed, and a scratch file that cannot be removed fails the restore and
+// keeps its record instead of reporting an exact restore.
+func TestGhScratchFileIsOnlyTheSessionsOwn(t *testing.T) {
+	t.Run("unrelated sibling survives enable and restore", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		e.gh1("editor: vim\n")
+		sibling := e.gh + ".satmux-flight-new"
+		os.WriteFile(sibling, []byte("mine\n"), 0o600)
+		r := &Router{SavedPath: e.saved}
+		if err := r.Enable(Options{Gh: true}, target); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Restore(); err != nil {
+			t.Fatal(err)
+		}
+		if b, _ := os.ReadFile(sibling); string(b) != "mine\n" {
+			t.Errorf("the unrelated file changed: %q", b)
+		}
+	})
+	t.Run("a stopped first write with an unrelated sibling leaves the sibling", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		root := t.TempDir()
+		dir := filepath.Join(root, "gh")
+		t.Setenv("GH_CONFIG_DIR", dir)
+		os.MkdirAll(dir, 0o755)
+		sibling := filepath.Join(dir, "config.yml.satmux-flight-new")
+		os.WriteFile(sibling, []byte("mine\n"), 0o600)
+		stopAt(t, "before-rename")
+		r := &Router{SavedPath: e.saved}
+		if !enableUntilStopped(r) {
+			t.Fatal("the write did not reach the stopping point")
+		}
+		if err := r.Restore(); err != nil {
+			t.Fatal(err)
+		}
+		if b, _ := os.ReadFile(sibling); string(b) != "mine\n" {
+			t.Errorf("the unrelated file changed: %q", b)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "config.yml")); err == nil {
+			t.Error("a config file was left behind")
+		}
+	})
+	t.Run("a scratch file that cannot be removed keeps the record", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		e.gh1("editor: vim\n")
+		stopAt(t, "before-rename")
+		r := &Router{SavedPath: e.saved}
+		if !enableUntilStopped(r) {
+			t.Fatal("the write did not reach the stopping point")
+		}
+		saved, err := r.load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		scratch := saved.GhFile.Scratch
+		os.Remove(scratch)
+		os.MkdirAll(filepath.Join(scratch, "inner"), 0o755) // os.Remove cannot remove a non-empty directory
+		if err := r.Restore(); err == nil {
+			t.Fatal("restore reported success with the scratch file still there")
+		}
+		if !r.Active() {
+			t.Error("the record was dropped")
+		}
+		os.RemoveAll(scratch)
+		if err := r.Restore(); err != nil || e.ghBytes() != "editor: vim\n" {
+			t.Errorf("after the obstacle is gone: %v %q", err, e.ghBytes())
 		}
 	})
 }

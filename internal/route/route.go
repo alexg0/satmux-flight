@@ -8,6 +8,7 @@ package route
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -19,6 +20,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/alexg0/satmux-flight/internal/sysproxy"
 )
@@ -171,6 +173,15 @@ type ghFile struct {
 	// RealDir is the config directory with every symbolic link resolved, as it was when routing started. A path
 	// that resolves elsewhere later, or a leaf that has become a link, is not the file that was saved.
 	RealDir string `json:"real_dir,omitempty"`
+	// AncDir and AncID name the deepest directory that existed when routing started and its device and inode: a
+	// different directory at the same pathname resolves to the same RealDir but not to the same identity.
+	// DirID is the same for the config directory itself once routing has made it.
+	AncDir string `json:"anc_dir,omitempty"`
+	AncID  string `json:"anc_id,omitempty"`
+	DirID  string `json:"dir_id,omitempty"`
+	// Scratch is the one temporary file this routing session may create and remove, named with a random suffix
+	// when routing starts so that no file of the user's can have the name.
+	Scratch string `json:"scratch,omitempty"`
 }
 
 // ghConfigPath names gh's config file as an absolute path. A relative GH_CONFIG_DIR or XDG_CONFIG_HOME would
@@ -246,6 +257,14 @@ func ghGet() (Value, *ghFile, error) {
 	if f.RealDir, err = realParent(path); err != nil {
 		return refuse("config directory cannot be resolved", err)
 	}
+	if f.AncDir, f.AncID, err = existingAncestor(f.RealDir); err != nil {
+		return refuse("config directory cannot be identified", err)
+	}
+	var rnd [8]byte
+	if _, err = rand.Read(rnd[:]); err != nil {
+		return refuse("no random name for the scratch file", err)
+	}
+	f.Scratch = path + ".satmux-flight-" + hex.EncodeToString(rnd[:])
 	var text string
 	if b, rerr := os.ReadFile(path); rerr == nil {
 		f.Existed, f.Bytes, text = true, b, string(b)
@@ -298,7 +317,7 @@ func realParent(path string) (string, error) {
 // symbolic link, or a directory chain that now resolves somewhere else. Writes and restores go through it, and
 // a refusal keeps the saved record.
 func ghTarget(f *ghFile) error {
-	if f == nil || !filepath.IsAbs(f.Path) || f.RealDir == "" {
+	if f == nil || !filepath.IsAbs(f.Path) || f.RealDir == "" || f.AncID == "" || f.Scratch == "" {
 		return errors.New("gh's saved config file record is missing, relative or unverified, so its setting cannot be changed exactly")
 	}
 	if fi, err := os.Lstat(f.Path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
@@ -311,7 +330,39 @@ func ghTarget(f *ghFile) error {
 	if real != f.RealDir {
 		return fmt.Errorf("gh's config directory now resolves to %s, not %s where it was saved; nothing was changed", real, f.RealDir)
 	}
+	if id, err := dirID(f.AncDir); err != nil || id != f.AncID {
+		return fmt.Errorf("%s is no longer the directory it was when gh's setting was saved; nothing was changed", f.AncDir)
+	}
+	if f.DirID != "" {
+		if id, err := dirID(f.RealDir); err != nil || id != f.DirID {
+			return fmt.Errorf("%s is no longer the directory routing made for gh's config; nothing was changed", f.RealDir)
+		}
+	}
 	return nil
+}
+
+// dirID names a directory by device and inode, which a replacement at the same pathname does not share.
+func dirID(path string) (string, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || !fi.IsDir() {
+		return "", fmt.Errorf("%s is not a directory that can be identified", path)
+	}
+	return fmt.Sprintf("%d:%d", st.Dev, st.Ino), nil
+}
+
+// existingAncestor returns the deepest existing directory at or above dir, and its identity.
+func existingAncestor(dir string) (string, string, error) {
+	for d := dir; ; d = filepath.Dir(d) {
+		if id, err := dirID(d); err == nil {
+			return d, id, nil
+		} else if !errors.Is(err, os.ErrNotExist) || filepath.Dir(d) == d {
+			return "", "", err
+		}
+	}
 }
 
 func fileSum(b []byte) string {
@@ -499,26 +550,34 @@ func withKeyLine(text, line string) (string, error) {
 // process exactly there, as a crash would.
 var ghInterrupt = func(stage string) {}
 
-// tempName is the one temporary copy replaceFile uses, so an interrupted replacement can be found and removed.
-func tempName(path string) string { return path + ".satmux-flight-new" }
-
-// replaceFile writes data beside path and renames it over, so an interrupted write never leaves a truncated
-// config file.
-func replaceFile(path string, data []byte, mode os.FileMode) error {
-	name := tempName(path)
-	_ = os.Remove(name)
-	if err := os.WriteFile(name, data, mode); err != nil {
-		_ = os.Remove(name)
-		return err
+// replaceFile writes data to the session's reserved scratch file and renames it over path, so an interrupted
+// write never leaves a truncated config file. The scratch file is created exclusively: a file already there is
+// not ours and stops the write untouched. After a failed write it removes only the file it created, and says so
+// when it cannot.
+func replaceFile(f *ghFile, data []byte, mode os.FileMode) error {
+	w, err := os.OpenFile(f.Scratch, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
+		return fmt.Errorf("cannot reserve the scratch file %s (a file already there is left alone): %w", f.Scratch, err)
 	}
-	if err := os.Chmod(name, mode); err != nil {
-		_ = os.Remove(name)
-		return err
+	drop := func(cause error) error {
+		if rerr := os.Remove(f.Scratch); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			return errors.Join(cause, fmt.Errorf("the scratch file %s could not be removed: %w", f.Scratch, rerr))
+		}
+		return cause
+	}
+	_, err = w.Write(data)
+	if cerr := w.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Chmod(f.Scratch, mode)
+	}
+	if err != nil {
+		return drop(err)
 	}
 	ghInterrupt("before-rename")
-	if err := os.Rename(name, path); err != nil {
-		_ = os.Remove(name)
-		return err
+	if err := os.Rename(f.Scratch, f.Path); err != nil {
+		return drop(err)
 	}
 	ghInterrupt("after-rename")
 	return nil
@@ -564,6 +623,9 @@ func (r *Router) writeGhSocket(saved *Saved, sock string) error {
 			if err := os.MkdirAll(filepath.Dir(f.Path), 0o755); err != nil {
 				return err
 			}
+			if f.DirID, err = dirID(f.RealDir); err != nil {
+				return err
+			}
 		}
 	}
 	if err := r.store(saved); err != nil {
@@ -573,7 +635,7 @@ func (r *Router) writeGhSocket(saved *Saved, sock string) error {
 	if f.Existed {
 		mode = os.FileMode(f.Mode)
 	}
-	if err := replaceFile(f.Path, []byte(next), mode); err != nil {
+	if err := replaceFile(f, []byte(next), mode); err != nil {
 		return err
 	}
 	out, err := runGh(filepath.Dir(f.Path), "config", "get", "http_unix_socket")
@@ -594,7 +656,10 @@ func (r *Router) restoreGh(saved *Saved) error {
 	if err := ghTarget(f); err != nil {
 		return err
 	}
-	_ = os.Remove(tempName(f.Path)) // a replacement that was stopped before its rename
+	// A replacement stopped before its rename left the scratch file this session reserved; nothing else has its name.
+	if err := os.Remove(f.Scratch); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("the scratch file %s could not be removed, so gh's setting is not restored: %w", f.Scratch, err)
+	}
 	cur, err := os.ReadFile(f.Path)
 	missing := errors.Is(err, os.ErrNotExist)
 	if err != nil && !missing {
@@ -622,7 +687,7 @@ func (r *Router) restoreGh(saved *Saved) error {
 	if f.Existed {
 		mode = os.FileMode(f.Mode)
 	}
-	return replaceFile(f.Path, []byte(next), mode)
+	return replaceFile(f, []byte(next), mode)
 }
 
 // removeGhFile deletes the file routing created and any directory it had to make, when they are empty.
@@ -640,7 +705,7 @@ func removeGhFile(f *ghFile) error {
 
 // writeGhFile puts the original bytes and mode back in one atomic replacement.
 func writeGhFile(f *ghFile) error {
-	return replaceFile(f.Path, f.Bytes, os.FileMode(f.Mode))
+	return replaceFile(f, f.Bytes, os.FileMode(f.Mode))
 }
 
 func haveTool(n string) bool { _, err := exec.LookPath(n); return err == nil }
