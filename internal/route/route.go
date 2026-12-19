@@ -372,13 +372,34 @@ var proxyLabel = map[string]string{"webproxy": "http", "securewebproxy": "https"
 
 // LocalProxies lists network services whose proxy points at one of ports on this machine, whether or not
 // satmux-flight put it there: the cause of "everything is down" when the client is not running.
-func LocalProxies(ports []int) ([]string, error) {
+func LocalProxies(ports []int) ([]string, error) { return LocalProxiesFor(ports, nil) }
+
+// eligible says whether recovery may switch off settings on a service: it must be one the session recorded
+// (only nil means no limit, for diagnostics) and carry no password, since a proxy with authentication is a
+// replacement this tool never wrote and cannot be restored.
+func eligible(service string, only []string) bool {
+	if only == nil {
+		return true
+	}
+	if !slices.Contains(only, service) {
+		return false
+	}
+	auth, err := authenticated(service)
+	return err == nil && !auth
+}
+
+// LocalProxiesFor is LocalProxies limited, when only is not nil, to the settings recovery could switch off
+// (see eligible), so a diagnostic never offers cleanup of what cleanup would leave alone.
+func LocalProxiesFor(ports []int, only []string) ([]string, error) {
 	svcs, err := Services()
 	if err != nil {
 		return nil, err
 	}
 	var out []string
 	for _, s := range svcs {
+		if !eligible(s, only) {
+			continue
+		}
 		snap, err := sysproxy.Snapshot(s)
 		if err != nil {
 			continue
@@ -406,8 +427,8 @@ func ClearStale(ports []int, only []string) (int, error) {
 	n := 0
 	var errs []error
 	for _, s := range svcs {
-		if only != nil && !slices.Contains(only, s) {
-			continue // a service the session never changed is not its to clear
+		if !eligible(s, only) {
+			continue // not a service the session changed, or a replacement with a password: not its to clear
 		}
 		snap, err := sysproxy.Snapshot(s)
 		if err != nil {

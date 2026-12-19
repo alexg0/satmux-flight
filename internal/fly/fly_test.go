@@ -478,6 +478,31 @@ func TestListedAppWithLostLocalIDIsKept(t *testing.T) {
 	}
 }
 
+// Intent (one app only): with the current-app pointer lost, a still-listed app from the ownership journal whose
+// id is unknown (here on Fly's side) holds acquisition instead of being skipped for a second app; status and
+// nodes call it unverified, not missing or foreign.
+func TestLostPointerWithListedOwnedAppOfUnknownIDHoldsAcquisition(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	ep, err := r.f.Up(ctx, testKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(filepath.Join(r.f.dir(), "current-app"))
+	t.Setenv("FAKE_NO_ID", "1")
+	if _, err := r.f.Up(ctx, testKey); err == nil || r.count("apps create") != 1 {
+		t.Fatalf("a second app was made or the hold was skipped: err=%v creates=%d", err, r.count("apps create"))
+	}
+	nodes, _ := r.f.Nodes(ctx)
+	if len(nodes) != 1 || !nodes[0].Unverified || nodes[0].App != ep.ID {
+		t.Errorf("nodes: %+v", nodes)
+	}
+	t.Setenv("FAKE_NO_ID", "")
+	if got, err := r.f.Up(ctx, testKey); err != nil || got.ID != ep.ID || r.count("apps create") != 1 {
+		t.Fatalf("good read: %v %v creates=%d", got, err, r.count("apps create"))
+	}
+}
+
 // Intent (one IPv4): confirming an address and deleting an app each remove that app's pending marker from the
 // state folder only: a same-named file in the working directory and another app's marker stay.
 func TestPendingAddressMarkerIsRemovedFromStateOnly(t *testing.T) {

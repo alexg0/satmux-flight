@@ -303,3 +303,28 @@ func TestClearStaleMatchesEachKindExactly(t *testing.T) {
 		t.Fatalf("the exact SOCKS setting was not cleared: %d %v", n, err)
 	}
 }
+
+// Intent (review: recover only what the session wrote): a replacement that added a password at the same host
+// and port is not what Enable installed and cannot be restored, so recovery leaves it on and diagnostics do
+// not count it as cleanable.
+func TestClearStaleLeavesAReplacementWithAPassword(t *testing.T) {
+	e := newEnv(t)
+	e.services("Wi-Fi")
+	e.ns1("-setwebproxy", "Wi-Fi", "127.0.0.1", "8118")
+	if err := os.WriteFile(filepath.Join(e.ns, "Wi_Fi.auth"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	n, err := ClearStale(ports, []string{"Wi-Fi"})
+	if err != nil || n != 0 {
+		t.Fatalf("cleared %d, %v", n, err)
+	}
+	if got := e.ns1("-getwebproxy", "Wi-Fi"); !strings.Contains(got, "Enabled: Yes") {
+		t.Errorf("a proxy with a password was switched off: %s", got)
+	}
+	if l, _ := LocalProxiesFor(ports, []string{"Wi-Fi"}); len(l) != 0 {
+		t.Errorf("diagnostics offered cleanup of a replacement: %v", l)
+	}
+	if l, _ := LocalProxies(ports); len(l) != 1 {
+		t.Errorf("the potential match is no longer reported: %v", l)
+	}
+}

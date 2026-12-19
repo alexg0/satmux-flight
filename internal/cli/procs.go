@@ -24,13 +24,11 @@ func stPath(cfg *config.Config, name string) string { return filepath.Join(cfg.P
 // A pid file holds "pid<TAB>start time". The start time is what tells this process from a later one that was
 // given the same number, so every lookup and every signal checks it as well as the command line.
 func readProc(path string) (pid int, start string) {
-	b, err := os.ReadFile(path)
+	pid, start, err := readProcStrict(path)
 	if err != nil {
 		return 0, ""
 	}
-	p, s, _ := strings.Cut(strings.TrimSpace(string(b)), "\t")
-	n, _ := strconv.Atoi(strings.TrimSpace(p))
-	return n, strings.TrimSpace(s)
+	return pid, start
 }
 
 // readProcStrict separates a record that does not exist (nothing was started) from one that exists but cannot
@@ -100,12 +98,19 @@ func pidIs(pid int, markers ...string) bool {
 	if !pidAlive(pid) {
 		return false
 	}
+	out, err := cmdOf(pid)
+	return err == nil && hasMarkers(out, markers)
+}
+
+// cmdOf reads a process's command line once, so a caller classifies from one reading.
+func cmdOf(pid int) (string, error) {
 	out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "command=").Output()
-	if err != nil {
-		return false
-	}
+	return string(out), err
+}
+
+func hasMarkers(cmd string, markers []string) bool {
 	for _, m := range markers {
-		if !strings.Contains(string(out), m) {
+		if !strings.Contains(cmd, m) {
 			return false
 		}
 	}
@@ -167,6 +172,14 @@ func writeSession(state string, s *session) error {
 
 // routedByUs is true when a recorded session was allowed to change this Mac's settings. A proxy on this
 // tool's port with no such session was set by something else and is reported, never changed.
+// recordedServices lists the services a routed session changed, or nil when no session may clear anything.
+func recordedServices(cfg *config.Config) []string {
+	if s := readSession(cfg.Paths.State); s != nil && s.Routed {
+		return s.Services
+	}
+	return nil
+}
+
 func routedByUs(cfg *config.Config) bool {
 	s := readSession(cfg.Paths.State)
 	return s != nil && s.Routed && len(s.Services) > 0
@@ -276,12 +289,13 @@ func stopDaemon(cfg *config.Config) error {
 			// another instance, so it is neither signalled nor forgotten. A live process whose command line
 			// cannot be read is the same: unknown, not absent.
 			if pidAlive(pid) {
-				if _, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "command=").Output(); err != nil {
+				cmd, err := cmdOf(pid)
+				if err != nil {
 					return fmt.Errorf("cannot inspect process %d from the record %s; it was left running and the record kept", pid, t.file)
 				}
-			}
-			if pidIs(pid, t.markers...) {
-				return fmt.Errorf("process %d looks like this session's %s but its identity was not recorded; stop it yourself, then run off again", pid, t.markers[0])
+				if hasMarkers(cmd, t.markers) {
+					return fmt.Errorf("process %d looks like this session's %s but its identity was not recorded; stop it yourself, then run off again", pid, t.markers[0])
+				}
 			}
 		default:
 			// stopPID separates a process that is gone or is another one (nothing to do) from one that cannot be

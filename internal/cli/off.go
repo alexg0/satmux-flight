@@ -73,6 +73,7 @@ func (a *App) teardown(ctx context.Context, cfg *config.Config, delay time.Durat
 	// saved settings, so a retry still has them, and no failure between the two steps can leave a routed
 	// marker without them. Without saved settings the same record is made after the stale-proxy recovery.
 	routed := sess != nil && sess.Routed
+	wasRouted := routed // markRestored clears routed; the final message needs what the session was
 	var services []string
 	if routed {
 		services = sess.Services
@@ -119,7 +120,15 @@ func (a *App) teardown(ctx context.Context, cfg *config.Config, delay time.Durat
 	if err := markRestored(); err != nil {
 		return true, err
 	}
-	a.say(cfg, "satmux OFF (%s): this Mac's settings restored, client stopped", reason)
+	// "Restored" is claimed only when saved settings were put back; without them recovery only switched off.
+	switch {
+	case hadSaved:
+		a.say(cfg, "satmux OFF (%s): this Mac's settings restored, client stopped", reason)
+	case wasRouted:
+		a.say(cfg, "satmux OFF (%s): client stopped; no saved settings were found, so none were restored", reason)
+	default:
+		a.say(cfg, "satmux OFF (%s): client stopped; this tool had changed none of this Mac's settings", reason)
+	}
 	// A Fly session ends through the delayed-delete state even when nothing was recorded; any other backend
 	// with no session has nothing of ours to end.
 	if sess != nil || (!degraded && cfg.Get("backend") == "fly") {

@@ -667,6 +667,12 @@ func (f *Fly) Up(ctx context.Context, key string) (backend.Endpoint, error) {
 	}
 	if app == "" { // adopt a node of ours that the state lost track of, rather than make a second
 		for _, n := range existing {
+			if NameRE.MatchString(n) && f.owned(n) && f.idUnreadable(rows, n) {
+				// Listed under a name this tool made, but an id is missing: neither ours nor foreign, so no
+				// second app until a good read can tell.
+				return backend.Endpoint{}, backend.Errf(backend.ExitBackend, "run `satmux-flight up` again in a moment",
+					"%s is listed on Fly but its id is missing here or on Fly, so it cannot be checked against the app this tool made; nothing was changed", n)
+			}
 			if NameRE.MatchString(n) && f.owned(n) && f.sameApp(rows, n) {
 				app = n
 				_ = f.writeFile("current-app", app)
@@ -872,7 +878,9 @@ func (f *Fly) Status(ctx context.Context) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if !f.sameApp(rows, app) {
+		if f.idUnreadable(rows, app) {
+			fmt.Fprintf(&sb, "node: %s is listed on Fly but could not be verified as the app this tool made (an id is missing here or on Fly)", app)
+		} else if !f.sameApp(rows, app) {
 			fmt.Fprintf(&sb, "node: %s recorded but missing on Fly, or no longer the app this tool made", app)
 		} else {
 			st, err := f.machineStates(ctx, app)
@@ -981,8 +989,10 @@ type Node struct {
 	App      string
 	Current  bool
 	Owned    bool
-	Leftover bool   // not the current node
-	ID       string // Fly's id for the app, empty when flyctl gave none
+	Leftover bool // not the current node
+	// Unverified: listed, and recorded as ours or current, but an id is missing here or on Fly.
+	Unverified bool
+	ID         string // Fly's id for the app, empty when flyctl gave none
 }
 
 // Nodes lists every app whose name looks like ours. Apps made by the old shell scripts are leftovers too.
@@ -995,7 +1005,7 @@ func (f *Fly) Nodes(ctx context.Context) ([]Node, error) {
 	var out []Node
 	for _, r := range rows {
 		if n := r[0]; NameRE.MatchString(n) {
-			out = append(out, Node{App: n, ID: r[1], Current: n == cur && f.sameApp(rows, n), Owned: f.owned(n) && f.sameApp(rows, n), Leftover: !(n == cur && f.sameApp(rows, n))})
+			out = append(out, Node{App: n, ID: r[1], Unverified: (f.owned(n) || n == cur) && f.idUnreadable(rows, n), Current: n == cur && f.sameApp(rows, n), Owned: f.owned(n) && f.sameApp(rows, n), Leftover: !(n == cur && f.sameApp(rows, n))})
 		}
 	}
 	return out, nil

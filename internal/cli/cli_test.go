@@ -1011,3 +1011,97 @@ func TestStatusLabelsAnUnverifiedAnswer(t *testing.T) {
 		t.Errorf("main line: %q", line)
 	}
 }
+
+// Intent (review: recover only what the session wrote): doctor offers `off --now` only for a matching proxy
+// on a service the session recorded; a match on another service is reported and left alone.
+func TestDoctorOffersCleanupOnlyForRecordedServices(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("system proxies are macOS only")
+	}
+	home := setup(t)
+	ns := t.TempDir()
+	bin, _ := filepath.Abs("../route/testdata/bin")
+	t.Setenv("PATH", bin+":/bin:/usr/bin")
+	t.Setenv("FAKE_NS", ns)
+	os.WriteFile(filepath.Join(ns, "services"), []byte("Wi-Fi\nEthernet\n"), 0o600)
+	os.WriteFile(filepath.Join(ns, "Ethernet.web"), []byte("Yes|127.0.0.1|8118\n"), 0o600)
+	os.WriteFile(filepath.Join(ns, "Wi_Fi.web"), []byte("No||0\n"), 0o600)
+	st := stateDir(home)
+	os.MkdirAll(st, 0o700)
+	writeSession(st, &session{Pins: map[string]string{"backend": "manual", "port": "8443"}, Routed: true, Services: []string{"Wi-Fi"}})
+	cfg, err := testApp().loadActive(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rep doctor.Report
+	add := func(l doctor.Level, name, detail, fix string, fixCmd ...string) {
+		rep.Results = append(rep.Results, doctor.Result{Level: l, Name: name, Detail: detail, Fix: fix, FixCmd: fixCmd})
+	}
+	testApp().checkProxies(cfg, clientDown, add)
+	if len(rep.Results) != 1 || rep.Results[0].Level != doctor.Warn || len(rep.Results[0].FixCmd) != 0 {
+		t.Fatalf("a proxy on an unrecorded service was offered for cleanup: %+v", rep.Results)
+	}
+	os.WriteFile(filepath.Join(ns, "Wi_Fi.web"), []byte("Yes|127.0.0.1|8118\n"), 0o600)
+	rep = doctor.Report{}
+	testApp().checkProxies(cfg, clientDown, add)
+	if len(rep.Results) != 1 || rep.Results[0].Level != doctor.Fail || len(rep.Results[0].FixCmd) == 0 {
+		t.Fatalf("a matching proxy on a recorded service was not offered: %+v", rep.Results)
+	}
+}
+
+// Intent (review: process identity): a start-less record of a live process is classified from one reading of
+// its command line: when the first reading shows this tool's marker, a later failing read cannot turn it into
+// "not ours" and let off forget the record.
+func TestStartlessRecordIsClassifiedFromOneReading(t *testing.T) {
+	home := setup(t)
+	st := stateDir(home)
+	os.MkdirAll(st, 0o700)
+	cfg, _ := testApp().load(nil)
+	c := exec.Command("bash", "-c", `exec -a "$0" sleep 30`, "satmux-flight _client --addr 1.2.3.4:8443 --http 127.0.0.1:8118")
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go c.Wait()
+	t.Cleanup(func() { c.Process.Kill() })
+	time.Sleep(300 * time.Millisecond)
+	child := filepath.Join(st, "client.child")
+	os.WriteFile(child, []byte(strconv.Itoa(c.Process.Pid)+"\n"), 0o600)
+	realPS, _ := exec.LookPath("ps")
+	dir := t.TempDir()
+	count := filepath.Join(dir, "count")
+	script := "#!/bin/sh\ncase \"$*\" in *command=*) echo x >>'" + count + "'; [ \"$(wc -l <'" + count + "')\" -gt 1 ] && exit 1;; esac\nexec " + realPS + " \"$@\"\n"
+	os.WriteFile(filepath.Join(dir, "ps"), []byte(script), 0o700)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := stopDaemon(cfg); err == nil || !pidAlive(c.Process.Pid) {
+		t.Fatalf("err=%v alive=%v", err, pidAlive(c.Process.Pid))
+	}
+	if _, err := os.Stat(child); err != nil {
+		t.Error("the record was forgotten after a failed second reading")
+	}
+}
+
+// Intent (review: exact restoration): when the saved settings are gone, off says it switched settings off and
+// restored none; it claims a restoration only when saved settings were put back.
+func TestOffDoesNotClaimARestorationItDidNotDo(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("system proxies are macOS only")
+	}
+	home := setup(t)
+	ns := t.TempDir()
+	bin, _ := filepath.Abs("../route/testdata/bin")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FAKE_NS", ns)
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(t.TempDir(), "gitconfig"))
+	t.Setenv("FAKE_GH", filepath.Join(t.TempDir(), "gh"))
+	os.WriteFile(filepath.Join(ns, "services"), []byte("Wi-Fi\n"), 0o600)
+	os.WriteFile(filepath.Join(ns, "Wi_Fi.web"), []byte("Yes|127.0.0.1|8118\n"), 0o600)
+	plugin(t, "ok1", `exit 0`)
+	st := stateDir(home)
+	os.MkdirAll(st, 0o700)
+	writeSession(st, &session{Pins: map[string]string{"backend": "ok1", "port": "8443"}, Routed: true, Services: []string{"Wi-Fi"}})
+	code, out, errOut := run("off", "0")
+	all := out + errOut
+	if code != 0 || strings.Contains(all, "settings restored") || !strings.Contains(all, "none were restored") {
+		t.Errorf("exit %d\n%s", code, all)
+	}
+}

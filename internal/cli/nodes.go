@@ -68,6 +68,8 @@ func (n *NodesCmd) Run(a *App) error {
 	for _, nd := range nodes {
 		tag := "leftover"
 		switch {
+		case nd.Unverified:
+			tag = "listed but unverified (an id is missing, so it cannot be told whether this tool made it)"
 		case nd.Current:
 			tag = "current"
 		case nd.Owned:
