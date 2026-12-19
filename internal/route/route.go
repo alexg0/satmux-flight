@@ -377,18 +377,23 @@ func LocalProxies(ports []int) ([]string, error) { return LocalProxiesFor(ports,
 // eligible says whether recovery may switch off settings on a service: it must be one the session recorded
 // (only nil means no limit, for diagnostics) and carry no password, since a proxy with authentication is a
 // replacement this tool never wrote and cannot be restored.
-func eligible(service string, only []string) bool {
+// A failed read of the password flag is an error, never "not eligible": recovery must report it and keep its
+// record so a retry can try the service again.
+func eligible(service string, only []string) (bool, error) {
 	if only == nil {
-		return true
+		return true, nil
 	}
 	if !slices.Contains(only, service) {
-		return false
+		return false, nil
 	}
 	auth, err := authenticated(service)
-	return err == nil && !auth
+	if err != nil {
+		return false, fmt.Errorf("cannot tell whether %s has a proxy password: %w", service, err)
+	}
+	return !auth, nil
 }
 
-// LocalProxiesFor is LocalProxies limited, when only is not nil, to the settings recovery could switch off
+// LocalProxiesFor (its error lists services it could not check) is LocalProxies limited, when only is not nil, to the settings recovery could switch off
 // (see eligible), so a diagnostic never offers cleanup of what cleanup would leave alone.
 func LocalProxiesFor(ports []int, only []string) ([]string, error) {
 	svcs, err := Services()
@@ -396,8 +401,14 @@ func LocalProxiesFor(ports []int, only []string) ([]string, error) {
 		return nil, err
 	}
 	var out []string
+	var errs []error
 	for _, s := range svcs {
-		if !eligible(s, only) {
+		ok, err := eligible(s, only)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if !ok {
 			continue
 		}
 		snap, err := sysproxy.Snapshot(s)
@@ -413,7 +424,7 @@ func LocalProxiesFor(ports []int, only []string) ([]string, error) {
 			}
 		}
 	}
-	return out, nil
+	return out, errors.Join(errs...)
 }
 
 // ClearStale switches off every proxy setting that exactly matches what Enable installs (see ours), for the case where
@@ -427,7 +438,12 @@ func ClearStale(ports []int, only []string) (int, error) {
 	n := 0
 	var errs []error
 	for _, s := range svcs {
-		if !eligible(s, only) {
+		ok, err := eligible(s, only)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if !ok {
 			continue // not a service the session changed, or a replacement with a password: not its to clear
 		}
 		snap, err := sysproxy.Snapshot(s)

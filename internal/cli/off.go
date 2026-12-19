@@ -121,12 +121,16 @@ func (a *App) teardown(ctx context.Context, cfg *config.Config, delay time.Durat
 		return true, err
 	}
 	// "Restored" is claimed only when saved settings were put back; without them recovery only switched off.
+	var done string // what has really happened so far; later errors report it, not an assurance
 	switch {
 	case hadSaved:
+		done = "this Mac's settings were restored and the client stopped"
 		a.say(cfg, "satmux OFF (%s): this Mac's settings restored, client stopped", reason)
 	case wasRouted:
+		done = "the client stopped; no saved settings were found, so none were restored"
 		a.say(cfg, "satmux OFF (%s): client stopped; no saved settings were found, so none were restored", reason)
 	default:
+		done = "the client stopped; this tool had changed none of this Mac's settings"
 		a.say(cfg, "satmux OFF (%s): client stopped; this tool had changed none of this Mac's settings", reason)
 	}
 	// A Fly session ends through the delayed-delete state even when nothing was recorded; any other backend
@@ -134,11 +138,11 @@ func (a *App) teardown(ctx context.Context, cfg *config.Config, delay time.Durat
 	if sess != nil || (!degraded && cfg.Get("backend") == "fly") {
 		be, err := a.buildBackend(cfg)
 		if err != nil {
-			return true, fmt.Errorf("could not end the node (the Mac is back to normal): %w", err)
+			return true, fmt.Errorf("could not end the node (%s): %w", done, err)
 		}
 		msg, err := be.Down(ctx, delay)
 		if err != nil {
-			return true, fmt.Errorf("could not end the node (the Mac is back to normal; run `satmux-flight off` again): %w", err)
+			return true, fmt.Errorf("could not end the node (%s; run `satmux-flight off` again): %w", done, err)
 		}
 		a.say(cfg, "%s", msg)
 	}

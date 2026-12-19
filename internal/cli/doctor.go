@@ -338,7 +338,7 @@ func (a *App) checkProxies(cfg *config.Config, cs clientState, add adder) {
 		add(doctor.Warn, "Mac proxies", "could not read the settings", "")
 		return
 	}
-	eligible, _ := route.LocalProxiesFor(proxyPorts(cfg), append([]string{}, recordedServices(cfg)...))
+	eligible, eligErr := route.LocalProxiesFor(proxyPorts(cfg), append([]string{}, recordedServices(cfg)...))
 	switch {
 	case len(local) == 0:
 		add(doctor.OK, "Mac proxies", "off on all services", "")
@@ -346,6 +346,9 @@ func (a *App) checkProxies(cfg *config.Config, cs clientState, add adder) {
 		add(doctor.OK, "Mac proxies", "on, pointing at the running client", "")
 	case cs == clientUnverified:
 		add(doctor.Warn, "Mac proxies", "on, and something answers on the client port that could not be confirmed as this tool's client, so no teardown is suggested ("+strings.Join(local, "; ")+")", "install lsof")
+	case eligErr != nil && len(eligible) == 0:
+		// A failed read is not a confirmed "leave it alone": say it could not be checked.
+		add(doctor.Warn, "Mac proxies", "a proxy on this tool's client port is set, and whether it can be cleaned up could not be checked: "+eligErr.Error(), "run `satmux-flight off` again")
 	case len(eligible) > 0:
 		add(doctor.Fail, "Mac proxies", "a proxy points at this tool's client port but no client answers: all traffic is blocked ("+strings.Join(eligible, "; ")+")",
 			"satmux-flight off", a.Self, "off", "--now")

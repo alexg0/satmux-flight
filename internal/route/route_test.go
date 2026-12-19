@@ -328,3 +328,35 @@ func TestClearStaleLeavesAReplacementWithAPassword(t *testing.T) {
 		t.Errorf("the potential match is no longer reported: %v", l)
 	}
 }
+
+// Intent (review: retryable recovery): when the password flag of a recorded service cannot be read, recovery
+// reports that service as an error and changes nothing, so the caller keeps its record; a retry that can read
+// it switches the stale setting off. Diagnostics report the unreadable service instead of "leave it alone".
+func TestClearStaleReportsAnUnreadablePasswordFlagAndRetries(t *testing.T) {
+	e := newEnv(t)
+	e.services("Wi-Fi")
+	e.ns1("-setwebproxy", "Wi-Fi", "127.0.0.1", "8118")
+	real, err := exec.LookPath("networksetup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	flag := filepath.Join(dir, "fail")
+	os.WriteFile(flag, nil, 0o600)
+	os.WriteFile(filepath.Join(dir, "networksetup"), []byte("#!/bin/sh\ncase \"$1\" in -get*) [ -f '"+flag+"' ] && exit 1;; esac\nexec '"+real+"' \"$@\"\n"), 0o700)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	n, err := ClearStale(ports, []string{"Wi-Fi"})
+	if err == nil || n != 0 {
+		t.Fatalf("an unreadable service was reported as done: %d %v", n, err)
+	}
+	if _, derr := LocalProxiesFor(ports, []string{"Wi-Fi"}); derr == nil {
+		t.Error("diagnostics treated an unreadable service as confirmed")
+	}
+	os.Remove(flag)
+	if got := e.ns1("-getwebproxy", "Wi-Fi"); !strings.Contains(got, "Enabled: Yes") {
+		t.Fatalf("the failed attempt changed the setting: %s", got)
+	}
+	if n, err := ClearStale(ports, []string{"Wi-Fi"}); err != nil || n != 1 {
+		t.Fatalf("retry: %d %v", n, err)
+	}
+}

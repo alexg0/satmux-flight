@@ -873,6 +873,19 @@ func (f *Fly) Status(ctx context.Context) (string, error) {
 	var sb strings.Builder
 	if app == "" {
 		sb.WriteString("node: none")
+		// With no current-app pointer, a listed app from the ownership journal whose id cannot be compared
+		// still blocks a new one (see Up): say so rather than "none".
+		if f.readFile("owned-apps") != "" {
+			rows, err := f.appRows(ctx)
+			if err != nil {
+				return "", err
+			}
+			for _, r := range rows {
+				if NameRE.MatchString(r[0]) && f.owned(r[0]) && f.idUnreadable(rows, r[0]) {
+					fmt.Fprintf(&sb, " recorded, but %s is listed on Fly and could not be verified (an id is missing here or on Fly); it blocks a new node until it can be", r[0])
+				}
+			}
+		}
 	} else {
 		rows, err := f.appRows(ctx)
 		if err != nil {

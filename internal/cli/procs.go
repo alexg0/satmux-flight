@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -105,6 +106,9 @@ func pidIs(pid int, markers ...string) bool {
 // cmdOf reads a process's command line once, so a caller classifies from one reading.
 func cmdOf(pid int) (string, error) {
 	out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "command=").Output()
+	if err == nil && strings.TrimSpace(string(out)) == "" {
+		err = errors.New("ps returned no command line") // success without text tells nothing about the process
+	}
 	return string(out), err
 }
 
@@ -326,7 +330,7 @@ func stopPID(pid int, start string, markers ...string) error {
 		if !pidAlive(pid) {
 			return gone
 		}
-		out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "command=").Output()
+		out, err := cmdOf(pid)
 		st := procStart(pid)
 		if err != nil || st == "" || start == "" {
 			if !pidAlive(pid) { // it ended while being inspected
@@ -338,7 +342,7 @@ func stopPID(pid int, start string, markers ...string) error {
 			return other
 		}
 		for _, m := range markers {
-			if !strings.Contains(string(out), m) {
+			if !strings.Contains(out, m) {
 				return other
 			}
 		}

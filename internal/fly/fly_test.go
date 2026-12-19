@@ -493,6 +493,9 @@ func TestLostPointerWithListedOwnedAppOfUnknownIDHoldsAcquisition(t *testing.T) 
 	if _, err := r.f.Up(ctx, testKey); err == nil || r.count("apps create") != 1 {
 		t.Fatalf("a second app was made or the hold was skipped: err=%v creates=%d", err, r.count("apps create"))
 	}
+	if st, err := r.f.Status(ctx); err != nil || !strings.Contains(st, "could not be verified") || strings.Contains(st, "node: none\n") {
+		t.Errorf("status hides the blocking entry: %q %v", st, err)
+	}
 	nodes, _ := r.f.Nodes(ctx)
 	if len(nodes) != 1 || !nodes[0].Unverified || nodes[0].App != ep.ID {
 		t.Errorf("nodes: %+v", nodes)

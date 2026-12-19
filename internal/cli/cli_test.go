@@ -1105,3 +1105,73 @@ func TestOffDoesNotClaimARestorationItDidNotDo(t *testing.T) {
 		t.Errorf("exit %d\n%s", code, all)
 	}
 }
+
+// Intent (review: retryable recovery): if recovery cannot read a recorded service, off fails and keeps the
+// routed session record, so the next off tries again and then clears the stale proxy.
+func TestOffKeepsRecoveryRecordWhenAServiceCannotBeRead(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("system proxies are macOS only")
+	}
+	home := setup(t)
+	ns := t.TempDir()
+	real, _ := filepath.Abs("../route/testdata/bin/networksetup")
+	dir := t.TempDir()
+	flag := filepath.Join(dir, "fail")
+	os.WriteFile(flag, nil, 0o600)
+	os.WriteFile(filepath.Join(dir, "networksetup"), []byte("#!/bin/sh\ncase \"$1\" in -get*) [ -f '"+flag+"' ] && exit 1;; esac\nexec '"+real+"' \"$@\"\n"), 0o700)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FAKE_NS", ns)
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(t.TempDir(), "gitconfig"))
+	t.Setenv("FAKE_GH", filepath.Join(t.TempDir(), "gh"))
+	os.WriteFile(filepath.Join(ns, "services"), []byte("Wi-Fi\n"), 0o600)
+	web := filepath.Join(ns, "Wi_Fi.web")
+	os.WriteFile(web, []byte("Yes|127.0.0.1|8118\n"), 0o600)
+	plugin(t, "ok2", `exit 0`)
+	st := stateDir(home)
+	os.MkdirAll(st, 0o700)
+	writeSession(st, &session{Pins: map[string]string{"backend": "ok2", "port": "8443"}, Routed: true, Services: []string{"Wi-Fi"}})
+	if code, _, _ := run("off", "0"); code == 0 {
+		t.Fatal("off claimed success though a service could not be read")
+	}
+	if s := readSession(st); s == nil || !s.Routed || len(s.Services) == 0 {
+		t.Fatalf("the recovery record was dropped: %+v", s)
+	}
+	os.Remove(flag)
+	if code, _, errOut := run("off", "0"); code != 0 {
+		t.Fatalf("retry: %d\n%s", code, errOut)
+	}
+	if got, _ := os.ReadFile(web); !strings.HasPrefix(string(got), "No") {
+		t.Errorf("the stale proxy was not switched off on retry: %q", got)
+	}
+}
+
+// Intent (review: process identity): a ps that succeeds but prints nothing tells nothing about a live process,
+// so both stop paths (record with and without a start time) keep the record and signal nothing.
+func TestEmptyCommandLineReadIsUnknownForBothStopPaths(t *testing.T) {
+	home := setup(t)
+	st := stateDir(home)
+	os.MkdirAll(st, 0o700)
+	cfg, _ := testApp().load(nil)
+	c := exec.Command("bash", "-c", `exec -a "$0" sleep 30`, "satmux-flight _client --addr 1.2.3.4:8443 --http 127.0.0.1:8118")
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go c.Wait()
+	t.Cleanup(func() { c.Process.Kill() })
+	time.Sleep(300 * time.Millisecond)
+	start := procStart(c.Process.Pid)
+	realPS, _ := exec.LookPath("ps")
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "ps"), []byte("#!/bin/sh\ncase \"$*\" in *command=*) exit 0;; esac\nexec '"+realPS+"' \"$@\"\n"), 0o700)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	child := filepath.Join(st, "client.child")
+	for name, rec := range map[string]string{"no start time": strconv.Itoa(c.Process.Pid) + "\n", "with start time": strconv.Itoa(c.Process.Pid) + "\t" + start + "\n"} {
+		os.WriteFile(child, []byte(rec), 0o600)
+		if err := stopDaemon(cfg); err == nil || !pidAlive(c.Process.Pid) {
+			t.Errorf("%s: err=%v alive=%v", name, err, pidAlive(c.Process.Pid))
+		}
+		if _, err := os.Stat(child); err != nil {
+			t.Errorf("%s: the record was forgotten", name)
+		}
+	}
+}
