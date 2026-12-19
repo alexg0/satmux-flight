@@ -138,17 +138,19 @@ func aliveCmd(d, port string) string {
 // stopCmd stops that relay, waits for it to exit, fails if it will not, then removes the pid, version and key
 // files. It never signals a process it cannot identify as this relay.
 func stopCmd(d, port string) string {
-	// The identity is checked again before the forced kill and after it, so a number reused meanwhile is
-	// neither signalled nor reported as this relay. A live process whose identity cannot be read is neither
-	// stopped nor forgotten: the files stay so the stop can be retried.
-	cur := `cur=$(` + lstart + `)`
-	mine := `{ [ "$(` + lstart + `)" = "$st" ] && ps -p "$p" -o args= 2>/dev/null | grep -F -q -- "$want"; }`
+	// ident answers 0 for this relay, 1 for a process that is positively something else (another start time
+	// or command line), 2 for no process, and 3 when a live process cannot be inspected. 3 is never taken for
+	// 1 or 2: the files stay so the stop can be retried, and nothing is signalled.
+	ident := `ident() { kill -0 "$p" 2>/dev/null || return 2; c=$(` + lstart + `); a=$(ps -p "$p" -o args= 2>/dev/null); ` +
+		`if [ -z "$st" ] || [ -z "$c" ] || [ -z "$a" ]; then return 3; fi; ` +
+		`[ "$c" = "$st" ] && printf '%s' "$a" | grep -F -q -- "$want" && return 0; return 1; }; `
+	unsure := `echo "cannot tell whether process $p is the relay; left running" >&2; exit 1`
 	return `p=$(sed -n 1p ` + d + `/pid 2>/dev/null); st=$(sed -n 2p ` + d + `/pid 2>/dev/null); ` +
-		`want="$(cd ` + d + ` 2>/dev/null && pwd -P)/relay relay --listen :` + port + `"; ` +
-		`if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then ` + cur + `; ` +
-		`if [ -z "$st" ] || [ -z "$cur" ]; then echo "cannot tell whether process $p is the relay; left running" >&2; exit 1; fi; ` +
-		`if ` + mine + `; then kill "$p" || exit 1; i=0; while kill -0 "$p" 2>/dev/null && [ $i -lt 20 ]; do sleep 0.25; i=$((i+1)); done; ` +
-		`if kill -0 "$p" 2>/dev/null; then ` + mine + ` && kill -9 "$p" 2>/dev/null; sleep 0.5; ` + mine + ` && exit 1; fi; fi; fi; ` +
+		`want="$(cd ` + d + ` 2>/dev/null && pwd -P)/relay relay --listen :` + port + `"; ` + ident +
+		`if [ -n "$p" ]; then ident; r=$?; [ $r -eq 3 ] && { ` + unsure + `; }; ` +
+		`if [ $r -eq 0 ]; then kill "$p" || exit 1; i=0; while kill -0 "$p" 2>/dev/null && [ $i -lt 20 ]; do sleep 0.25; i=$((i+1)); done; ` +
+		`ident; r=$?; [ $r -eq 3 ] && { ` + unsure + `; }; ` +
+		`if [ $r -eq 0 ]; then kill -9 "$p" 2>/dev/null; sleep 0.5; ident; r=$?; [ $r -eq 1 ] || [ $r -eq 2 ] || { ` + unsure + `; }; fi; fi; fi; ` +
 		`rm -f ` + d + `/pid ` + d + `/version ` + d + `/key`
 }
 

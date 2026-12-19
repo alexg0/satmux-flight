@@ -35,10 +35,22 @@ func (n *NodesCmd) Run(a *App) error {
 		return err
 	}
 	if n.Delete {
-		if forgot, err := f.ForgetUnconfirmed(ctx); err != nil {
+		if name, err := f.ExpiredProposal(ctx); err != nil {
 			return err
-		} else if forgot != "" {
-			a.printf("forgot the unconfirmed create of %s: Fly never showed it", forgot)
+		} else if name != "" {
+			// Lifting the hold that stops a second create is its own confirmation, never implied by deleting leftovers.
+			ok := n.Yes
+			if !ok {
+				fmt.Fprintf(a.Err, "Fly never showed %s, which an earlier `up` tried to create. Forget it, so `up` may create a new app? [y/N] ", name)
+				ans, _ := bufio.NewReader(a.In).ReadString('\n')
+				ok = strings.HasPrefix(strings.ToLower(strings.TrimSpace(ans)), "y")
+			}
+			if ok {
+				if err := f.ForgetUnconfirmed(ctx, name); err != nil {
+					return err
+				}
+				a.printf("forgot the unconfirmed create of %s", name)
+			}
 		}
 	}
 	if len(nodes) == 0 {

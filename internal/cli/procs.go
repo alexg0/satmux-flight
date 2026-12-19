@@ -70,7 +70,10 @@ func pidAlive(pid int) bool {
 		return false
 	}
 	out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "stat=").Output()
-	return err == nil && !strings.HasPrefix(strings.TrimSpace(string(out)), "Z")
+	if err != nil {
+		return true // signal 0 succeeded and ps cannot say more: assume it runs rather than call it gone
+	}
+	return !strings.HasPrefix(strings.TrimSpace(string(out)), "Z")
 }
 
 // pidIs is true only for a live process whose command line holds every marker. A pid file can outlive its process,
@@ -106,8 +109,9 @@ type session struct {
 	Pins   map[string]string `json:"pins"`
 	Addr   string            `json:"addr,omitempty"`
 	ID     string            `json:"id,omitempty"`
-	Routed bool              `json:"routed"`           // `up` changed this Mac's settings and has not yet restored them
-	System bool              `json:"system,omitempty"` // ... including the system proxy settings, the only ones recovery may clear
+	Routed bool              `json:"routed"` // `up` changed this Mac's settings and has not yet restored them
+	// Services are the network services whose system proxy this session changed, the only ones recovery may clear.
+	Services []string `json:"services,omitempty"`
 }
 
 // pinKeys are the settings that decide which node a session lives on and how its client listens.
@@ -147,7 +151,7 @@ func writeSession(state string, s *session) error {
 // tool's port with no such session was set by something else and is reported, never changed.
 func routedByUs(cfg *config.Config) bool {
 	s := readSession(cfg.Paths.State)
-	return s != nil && s.Routed && s.System
+	return s != nil && s.Routed && len(s.Services) > 0
 }
 
 func pinsOf(cfg *config.Config) map[string]string {
@@ -243,16 +247,21 @@ func stopDaemon(cfg *config.Config) error {
 		file    string
 		markers []string
 	}{{"client.pid", daemon}, {"client.child", child}} {
-		path := stPath(cfg, t.file)
-		if pid := procOwned(path, t.markers...); pid != 0 {
-			_, start := readProc(path)
+		pid, start := readProc(stPath(cfg, t.file))
+		switch {
+		case pid <= 0:
+		case start == "":
+			// Alive, with this tool's command line, but no recorded start time: it cannot be told apart from
+			// another instance, so it is neither signalled nor forgotten.
+			if pidIs(pid, t.markers...) {
+				return fmt.Errorf("process %d looks like this session's %s but its identity was not recorded; stop it yourself, then run off again", pid, t.markers[0])
+			}
+		default:
+			// stopPID separates a process that is gone or is another one (nothing to do) from one that cannot be
+			// inspected (an error, with the records kept).
 			if err := stopPID(pid, start, t.markers...); err != nil {
 				return err
 			}
-		} else if pid, start := readProc(path); start == "" && pidIs(pid, t.markers...) {
-			// Alive, with this tool's command line, but no recorded start time: it cannot be told apart from
-			// another instance, so it is neither signalled nor forgotten.
-			return fmt.Errorf("process %d looks like this session's %s but its identity was not recorded; stop it yourself, then run off again", pid, t.markers[0])
 		}
 	}
 	_ = os.Remove(stPath(cfg, "client.pid"))

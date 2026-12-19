@@ -161,8 +161,12 @@ func TestProposalNeverAdoptsAnExistingApp(t *testing.T) {
 	if _, err := r.f.Down(context.Background(), 0); err == nil {
 		t.Fatal("down forgot an unconfirmed create by itself")
 	}
-	if name, err := r.f.ForgetUnconfirmed(context.Background()); err != nil || name == "" {
-		t.Fatalf("the explicit acknowledgement did not forget it: %q %v", name, err)
+	name, err := r.f.ExpiredProposal(context.Background())
+	if err != nil || name == "" {
+		t.Fatalf("the proposal should be expired and unseen: %q %v", name, err)
+	}
+	if err := r.f.ForgetUnconfirmed(context.Background(), name); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := r.f.Down(context.Background(), 0); err != nil {
 		t.Fatal(err)
@@ -407,7 +411,7 @@ func TestAutomaticDeleteNeedsARecordedIDAndAddressRequestStaysPending(t *testing
 	}
 	r2 := newRig(t)
 	t.Setenv("FAKE_NO_IP", "1")
-	r2.f.stamp("alloc-pending", "satmux-temp-cdg-aaaaaa")
+	r2.f.stamp(r2.f.allocFile("satmux-temp-cdg-aaaaaa"), "id-satmux-temp-cdg-aaaaaa")
 	r2.f.writeFile("current-app", "satmux-temp-cdg-aaaaaa")
 	r2.f.addOwned("satmux-temp-cdg-aaaaaa")
 	r2.f.recordID("satmux-temp-cdg-aaaaaa", "id-satmux-temp-cdg-aaaaaa")
@@ -426,13 +430,50 @@ func TestDeletingALeftoverKeepsTheCurrentAppsPendingAddress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.f.stamp("alloc-pending", ep.ID)
+	r.f.stamp(r.f.allocFile(ep.ID), r.f.readFile("id-"+ep.ID))
 	os.WriteFile(filepath.Join(r.fake, "apps"), []byte(ep.ID+"\nsatmux-temp-lax-abcdef\n"), 0o600)
 	nodes, _ := r.f.Nodes(ctx)
 	if _, err := r.f.DeleteLeftovers(ctx, nodes[1:]); err != nil {
 		t.Fatal(err)
 	}
-	if p, _ := r.f.stamped("alloc-pending"); p != ep.ID {
+	if p, _ := r.f.stamped(r.f.allocFile(ep.ID)); p == "" {
 		t.Errorf("the current app's pending address request was dropped: %q", p)
+	}
+}
+
+// Intent (one app only): a listing that shows the current app's name without an id is not proof it vanished or
+// was replaced; up keeps the record and makes no second app, and a later good read reuses the app.
+func TestListedAppWithoutIDIsNotTreatedAsGone(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	ep, err := r.f.Up(ctx, testKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FAKE_NO_ID", "1")
+	if _, err := r.f.Up(ctx, testKey); err == nil || r.count("apps create") != 1 || r.f.Current() != ep.ID || !r.f.owned(ep.ID) {
+		t.Fatalf("err=%v creates=%d current=%q", err, r.count("apps create"), r.f.Current())
+	}
+	t.Setenv("FAKE_NO_ID", "")
+	if got, err := r.f.Up(ctx, testKey); err != nil || got.ID != ep.ID || r.count("apps create") != 1 {
+		t.Fatalf("good read: %v %v creates=%d", got, err, r.count("apps create"))
+	}
+}
+
+// Intent (one app only): looking up an expired unseen proposal changes nothing; only the confirmed forget does,
+// and an unexpired one is never offered, so it cannot be forgotten early.
+func TestExpiredProposalIsReadOnlyUntilForgotten(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	r.f.stamp("create-proposal", "satmux-temp-lhr-aaaaaa")
+	if n, err := r.f.ExpiredProposal(ctx); err != nil || n != "" {
+		t.Fatalf("an unexpired proposal was offered: %q %v", n, err)
+	}
+	if err := r.f.ForgetUnconfirmed(ctx, "satmux-temp-lhr-aaaaaa"); err == nil {
+		t.Fatal("an unexpired proposal was forgotten")
+	}
+	r.now = r.now.Add(settleWindow + time.Minute)
+	if n, _ := r.f.ExpiredProposal(ctx); n == "" || r.f.readFile("create-proposal") == "" {
+		t.Fatalf("lookup must offer it and leave it in place: %q", n)
 	}
 }

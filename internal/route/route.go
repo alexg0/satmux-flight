@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/alexg0/satmux-flight/internal/sysproxy"
@@ -87,6 +88,20 @@ func Services() ([]string, error) {
 		svcs = append(svcs, l)
 	}
 	return svcs, nil
+}
+
+// SavedServices names the network services whose proxy settings are saved, which are exactly the ones routing
+// changed.
+func (r *Router) SavedServices() []string {
+	saved, err := r.load()
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, s := range saved.Services {
+		out = append(out, s.Service)
+	}
+	return out
 }
 
 // Active reports whether satmux-flight's saved originals exist, meaning routing is on.
@@ -381,8 +396,8 @@ func LocalProxies(ports []int) ([]string, error) {
 
 // ClearStale switches off every proxy that points at one of ports on this machine, for the case where
 // satmux-flight's saved settings are gone but a proxy still points at a client that is not running. The
-// caller must have checked that no client answers. It leaves proxies that point anywhere else alone.
-func ClearStale(ports []int) (int, error) {
+// caller must have checked that no client answers. only, when not nil, limits it to those services. It leaves proxies that point anywhere else alone.
+func ClearStale(ports []int, only []string) (int, error) {
 	svcs, err := Services()
 	if err != nil {
 		return 0, err
@@ -390,6 +405,9 @@ func ClearStale(ports []int) (int, error) {
 	n := 0
 	var errs []error
 	for _, s := range svcs {
+		if only != nil && !slices.Contains(only, s) {
+			continue // a service the session never changed is not its to clear
+		}
 		snap, err := sysproxy.Snapshot(s)
 		if err != nil {
 			errs = append(errs, err)

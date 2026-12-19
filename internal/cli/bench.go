@@ -34,7 +34,7 @@ func (b *BenchCmd) Run(a *App) error {
 	if _, verified, err := ownedStatus(cfg); err != nil {
 		return backend.Errf(backend.ExitClient, "run `satmux-flight up` first", "the client is not running on %s: %v", httpAddr(cfg), err)
 	} else if !verified {
-		a.printf("warning: %s", unverifiedNote)
+		return backend.Errf(backend.ExitClient, "install lsof, then run bench again", "not measuring: %s, so a page fetched through %s may not travel through the relay", unverifiedNote, httpAddr(cfg))
 	}
 	px, _ := url.Parse("http://" + httpAddr(cfg))
 	direct := &http.Client{Timeout: 60 * time.Second, Transport: &http.Transport{Proxy: nil}}

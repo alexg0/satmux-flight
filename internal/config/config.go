@@ -128,10 +128,15 @@ type Config struct {
 // Load resolves every key. flags holds explicit command-line overrides by key name.
 func Load(paths Paths, getenv func(string) string, flags map[string]string) (*Config, error) {
 	c := &Config{Paths: paths, values: map[string]Value{}}
-	file, unknown, err := readFile(paths.Config)
-	c.Unknown = unknown
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		c.FileErr = err
+	var file map[string]string
+	if paths.Config != "" { // an empty path means "use no file", never a file by that name
+		var unknown []string
+		var err error
+		file, unknown, err = readFile(paths.Config)
+		c.Unknown = unknown
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			c.FileErr = err
+		}
 	}
 	for _, k := range Keys {
 		v := Value{Raw: k.Default, Source: SourceDefault}

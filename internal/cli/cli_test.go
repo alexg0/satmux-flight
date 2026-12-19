@@ -3,16 +3,24 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"github.com/alexg0/satmux-flight/internal/client"
 	"github.com/alexg0/satmux-flight/internal/config"
+	"github.com/alexg0/satmux-flight/internal/doctor"
 	"github.com/alexg0/satmux-flight/internal/keys"
 	"github.com/alexg0/satmux-flight/internal/route"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -360,7 +368,7 @@ func TestRecoveryNeedsARecordedRoutedSession(t *testing.T) {
 		want    string
 	}{
 		{"no session", nil, "Yes|127.0.0.1|8118"},
-		{"routed session", &session{Pins: map[string]string{"backend": "manual", "manual.host": "127.0.0.1"}, Routed: true, System: true}, "No|127.0.0.1|8118"},
+		{"routed session", &session{Pins: map[string]string{"backend": "manual", "manual.host": "127.0.0.1"}, Routed: true, Services: []string{"Wi-Fi"}}, "No|127.0.0.1|8118"},
 		{"session that changed only git", &session{Pins: map[string]string{"backend": "manual", "manual.host": "127.0.0.1"}, Routed: true}, "Yes|127.0.0.1|8118"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -537,7 +545,7 @@ func TestRetryAfterFailedNodeEndLeavesSamePortProxyAlone(t *testing.T) {
 	os.WriteFile(web, []byte("Yes|127.0.0.1|8118\n"), 0o600)
 	st := stateDir(home)
 	os.MkdirAll(st, 0o700)
-	writeSession(st, &session{Pins: map[string]string{"backend": "flaky2", "port": "8443"}, Routed: true, System: true})
+	writeSession(st, &session{Pins: map[string]string{"backend": "flaky2", "port": "8443"}, Routed: true, Services: []string{"Wi-Fi"}})
 	if code, _, errOut := run("off", "0"); code != backendExit5 {
 		t.Fatalf("exit %d\n%s", code, errOut)
 	}
@@ -671,5 +679,195 @@ func TestUpRefusesToRouteWithoutLsofBeforeAcquiring(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(calls); len(b) != 0 {
 		t.Errorf("the backend was called before the refusal:\n%s", b)
+	}
+}
+
+// Intent (exact restore): with the saved settings lost, recovery clears only the services this session
+// recorded changing; a service enabled afterwards that happens to hold a proxy on the same port is left alone.
+func TestRecoveryClearsOnlyServicesTheSessionChanged(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("system proxies are macOS only")
+	}
+	home := setup(t)
+	ns := t.TempDir()
+	bin, _ := filepath.Abs("../route/testdata/bin")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FAKE_NS", ns)
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(t.TempDir(), "gitconfig"))
+	t.Setenv("FAKE_GH", filepath.Join(t.TempDir(), "gh"))
+	os.WriteFile(filepath.Join(ns, "services"), []byte("Wi-Fi\nEthernet\n"), 0o600)
+	os.WriteFile(filepath.Join(ns, "Wi_Fi.web"), []byte("Yes|127.0.0.1|8118\n"), 0o600)
+	os.WriteFile(filepath.Join(ns, "Ethernet.web"), []byte("Yes|127.0.0.1|8118\n"), 0o600)
+	st := stateDir(home)
+	os.MkdirAll(st, 0o700)
+	writeSession(st, &session{Pins: map[string]string{"backend": "manual", "manual.host": "127.0.0.1"}, Routed: true, Services: []string{"Wi-Fi"}})
+	a := testApp()
+	cfg, err := a.loadActive(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.teardown(context.Background(), cfg, 0, "test", func(*config.Config) error { return nil }, nil); err != nil {
+		t.Fatal(err)
+	}
+	wifi, _ := os.ReadFile(filepath.Join(ns, "Wi_Fi.web"))
+	eth, _ := os.ReadFile(filepath.Join(ns, "Ethernet.web"))
+	if strings.TrimSpace(string(wifi)) != "No|127.0.0.1|8118" || strings.TrimSpace(string(eth)) != "Yes|127.0.0.1|8118" {
+		t.Errorf("wifi %q ethernet %q", wifi, eth)
+	}
+}
+
+// Intent (off undoes the session up started): an unusable config with no recorded session must not turn the
+// default backend into authority to end a Fly app; with a recorded session the pinned backend still ends.
+func TestUnusableConfigWithoutSessionDoesNotEndTheDefaultBackend(t *testing.T) {
+	home := setup(t)
+	fakeFly(t, "ok")
+	fake := os.Getenv("FAKE_DIR")
+	app := "satmux-temp-lhr-abc123"
+	os.WriteFile(filepath.Join(fake, "apps"), []byte(app+"\n"), 0o600)
+	fd := filepath.Join(stateDir(home), "fly")
+	os.MkdirAll(fd, 0o700)
+	for f, v := range map[string]string{"current-app": app, "owned-apps": app, "id-" + app: "id-" + app} {
+		os.WriteFile(filepath.Join(fd, f), []byte(v+"\n"), 0o600)
+	}
+	cf := filepath.Join(home, ".config", "satmux-flight", "config.toml")
+	os.MkdirAll(filepath.Dir(cf), 0o700)
+	os.WriteFile(cf, []byte("backend = \"manual\"\ncarriers = 0\n"), 0o600)
+	if code, _, errOut := run("off", "--now"); code != 0 {
+		t.Fatalf("exit %d\n%s", code, errOut)
+	}
+	if b, _ := os.ReadFile(filepath.Join(fake, "calls.log")); strings.Contains(string(b), "apps destroy") {
+		t.Errorf("a Fly app was deleted on the authority of a defaulted backend:\n%s", b)
+	}
+}
+
+// statusStandIn answers the client's status path like a client would and counts every other request, which
+// is what a page fetched through the proxy looks like to it.
+func statusStandIn(t *testing.T) (port string, proxied *atomic.Int64) {
+	t.Helper()
+	proxied = new(atomic.Int64)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == client.PathStatus {
+			json.NewEncoder(w).Encode(client.Status{Relay: "203.0.113.7:8443", CarriersUp: 2, Carriers: []client.CarrierStatus{{}, {}}})
+			return
+		}
+		proxied.Add(1)
+	}))
+	t.Cleanup(srv.Close)
+	u, _ := url.Parse(srv.URL)
+	return u.Port(), proxied
+}
+
+// Intent (review: readiness bound to the client): with no way to list listeners, a program answering the
+// status path is not taken for the client: bench refuses before fetching anything through it.
+func TestBenchWithAnUnverifiedAnswerFetchesNothing(t *testing.T) {
+	setup(t)
+	port, proxied := statusStandIn(t)
+	if code, _, errOut := run("config", "set", "http_port", port); code != 0 {
+		t.Fatalf("config set: %d\n%s", code, errOut)
+	}
+	t.Setenv("PATH", t.TempDir()) // no lsof
+	code, out, errOut := run("bench", "--runs", "1", "--url", "http://example.invalid/")
+	if code != 6 || !strings.Contains(errOut, "lsof") {
+		t.Fatalf("exit %d\n%s%s", code, out, errOut)
+	}
+	if strings.Contains(out, "satmux") || proxied.Load() != 0 {
+		t.Errorf("bench sent %d requests through an unverified answer and printed:\n%s", proxied.Load(), out)
+	}
+}
+
+// Intent (review: readiness bound to the client): doctor with an unverified answer and a routed session says
+// the client is unconfirmed - not "not running" - fetches nothing and does not offer `off --now`.
+func TestDoctorWithAnUnverifiedAnswerIsNeitherDownNorReady(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("system proxies are macOS only")
+	}
+	home := setup(t)
+	port, proxied := statusStandIn(t)
+	if code, _, errOut := run("config", "set", "http_port", port); code != 0 {
+		t.Fatalf("config set: %d\n%s", code, errOut)
+	}
+	ns := t.TempDir()
+	bin, _ := filepath.Abs("../route/testdata/bin")
+	t.Setenv("PATH", bin+":/bin:/usr/bin") // stand-in networksetup; lsof lives in /usr/sbin on macOS, so it is absent
+	t.Setenv("FAKE_NS", ns)
+	os.WriteFile(filepath.Join(ns, "services"), []byte("Wi-Fi\n"), 0o600)
+	os.WriteFile(filepath.Join(ns, "Wi_Fi.web"), []byte("Yes|127.0.0.1|"+port+"\n"), 0o600)
+	st := stateDir(home)
+	os.MkdirAll(st, 0o700)
+	writeSession(st, &session{Pins: map[string]string{"backend": "manual", "port": "8443"}, Routed: true, Services: []string{"Wi-Fi"}})
+	cfg, err := testApp().loadActive(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rep doctor.Report
+	add := func(l doctor.Level, name, detail, fix string, fixCmd ...string) {
+		rep.Results = append(rep.Results, doctor.Result{Level: l, Name: name, Detail: detail, Fix: fix, FixCmd: fixCmd})
+	}
+	a := testApp()
+	cs := a.checkClient(cfg, add)
+	a.checkProxies(cfg, cs, add)
+	checkFetch(context.Background(), cfg, cs, false, add, add)
+	var sb strings.Builder
+	for _, r := range rep.Results {
+		fmt.Fprintf(&sb, "%s | %s | %s | %s %v\n", r.Level, r.Name, r.Detail, r.Fix, r.FixCmd)
+	}
+	all := sb.String()
+	if cs != clientUnverified || strings.Contains(all, "not running") || strings.Contains(all, "--now") || strings.Contains(all, "came back") {
+		t.Errorf("state %v; an unverified answer was read as down, ready or a reason to tear down:\n%s", cs, all)
+	}
+	for _, want := range []string{"could not be confirmed", "skip | test fetch | skipped:", "warn | Mac proxies | on, and something answers"} {
+		if !strings.Contains(all, want) {
+			t.Errorf("missing %q:\n%s", want, all)
+		}
+	}
+	if proxied.Load() != 0 {
+		t.Errorf("doctor fetched %d pages through an unverified answer", proxied.Load())
+	}
+}
+
+// Intent (review: process identity): when the system cannot inspect a live process at all, off neither
+// signals it nor forgets its record; the retry works once inspection does. This differs from a missing start
+// field (reported) and from a different start time (already gone), covered above.
+func TestStopDaemonKeepsRecordsWhenInspectionFails(t *testing.T) {
+	home := setup(t)
+	c := exec.Command("bash", "-c", `exec -a "$0" sleep 30`, "satmux-flight _client --addr 1.2.3.4:8443 --http 127.0.0.1:8118")
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go c.Wait()
+	t.Cleanup(func() { c.Process.Kill() })
+	time.Sleep(300 * time.Millisecond)
+	st := stateDir(home)
+	os.MkdirAll(st, 0o700)
+	cfg, _ := testApp().load(nil)
+	start := procStart(c.Process.Pid)
+	if start == "" {
+		t.Fatal("could not read the start time")
+	}
+	path := filepath.Join(st, "client.child")
+	os.WriteFile(path, []byte(strconv.Itoa(c.Process.Pid)+"\t"+start+"\n"), 0o600)
+	pidFile := filepath.Join(st, "client.pid")
+	os.WriteFile(pidFile, []byte(strconv.Itoa(c.Process.Pid)+"\t"+start+"\n"), 0o600)
+
+	broken := t.TempDir()
+	os.WriteFile(filepath.Join(broken, "ps"), []byte("#!/bin/sh\nexit 1\n"), 0o700)
+	t.Setenv("PATH", broken+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := stopDaemon(cfg); err == nil || !pidAlive(c.Process.Pid) {
+		t.Fatalf("inspection failed: err=%v alive=%v", err, pidAlive(c.Process.Pid))
+	}
+	for _, f := range []string{path, pidFile} {
+		if _, err := os.Stat(f); err != nil {
+			t.Errorf("%s was forgotten although the process could not be inspected", filepath.Base(f))
+		}
+	}
+
+	os.Remove(filepath.Join(broken, "ps"))
+	os.Remove(pidFile)
+	if err := stopDaemon(cfg); err != nil {
+		t.Fatalf("retry with a working ps: %v", err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if pidAlive(c.Process.Pid) {
+		t.Error("the retry did not stop the client")
 	}
 }

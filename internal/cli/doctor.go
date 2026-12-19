@@ -105,20 +105,12 @@ func (d *DoctorCmd) Run(a *App) error {
 	}
 	_ = exit
 
-	clientUp := a.checkClient(cfg, add)
+	cs := a.checkClient(cfg, add)
 	a.checkNode(cfg, be, berr, login, d.Offline, d.Fetch, add, addRaw)
-	a.checkProxies(cfg, clientUp, add)
+	a.checkProxies(cfg, cs, add)
 	checkTailscale(add)
 	if d.Fetch {
-		if d.Offline {
-			add(doctor.Skip, "test fetch", "skipped (--offline)", "")
-		} else if !clientUp {
-			add(doctor.Fail, "test fetch", "the client is not running", "satmux-flight up")
-		} else if err := testFetch(ctx, cfg); err != nil {
-			addRaw(doctor.Fail, "test fetch", err.Error(), "run `satmux-flight status`; the relay may be down")
-		} else {
-			add(doctor.OK, "test fetch", "a page came back through the relay", "")
-		}
+		checkFetch(ctx, cfg, cs, d.Offline, add, addRaw)
 	}
 
 	if d.Fix && d.Offline {
@@ -241,8 +233,36 @@ func shortErr(err error) string {
 	return err.Error()
 }
 
+// checkFetch fetches a page through the relay only where the client is confirmed as this session's.
+func checkFetch(ctx context.Context, cfg *config.Config, cs clientState, offline bool, add, addRaw adder) {
+	switch {
+	case offline:
+		add(doctor.Skip, "test fetch", "skipped (--offline)", "")
+	case cs == clientUnverified:
+		add(doctor.Skip, "test fetch", "skipped: "+unverifiedNote, "install lsof")
+	case cs != clientUp:
+		add(doctor.Fail, "test fetch", "the client is not running", "satmux-flight up")
+	default:
+		if err := testFetch(ctx, cfg); err != nil {
+			addRaw(doctor.Fail, "test fetch", err.Error(), "run `satmux-flight status`; the relay may be down")
+		} else {
+			add(doctor.OK, "test fetch", "a page came back through the relay", "")
+		}
+	}
+}
+
+// clientState keeps an answer nobody can attribute (lsof missing) apart from both a client that is down and
+// one confirmed as this session's.
+type clientState int
+
+const (
+	clientDown clientState = iota
+	clientUnverified
+	clientUp
+)
+
 // checkClient reports whether the local client answers, and returns that.
-func (a *App) checkClient(cfg *config.Config, add adder) bool {
+func (a *App) checkClient(cfg *config.Config, add adder) clientState {
 	st, err := fetchStatus(cfg)
 	expected := daemonPID(cfg) != 0 || router(cfg, a).Active() || fileExists(stPath(cfg, "deadline"))
 	if err != nil {
@@ -251,14 +271,14 @@ func (a *App) checkClient(cfg *config.Config, add adder) bool {
 		} else {
 			add(doctor.OK, "client", "not running (start it with `satmux-flight up`)", "")
 		}
-		return false
+		return clientDown
 	}
 	if owns, known := clientOwnsListeners(cfg); known && !owns {
 		add(doctor.Fail, "client", "something answers on "+httpAddr(cfg)+" but this tool's client does not hold the proxy ports", "satmux-flight off, then stop whatever uses the ports")
-		return false
+		return clientDown
 	} else if !known {
 		add(doctor.Warn, "client", fmt.Sprintf("%d/%d carriers reported on %s, but %s", st.CarriersUp, len(st.Carriers), httpAddr(cfg), unverifiedNote), "install lsof")
-		return false // nothing is fetched through a program that may not be this session's client
+		return clientUnverified // nothing is fetched through a program that may not be this session's client
 	}
 	lvl := doctor.OK
 	fix := ""
@@ -266,7 +286,7 @@ func (a *App) checkClient(cfg *config.Config, add adder) bool {
 		lvl, fix = doctor.Warn, "carriers reconnect by themselves; if this stays, run `satmux-flight up` again"
 	}
 	add(lvl, "client", fmt.Sprintf("%d/%d carriers up to %s", st.CarriersUp, len(st.Carriers), st.Relay), fix)
-	return true
+	return clientUp
 }
 
 func (a *App) checkNode(cfg *config.Config, be backend.Backend, berr, login error, offline, probe bool, add, addRaw adder) {
@@ -309,7 +329,7 @@ func (a *App) checkNode(cfg *config.Config, be backend.Backend, berr, login erro
 	}
 }
 
-func (a *App) checkProxies(cfg *config.Config, clientUp bool, add adder) {
+func (a *App) checkProxies(cfg *config.Config, cs clientState, add adder) {
 	if runtime.GOOS != "darwin" {
 		return
 	}
@@ -321,8 +341,10 @@ func (a *App) checkProxies(cfg *config.Config, clientUp bool, add adder) {
 	switch {
 	case len(local) == 0:
 		add(doctor.OK, "Mac proxies", "off on all services", "")
-	case clientUp:
+	case cs == clientUp:
 		add(doctor.OK, "Mac proxies", "on, pointing at the running client", "")
+	case cs == clientUnverified:
+		add(doctor.Warn, "Mac proxies", "on, and something answers on the client port that could not be confirmed as this tool's client, so no teardown is suggested ("+strings.Join(local, "; ")+")", "install lsof")
 	case routedByUs(cfg):
 		add(doctor.Fail, "Mac proxies", "a proxy points at this tool's client port but no client answers: all traffic is blocked ("+strings.Join(local, "; ")+")",
 			"satmux-flight off", a.Self, "off", "--now")

@@ -287,9 +287,8 @@ func (f *Fly) stamp(file, name string) error {
 // reconcile settles an interrupted create against Fly's app list. A proposed name that shows up proves an app
 // of that name exists, not that this tool made it, so it is never adopted: the proposal stays open and is
 // reported as unverified until the person deletes that app (`nodes --delete`), and no second app is made
-// meanwhile. One that does not show yet also stays open, and is forgotten only when forget is set (the user
-// is ending the node) and settleWindow has passed, so an automatic retry can never repeat a create or a
-// billable request that may have happened.
+// meanwhile. One that does not show yet also stays open; only the person's confirmation (ForgetUnconfirmed)
+// ends it, so an automatic retry can never repeat a create that may have happened.
 func (f *Fly) reconcile(rows [][2]string) (open string, appeared bool) {
 	p, _ := f.stamped("create-proposal")
 	if p == "" {
@@ -303,17 +302,10 @@ func (f *Fly) reconcile(rows [][2]string) (open string, appeared bool) {
 	return p, false
 }
 
-// ForgetUnconfirmed drops an unconfirmed create once settleWindow has passed and Fly's list still lacks it. It
-// is the person's explicit acknowledgement (`nodes --delete`); no automatic step, rollback or timed delete
-// ever forgets one. It returns the forgotten name, or "" when there was nothing to forget.
-func (f *Fly) ForgetUnconfirmed(ctx context.Context) (string, error) {
-	unlock, err := f.lock()
-	if err != nil {
-		return "", err
-	}
-	defer unlock()
+// ExpiredProposal names an unconfirmed create that Fly's list still does not show after settleWindow, or "".
+func (f *Fly) ExpiredProposal(ctx context.Context) (string, error) {
 	p, at := f.stamped("create-proposal")
-	if p == "" {
+	if p == "" || f.now().Sub(at) < settleWindow {
 		return "", nil
 	}
 	rows, err := f.appRows(ctx)
@@ -322,14 +314,30 @@ func (f *Fly) ForgetUnconfirmed(ctx context.Context) (string, error) {
 	}
 	for _, r := range rows {
 		if r[0] == p {
-			return "", nil // it exists now: deleting it (it is listed as a leftover) settles the proposal
+			return "", nil // it exists now: it is listed as a leftover, and deleting it settles the proposal
 		}
 	}
-	if f.now().Sub(at) < settleWindow {
-		return "", backend.Errf(backend.ExitBackend, "run `satmux-flight nodes --delete` again in a few minutes", "the create of %s may still be settling", p)
-	}
-	_ = os.Remove(filepath.Join(f.dir(), "create-proposal"))
 	return p, nil
+}
+
+// ForgetUnconfirmed drops the proposal ExpiredProposal named, once the person has confirmed it. No automatic
+// step, rollback or timed delete ever forgets one. A failed write is an error, so the hold is never half-lifted.
+func (f *Fly) ForgetUnconfirmed(ctx context.Context, name string) error {
+	unlock, err := f.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if cur, err := f.ExpiredProposal(ctx); err != nil || cur == "" || cur != name {
+		if err == nil {
+			err = fmt.Errorf("the unconfirmed create of %s is no longer expired and unseen", name)
+		}
+		return err
+	}
+	if err := os.Remove(filepath.Join(f.dir(), "create-proposal")); err != nil {
+		return fmt.Errorf("could not forget the unconfirmed create of %s: %w", name, err)
+	}
+	return nil
 }
 
 // unverified is the error for an open proposal.
@@ -352,6 +360,23 @@ func (f *Fly) sameApp(rows [][2]string, app string) bool {
 	for _, r := range rows {
 		if r[0] == app {
 			return rec == r[1]
+		}
+	}
+	return false
+}
+
+// allocFile holds a pending IPv4 request for one app. It records that app's id, so it is read only for that
+// app and never touched by another app's reads, requests or deletion.
+func (f *Fly) allocFile(app string) string { return "alloc-pending-" + app }
+
+// idUnreadable is true when app is listed but its id is empty, with an id recorded to compare it to.
+func (f *Fly) idUnreadable(rows [][2]string, app string) bool {
+	if f.readFile("id-"+app) == "" {
+		return false
+	}
+	for _, r := range rows {
+		if r[0] == app {
+			return r[1] == ""
 		}
 	}
 	return false
@@ -630,6 +655,12 @@ func (f *Fly) Up(ctx context.Context, key string) (backend.Endpoint, error) {
 		existing = append(existing, r[0])
 	}
 	app := f.Current()
+	if app != "" && f.idUnreadable(rows, app) {
+		// The name is listed but Fly gave no id for it: that is neither a replacement nor a deletion, so the
+		// record is kept and no second app is made until a good read can tell.
+		return backend.Endpoint{}, backend.Errf(backend.ExitBackend, "run `satmux-flight up` again in a moment",
+			"Fly lists %s without an id, so it cannot be checked against the app this tool made; nothing was changed", app)
+	}
 	if app != "" && !f.sameApp(rows, app) {
 		f.logf("%s no longer exists on Fly, or is a different app now", app)
 		_ = os.Remove(filepath.Join(f.dir(), "current-app"))
@@ -671,9 +702,9 @@ func (f *Fly) Up(ctx context.Context, key string) (backend.Endpoint, error) {
 			app = fmt.Sprintf("satmux-temp-%s-%s", region, hex.EncodeToString(b[:]))
 		}
 		f.logf("creating %s", app)
-		// The name is only a proposal until Fly confirms it: if flyctl dies after Fly made the app, the
-		// next up or off finds the name in the account and adopts it (see reconcile). A proposal never
-		// makes an app that already existed ours.
+		// The name is only a proposal until the create is confirmed: if flyctl dies after Fly made the app, the
+		// next up or off finds the proposal open and refuses to create another (see reconcile). A proposal
+		// never makes any app ours.
 		if err := f.stamp("create-proposal", app); err != nil {
 			return backend.Endpoint{}, err
 		}
@@ -732,15 +763,15 @@ func (f *Fly) Up(ctx context.Context, key string) (backend.Endpoint, error) {
 		return backend.Endpoint{}, err
 	}
 	if ip != "" {
-		_ = os.Remove(filepath.Join(f.dir(), "alloc-pending"))
+		_ = os.Remove(f.allocFile(app))
 	} else {
 		// An allocation that failed ambiguously may still have been billed: until the list shows it, or the
 		// node is ended, no second address is requested.
-		if p, _ := f.stamped("alloc-pending"); p == app {
+		if p, _ := f.stamped(f.allocFile(app)); p != "" && p == f.readFile("id-"+app) {
 			return backend.Endpoint{}, backend.Errf(backend.ExitBackend, "wait a few minutes and run `satmux-flight up` again; if it never appears, run `satmux-flight off --now`",
 				"an earlier address request for %s is not confirmed yet; no second address is requested until it is", app)
 		}
-		if err := f.stamp("alloc-pending", app); err != nil {
+		if err := f.stamp(f.allocFile(app), f.readFile("id-"+app)); err != nil {
 			return backend.Endpoint{}, err
 		}
 		if r := f.run(ctx, quick, "", "ips", "allocate-v4", "--yes", "-a", app); r.err != nil {
@@ -790,7 +821,7 @@ func redact(r result, secret string) result {
 }
 
 // destroyApp deletes app. Without explicit it refuses anything this tool did not create. Either way it acts
-// only on the app that has the identity on record: the id kept when this tool created or adopted it, or, for
+// only on the app that has the identity on record: the id kept when this tool created it, or, for
 // an explicit delete, the id the person was shown (which must exist). A different app under the same name is
 // left untouched.
 func (f *Fly) destroyApp(ctx context.Context, app, shownID string, explicit bool) error {
@@ -827,9 +858,7 @@ func (f *Fly) destroyApp(ctx context.Context, app, shownID string, explicit bool
 	}
 	_ = os.Remove(filepath.Join(f.dir(), "key-"+app))
 	_ = os.Remove(filepath.Join(f.dir(), "id-"+app))
-	if p, _ := f.stamped("alloc-pending"); p == app {
-		_ = os.Remove(filepath.Join(f.dir(), "alloc-pending"))
-	}
+	_ = os.Remove(f.allocFile(app))
 	f.disown(app)
 	f.logf("deleted %s", app)
 	return nil

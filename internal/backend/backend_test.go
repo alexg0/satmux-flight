@@ -301,3 +301,33 @@ func TestSSHDownKeepsRecordsWhenIdentityIsUnreadable(t *testing.T) {
 		t.Errorf("an unidentified process was signalled: %v", err)
 	}
 }
+
+// Intent (review: process identity): a recorded process that is alive but cannot be inspected (ps fails)
+// is not taken for a different or finished one: down fails, keeps the records and signals nothing.
+func TestSSHDownKeepsRecordsWhenInspectionFails(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("FAKE_REMOTE_HOME", home)
+	sleeper := exec.Command("sleep", "30")
+	sleeper.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := sleeper.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Kill(-sleeper.Process.Pid, syscall.SIGKILL)
+	pidFile := filepath.Join(home, ".satmux-flight", "pid")
+	os.MkdirAll(filepath.Dir(pidFile), 0o700)
+	os.WriteFile(pidFile, []byte(strconv.Itoa(sleeper.Process.Pid)+"\n"+startOf(t, sleeper.Process.Pid)+"\n"), 0o600)
+	broken := t.TempDir()
+	os.WriteFile(filepath.Join(broken, "ps"), []byte("#!/bin/sh\nexit 1\n"), 0o700)
+	t.Setenv("PATH", broken+string(os.PathListSeparator)+os.Getenv("PATH"))
+	fakessh, _ := filepath.Abs("testdata/fakessh.sh")
+	s := &SSH{Host: "me@vps", Dir: ".satmux-flight", SSHBin: fakessh}
+	if _, err := s.Down(context.Background(), 0); err == nil {
+		t.Error("down claimed a stop of a process it could not inspect")
+	}
+	if _, err := os.Stat(pidFile); err != nil {
+		t.Error("the retry record was deleted")
+	}
+	if err := syscall.Kill(sleeper.Process.Pid, 0); err != nil {
+		t.Errorf("an uninspectable process was signalled: %v", err)
+	}
+}

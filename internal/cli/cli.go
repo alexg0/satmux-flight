@@ -64,6 +64,9 @@ type App struct {
 	In      *os.File
 	Self    string // path of this executable
 	pinned  map[string]string
+	// degraded is set when the last cleanup load had to ignore an unusable config: the backend is then known
+	// only from a recorded session, never from defaults.
+	degraded bool
 }
 
 // Run parses args and runs the selected command, returning the process exit code.
@@ -161,10 +164,12 @@ func (a *App) loadActive(extra map[string]string) (*config.Config, error) {
 // local restore, so when only the file is at fault the settings without it (the session's pins still win)
 // are used; the backend is then addressed from the pins alone.
 func (a *App) loadForCleanup(extra map[string]string) (*config.Config, error) {
+	a.degraded = false
 	cfg, err := a.loadActive(extra)
 	if err == nil {
 		return cfg, nil
 	}
+	a.degraded = true
 	// Any setting the editable config or environment holds, valid or not, is unrelated to undoing the session
 	// that is recorded; only the session's pins and the explicit arguments of this command are used.
 	bare, berr := a.loadBare(extra)
@@ -179,7 +184,7 @@ func (a *App) loadForCleanup(extra map[string]string) (*config.Config, error) {
 // file and the environment.
 func (a *App) loadBare(extra map[string]string) (*config.Config, error) {
 	paths := config.FindPaths(os.Getenv)
-	paths.Config = filepath.Join(paths.State, "no-config-file")
+	paths.Config = ""
 	cfg, err := config.Load(paths, func(string) string { return "" }, a.flags(extra))
 	if err != nil {
 		return cfg, usageErr("%v", err)

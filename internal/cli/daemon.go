@@ -138,12 +138,15 @@ func (d *DaemonCmd) Run(a *App) error {
 				shutdownReason = "timeout"
 			}
 			if shutdownReason == "" && !badSince.IsZero() {
-				if st, verified, err := ownedStatus(cfg); err == nil && st.CarriersUp >= 1 && (verified || procOwned(stPath(cfg, "client.child"), "_client", "--http "+httpAddr(cfg)) != 0) {
-					if !verified {
-						log.Warn(unverifiedNote + "; relying on the client process this supervisor started")
-					}
+				st, verified, err := ownedStatus(cfg)
+				switch {
+				case err == nil && !verified:
+					// Without lsof nobody can say who answers. That is neither a restart (badSince stays) nor a failure
+					// (no teardown is started from an answer that might be someone else's).
+					log.Warn(unverifiedNote + "; not counting it as a restart")
+				case err == nil && st.CarriersUp >= 1:
 					badSince = time.Time{}
-				} else if time.Since(badSince) > 90*time.Second {
+				case time.Since(badSince) > 90*time.Second:
 					log.Error("client did not reconnect; turning off")
 					shutdownReason = "client failed to restart"
 				}

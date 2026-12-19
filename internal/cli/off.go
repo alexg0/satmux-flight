@@ -63,8 +63,9 @@ func (a *App) teardown(ctx context.Context, cfg *config.Config, delay time.Durat
 	// The recorded session is read under the lock, and the backend is rebuilt from it: a session that an
 	// `up` replaced while this waited is the one that gets ended.
 	sess := readSession(cfg.Paths.State)
+	degraded := false
 	if fresh, err := a.loadForCleanup(nil); err == nil {
-		cfg = fresh
+		cfg, degraded = fresh, a.degraded
 	}
 	r := router(cfg, a)
 	hadSaved := r.Active()
@@ -72,13 +73,16 @@ func (a *App) teardown(ctx context.Context, cfg *config.Config, delay time.Durat
 	// saved settings, so a retry still has them, and no failure between the two steps can leave a routed
 	// marker without them. Without saved settings the same record is made after the stale-proxy recovery.
 	routed := sess != nil && sess.Routed
-	system := routed && sess.System
+	var services []string
+	if routed {
+		services = sess.Services
+	}
 	markRestored := func() error {
 		if !routed {
 			return nil
 		}
 		routed = false
-		sess.Routed, sess.System = false, false
+		sess.Routed, sess.Services = false, nil
 		if err := writeSession(cfg.Paths.State, sess); err != nil {
 			return fmt.Errorf("could not record that the Mac's settings were restored: %w", err)
 		}
@@ -99,9 +103,9 @@ func (a *App) teardown(ctx context.Context, cfg *config.Config, delay time.Durat
 	// Recovery from a lost saved-settings file needs a recorded session that routed the Mac, so a proxy on
 	// the same port that this tool never set is left alone. It also needs no client answering, and touches
 	// only proxies on this tool's own ports, which are what a dead client leaves behind.
-	if runtime.GOOS == "darwin" && !hadSaved && routed && system && daemonPID(cfg) == 0 {
+	if runtime.GOOS == "darwin" && !hadSaved && routed && len(services) > 0 && daemonPID(cfg) == 0 {
 		if _, err := fetchStatus(cfg); err != nil {
-			n, cerr := route.ClearStale(proxyPorts(cfg))
+			n, cerr := route.ClearStale(proxyPorts(cfg), services)
 			if cerr != nil {
 				return true, backend.Errf(backend.ExitBackend, "run `satmux-flight off` again",
 					"could not switch off the stale proxy settings: %v", cerr)
@@ -117,7 +121,7 @@ func (a *App) teardown(ctx context.Context, cfg *config.Config, delay time.Durat
 	a.say(cfg, "satmux OFF (%s): this Mac's settings restored, client stopped", reason)
 	// A Fly session ends through the delayed-delete state even when nothing was recorded; any other backend
 	// with no session has nothing of ours to end.
-	if sess != nil || cfg.Get("backend") == "fly" {
+	if sess != nil || (!degraded && cfg.Get("backend") == "fly") {
 		be, err := a.buildBackend(cfg)
 		if err != nil {
 			return true, fmt.Errorf("could not end the node (the Mac is back to normal): %w", err)

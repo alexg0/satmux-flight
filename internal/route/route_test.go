@@ -190,7 +190,7 @@ func TestClearStaleOnlyLocalProxies(t *testing.T) {
 	e.services("Wi-Fi", "Ethernet")
 	e.ns1("-setwebproxy", "Wi-Fi", "127.0.0.1", "8118")
 	e.ns1("-setsecurewebproxy", "Ethernet", "corp-proxy.example", "3128")
-	n, err := ClearStale(ports)
+	n, err := ClearStale(ports, nil)
 	if err != nil || n != 1 {
 		t.Fatalf("cleared %d, %v", n, err)
 	}
@@ -208,7 +208,7 @@ func TestClearStaleLeavesOtherLoopbackProxies(t *testing.T) {
 	e := newEnv(t)
 	e.services("Wi-Fi")
 	e.ns1("-setwebproxy", "Wi-Fi", "127.0.0.1", "9000")
-	n, err := ClearStale(ports)
+	n, err := ClearStale(ports, nil)
 	if err != nil || n != 0 {
 		t.Fatalf("cleared %d, %v", n, err)
 	}
