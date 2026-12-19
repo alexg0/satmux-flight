@@ -199,7 +199,11 @@ func (a *App) buildBackend(cfg *config.Config) (backend.Backend, error) {
 		}
 		dir := filepath.Join(cfg.Paths.State, "plugin-"+name)
 		_ = os.MkdirAll(dir, 0o700)
-		return &backend.Plugin{PluginName: name, Env: []string{
+		secret := ""
+		if b, err := os.ReadFile(cfg.Paths.Key); err == nil {
+			secret = string(b)
+		}
+		return &backend.Plugin{PluginName: name, Secret: secret, Env: []string{
 			"SATMUX_FLIGHT_PORT=" + cfg.Get("port"), "SATMUX_FLIGHT_STATE=" + dir, "SATMUX_FLIGHT_REGION=" + cfg.Get("fly.region"),
 		}}, nil
 	}

@@ -263,6 +263,28 @@ func (f *Fly) lock() (func(), error) {
 	return func() { _ = syscall.Flock(int(fh.Fd()), syscall.LOCK_UN); fh.Close() }, nil
 }
 
+// reconcile settles an interrupted create. A proposed name that now exists in the account was made by this
+// tool (the name is random and was absent when proposed), so it becomes ours and current and can be deleted;
+// one that does not exist was never made. existing is Fly's current app list.
+func (f *Fly) reconcile(existing []string) error {
+	p := f.readFile("create-proposal")
+	if p == "" {
+		return nil
+	}
+	if contains(existing, p) && NameRE.MatchString(p) {
+		if err := f.addOwned(p); err != nil {
+			return err
+		}
+		if f.Current() == "" {
+			if err := f.writeFile("current-app", p); err != nil {
+				return err
+			}
+		}
+	}
+	_ = os.Remove(filepath.Join(f.dir(), "create-proposal"))
+	return nil
+}
+
 // pending returns the scheduled delete: when and which app.
 func (f *Fly) pending() (time.Time, string, bool) {
 	fs := strings.Fields(f.readFile("destroy-at"))
@@ -309,17 +331,39 @@ func str(m map[string]any, k string) string { s, _ := m[k].(string); return s }
 
 // apps lists every app name in the account. An error means "unknown", never "none": callers must not create on error.
 func (f *Fly) apps(ctx context.Context) ([]string, error) {
+	rows, err := f.appRows(ctx)
+	var names []string
+	for _, r := range rows {
+		names = append(names, r[0])
+	}
+	return names, err
+}
+
+// appRows lists each app as {name, id}. The id tells a replacement made under a reused name from the app a
+// person was shown.
+func (f *Fly) appRows(ctx context.Context) ([][2]string, error) {
 	l, err := f.jsonList(ctx, "fly apps list", "apps", "list", "--json")
 	if err != nil {
 		return nil, err
 	}
-	var names []string
+	var rows [][2]string
 	for _, a := range l {
-		if n := str(a, "name"); n != "" {
-			names = append(names, n)
+		n := str(a, "name")
+		if n == "" {
+			return nil, backend.Errf(backend.ExitBackend, "", "fly apps list: an entry has no name, so the list cannot be trusted")
+		}
+		rows = append(rows, [2]string{n, str(a, "id")})
+	}
+	return rows, nil
+}
+
+func confirmedNode(confirmed []Node, n Node) bool {
+	for _, c := range confirmed {
+		if c.App == n.App && c.ID == n.ID {
+			return true
 		}
 	}
-	return names, nil
+	return false
 }
 
 func contains(l []string, s string) bool {
@@ -338,12 +382,16 @@ func (f *Fly) ipv4(ctx context.Context, app string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	found := ""
 	for _, ip := range l {
-		if str(ip, "type") == "v4" && str(ip, "address") != "" {
-			return str(ip, "address"), nil
+		if str(ip, "type") == "" || str(ip, "address") == "" {
+			return "", backend.Errf(backend.ExitBackend, "", "fly ips list: an entry has no type or address, so the list cannot be trusted")
+		}
+		if str(ip, "type") == "v4" && found == "" {
+			found = str(ip, "address")
 		}
 	}
-	return "", nil
+	return found, nil
 }
 
 func (f *Fly) machineStates(ctx context.Context, app string) ([]string, error) {
@@ -353,6 +401,9 @@ func (f *Fly) machineStates(ctx context.Context, app string) ([]string, error) {
 	}
 	var st []string
 	for _, m := range l {
+		if str(m, "state") == "" {
+			return nil, backend.Errf(backend.ExitBackend, "", "fly machine list: a machine has no state, so the list cannot be trusted")
+		}
 		st = append(st, str(m, "state"))
 	}
 	return st, nil
@@ -371,8 +422,8 @@ func healthy(states []string) bool {
 // ---- region
 
 // Candidates are the regions region auto may pick: the ones this tool provisions that Fly's own listing
-// still offers. flyctl omits retired regions from the listing, so absence counts as unavailable. When the
-// listing cannot be read, all of the provisionable regions stay candidates.
+// still offers. flyctl omits retired regions from the listing, so absence counts as unavailable, and a
+// successful listing is final: none left means none. Only an unreadable listing falls back to all of them.
 func (f *Fly) Candidates(ctx context.Context) []netinfo.Region {
 	l, err := f.jsonList(ctx, "fly platform regions", "platform", "regions", "--json")
 	if err != nil || len(l) == 0 {
@@ -390,9 +441,6 @@ func (f *Fly) Candidates(ctx context.Context) []netinfo.Region {
 			keep = append(keep, r)
 		}
 	}
-	if len(keep) == 0 {
-		return netinfo.Provisionable
-	}
 	return keep
 }
 
@@ -404,6 +452,10 @@ func (f *Fly) resolveRegion(ctx context.Context) (string, error) {
 		return r, nil
 	}
 	regions := f.Candidates(ctx)
+	if len(regions) == 0 {
+		return "", backend.Errf(backend.ExitBackend, "pick a region Fly offers with `satmux-flight config set fly.region <code>`",
+			"Fly's region list has none of the regions this tool provisions")
+	}
 	lookup := f.Exit
 	if lookup == nil {
 		lookup = netinfo.Lookup
@@ -490,6 +542,9 @@ func (f *Fly) Up(ctx context.Context, key string) (backend.Endpoint, error) {
 	if err != nil {
 		return backend.Endpoint{}, err // cannot see Fly: never guess "none" and create a duplicate
 	}
+	if err := f.reconcile(existing); err != nil {
+		return backend.Endpoint{}, err
+	}
 	app := f.Current()
 	if app != "" && !contains(existing, app) {
 		f.logf("%s no longer exists on Fly", app)
@@ -524,30 +579,42 @@ func (f *Fly) Up(ctx context.Context, key string) (backend.Endpoint, error) {
 		if region, err = f.resolveRegion(ctx); err != nil {
 			return backend.Endpoint{}, err
 		}
-		var b [3]byte
-		if _, err := rand.Read(b[:]); err != nil {
+		for app == "" || contains(existing, app) { // never propose the name of an app that already exists
+			var b [3]byte
+			if _, err := rand.Read(b[:]); err != nil {
+				return backend.Endpoint{}, err
+			}
+			app = fmt.Sprintf("satmux-temp-%s-%s", region, hex.EncodeToString(b[:]))
+		}
+		f.logf("creating %s", app)
+		// The name is only a proposal until Fly confirms it: if flyctl dies after Fly made the app, the
+		// next up or off finds the name in the account and adopts it (see reconcile). A proposal never
+		// makes an app that already existed ours.
+		if err := f.writeFile("create-proposal", app); err != nil {
 			return backend.Endpoint{}, err
 		}
-		app = fmt.Sprintf("satmux-temp-%s-%s", region, hex.EncodeToString(b[:]))
-		f.logf("creating %s", app)
-		// Recorded before the create: if flyctl dies or times out after Fly made the app, the name is
-		// still ours and still the current node, so `off` deletes it. If Fly never made it, the next up
-		// sees it missing and forgets the record.
+		if r := f.run(ctx, quick, "", "apps", "create", app, "--org", f.Org); r.err != nil {
+			return backend.Endpoint{}, f.fail("fly apps create", r)
+		}
 		if err := f.addOwned(app); err != nil {
 			return backend.Endpoint{}, err
 		}
 		if err := f.writeFile("current-app", app); err != nil {
 			return backend.Endpoint{}, err
 		}
-		if r := f.run(ctx, quick, "", "apps", "create", app, "--org", f.Org); r.err != nil {
-			return backend.Endpoint{}, f.fail("fly apps create", r)
-		}
+		_ = os.Remove(filepath.Join(f.dir(), "create-proposal"))
 	} else {
 		f.logf("reusing %s", app)
 		region = regionOf(app)
 	}
 
 	needDeploy := false
+	if have := f.readFile("key-" + app); have != "" && have != keyHash(key) {
+		// Staging the new key and redeploying would replace the key of a node an earlier session may still use.
+		return backend.Endpoint{}, backend.Errf(backend.ExitBackend,
+			"run `satmux-flight off --now` to delete that node, then `up` again; or restore the earlier key file",
+			"%s was set up with a different relay key; it was left unchanged", app)
+	}
 	if f.readFile("key-"+app) != keyHash(key) {
 		// SATMUX_FLIGHT_KEY on stdin only; the value never reaches an argument list or a log.
 		if r := f.run(ctx, quick, "SATMUX_FLIGHT_KEY="+key+"\n", "secrets", "import", "--stage", "-a", app); r.err != nil {
@@ -667,6 +734,15 @@ func (f *Fly) Down(ctx context.Context, delay time.Duration) (string, error) {
 		return "", err
 	}
 	defer unlock()
+	if f.readFile("create-proposal") != "" {
+		existing, err := f.apps(ctx)
+		if err != nil {
+			return "", err
+		}
+		if err := f.reconcile(existing); err != nil {
+			return "", err
+		}
+	}
 	app := f.Current()
 	if app == "" {
 		return "no satmux-flight node to delete", nil
@@ -731,29 +807,31 @@ type Node struct {
 	App      string
 	Current  bool
 	Owned    bool
-	Leftover bool // not the current node
+	Leftover bool   // not the current node
+	ID       string // Fly's id for the app, empty when flyctl gave none
 }
 
 // Nodes lists every app whose name looks like ours. Apps made by the old shell scripts are leftovers too.
 func (f *Fly) Nodes(ctx context.Context) ([]Node, error) {
-	names, err := f.apps(ctx)
+	rows, err := f.appRows(ctx)
 	if err != nil {
 		return nil, err
 	}
 	cur := f.Current()
 	var out []Node
-	for _, n := range names {
-		if NameRE.MatchString(n) {
-			out = append(out, Node{App: n, Current: n == cur, Owned: f.owned(n), Leftover: n != cur})
+	for _, r := range rows {
+		if n := r[0]; NameRE.MatchString(n) {
+			out = append(out, Node{App: n, ID: r[1], Current: n == cur, Owned: f.owned(n), Leftover: n != cur})
 		}
 	}
 	return out, nil
 }
 
-// DeleteLeftovers deletes the named nodes, and only those. The caller lists leftovers, the user confirms that
-// exact list, and this call re-reads Fly and skips any name that is no longer a leftover (it became the current
-// node, or is already gone), so a node created between the listing and the confirmation is never deleted.
-func (f *Fly) DeleteLeftovers(ctx context.Context, confirmed []string) ([]string, error) {
+// DeleteLeftovers deletes the nodes the user confirmed, and only those. The caller lists leftovers, the user
+// confirms that exact list, and this call re-reads Fly and skips any node that is no longer the same leftover
+// (it became the current node, is gone, or its name now belongs to a different app), so nothing created
+// between the listing and the confirmation is deleted.
+func (f *Fly) DeleteLeftovers(ctx context.Context, confirmed []Node) ([]string, error) {
 	unlock, err := f.lock()
 	if err != nil {
 		return nil, err
@@ -765,7 +843,7 @@ func (f *Fly) DeleteLeftovers(ctx context.Context, confirmed []string) ([]string
 	}
 	var gone []string
 	for _, n := range nodes {
-		if !n.Leftover || !contains(confirmed, n.App) {
+		if !n.Leftover || !confirmedNode(confirmed, n) {
 			continue
 		}
 		if err := f.destroyApp(ctx, n.App, true); err != nil {

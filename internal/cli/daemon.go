@@ -58,6 +58,7 @@ func (d *DaemonCmd) Run(a *App) error {
 			exited <- err
 			return
 		}
+		_ = os.WriteFile(stPath(cfg, "client.child"), []byte(strconv.Itoa(child.Process.Pid)+"\n"), 0o600)
 		c := child
 		go func() { exited <- c.Wait() }()
 	}
@@ -88,6 +89,7 @@ func (d *DaemonCmd) Run(a *App) error {
 			return false
 		}
 		_ = os.Remove(stPath(cfg, "client.pid"))
+		_ = os.Remove(stPath(cfg, "client.child"))
 		return true
 	}
 	startChild()
@@ -128,7 +130,11 @@ func (d *DaemonCmd) Run(a *App) error {
 				continue
 			}
 			// The deadline is re-read under the lock: an `up` that renewed the session while this waited wins.
-			guard := func() bool { return shutdownReason != "timeout" || expired() }
+			// It also checks this supervisor still owns the session: a retry must not dismantle one that a
+			// later `up` replaced.
+			guard := func() bool {
+				return readPID(stPath(cfg, "client.pid")) == os.Getpid() && (shutdownReason != "timeout" || expired())
+			}
 			if shutdown(guard) {
 				return nil
 			}

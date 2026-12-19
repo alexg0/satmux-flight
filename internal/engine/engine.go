@@ -116,6 +116,12 @@ func serveGh(path, proxyAddr string, log *slog.Logger) (func(), error) {
 		if li.Mode()&os.ModeSocket == 0 {
 			return nil, fmt.Errorf("gh socket path %s exists and is not a socket", path)
 		}
+		// The path is per user, not per session: a socket that still answers belongs to a live session,
+		// whose gh routing this one must not break.
+		if c, err := net.DialTimeout("unix", path, 500*time.Millisecond); err == nil {
+			c.Close()
+			return nil, fmt.Errorf("gh socket %s is in use by another running satmux-flight session; stop it first or turn off route.gh", path)
+		}
 		_ = os.Remove(path)
 	}
 	ln, err := net.Listen("unix", path)

@@ -83,7 +83,8 @@ func (r Report) JSON(w io.Writer) error {
 
 var (
 	ipv4    = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}\b`)
-	ipv6    = regexp.MustCompile(`\b(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{1,4}\b`)
+	ipv6    = regexp.MustCompile(`(?i)\b(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{1,4}\b|[0-9a-f:]*::[0-9a-f:]*`)
+	urlQ    = regexp.MustCompile(`(https?://)(?:[^/\s@]*@)?([^\s?#]*)(?:[?#]\S*)?`)
 	appName = regexp.MustCompile(`satmux-temp-[a-z]{3}-[0-9a-f]{6}`)
 	secret  = regexp.MustCompile(`(?i)(token|key|secret|SATMUX_FLIGHT_KEY)(=|:\s*)\S+`)
 	longB64 = regexp.MustCompile(`[A-Za-z0-9+_-]{40,}={0,2}`)
@@ -95,6 +96,7 @@ var (
 // and the user's home folder name. Loopback and private addresses stay: they say something and name no one.
 func Redact(s string) string {
 	s = homeDir.ReplaceAllString(s, "/$1/[user]")
+	s = urlQ.ReplaceAllString(s, "${1}${2}")
 	s = ipv4.ReplaceAllStringFunc(s, func(m string) string {
 		if strings.HasPrefix(m, "127.") || strings.HasPrefix(m, "10.") || strings.HasPrefix(m, "192.168.") || m == "0.0.0.0" {
 			return m

@@ -89,7 +89,11 @@ func (s *StatusCmd) Run(a *App) error {
 	}
 	fmt.Fprintf(w, "routing:  %s\n", state)
 	if len(o.LocalProxy) > 0 && o.Client == nil {
-		fmt.Fprintf(w, "warning:  a proxy points at this Mac but the client is not running: %s\n          run `satmux-flight off`\n", strings.Join(o.LocalProxy, "; "))
+		if routedByUs(cfg) {
+			fmt.Fprintf(w, "warning:  a proxy points at this Mac but the client is not running: %s\n          run `satmux-flight off`\n", strings.Join(o.LocalProxy, "; "))
+		} else {
+			fmt.Fprintf(w, "note:     a proxy on this tool's port is set, but no session of this tool set it; it was left alone: %s\n", strings.Join(o.LocalProxy, "; "))
+		}
 	}
 	if o.AutoOff != "" {
 		fmt.Fprintf(w, "auto-off: %s\n", o.AutoOff)

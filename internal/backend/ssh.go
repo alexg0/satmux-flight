@@ -122,16 +122,20 @@ func (s *SSH) binary(ctx context.Context) (string, error) {
 
 // aliveCmd is true only when the pid file names a live process that is this relay. A pid file can outlive
 // its process, and the number may by then belong to something else on a shared server.
-func aliveCmd(d string) string {
-	return `p=$(cat ` + d + `/pid 2>/dev/null); [ -n "$p" ] && ps -p "$p" -o args= 2>/dev/null | grep -F -q "relay --listen"`
+//
+// It matches the full command line: this folder's absolute relay path and this port, so another instance of
+// the same program (another folder or port) on the server is never taken for this one.
+func aliveCmd(d, port string) string {
+	return `p=$(cat ` + d + `/pid 2>/dev/null); want="$(cd ` + d + ` 2>/dev/null && pwd -P)/relay relay --listen :` + port + `"; ` +
+		`[ -n "$p" ] && ps -p "$p" -o args= 2>/dev/null | grep -F -q -- "$want"`
 }
 
 // stopCmd stops that relay, waits for it to exit, fails if it will not, then removes the pid, version and key
 // files. It never signals a process it cannot identify as this relay.
-func stopCmd(d string) string {
-	return aliveCmd(d) + `; if [ $? -eq 0 ]; then kill "$p" || exit 1; i=0; while kill -0 "$p" 2>/dev/null && [ $i -lt 20 ]; do sleep 0.25; i=$((i+1)); done; ` +
+func stopCmd(d, port string) string {
+	return aliveCmd(d, port) + `; if [ $? -eq 0 ]; then kill "$p" || exit 1; i=0; while kill -0 "$p" 2>/dev/null && [ $i -lt 20 ]; do sleep 0.25; i=$((i+1)); done; ` +
 		`if kill -0 "$p" 2>/dev/null; then kill -9 "$p" 2>/dev/null; sleep 0.5; kill -0 "$p" 2>/dev/null && exit 1; fi; fi; ` +
-		`rm -f ` + d + `/pid ` + d + `/version ` + d + `/key; true`
+		`rm -f ` + d + `/pid ` + d + `/version ` + d + `/key`
 }
 
 func sha(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:8]) }
@@ -151,9 +155,9 @@ func (s *SSH) Up(ctx context.Context, key string) (Endpoint, error) {
 	d, port := q(s.dir()), strconv.Itoa(s.Port)
 	want := sha(bb) + "-" + sha([]byte(key))
 
-	have, _ := s.run(ctx, nil, "cat "+d+"/version 2>/dev/null; if "+aliveCmd(d)+"; then echo running; fi")
+	have, _ := s.run(ctx, nil, "cat "+d+"/version 2>/dev/null; if "+aliveCmd(d, port)+"; then echo running; fi")
 	if strings.TrimSpace(have) != want+"\nrunning" {
-		if _, err := s.run(ctx, nil, "mkdir -p "+d+" && chmod 700 "+d+" && { "+stopCmd(d)+"; }"); err != nil {
+		if _, err := s.run(ctx, nil, "mkdir -p "+d+" && chmod 700 "+d+" && { "+stopCmd(d, port)+"; }"); err != nil {
 			return Endpoint{}, err
 		}
 		if _, err := s.run(ctx, bytes.NewReader([]byte(key+"\n")), "umask 077 && cat > "+d+"/key.new && mv "+d+"/key.new "+d+"/key"); err != nil {
@@ -162,7 +166,7 @@ func (s *SSH) Up(ctx context.Context, key string) (Endpoint, error) {
 		if _, err := s.run(ctx, bytes.NewReader(bb), "cat > "+d+"/relay.new && chmod 700 "+d+"/relay.new && mv "+d+"/relay.new "+d+"/relay"); err != nil {
 			return Endpoint{}, err
 		}
-		start := fmt.Sprintf("cd %s && { SATMUX_FLIGHT_KEY=\"$(cat key)\" nohup ./relay relay --listen :%s </dev/null >relay.log 2>&1 & echo $! > pid; echo %s > version; }",
+		start := fmt.Sprintf("cd %s && { SATMUX_FLIGHT_KEY=\"$(cat key)\" nohup \"$(pwd -P)/relay\" relay --listen :%s </dev/null >relay.log 2>&1 & echo $! > pid; echo %s > version; }",
 			d, port, want)
 		if _, err := s.run(ctx, nil, start); err != nil {
 			return Endpoint{}, err
@@ -189,7 +193,7 @@ func (s *SSH) Status(ctx context.Context) (string, error) {
 		return "", err
 	}
 	d := q(s.dir())
-	out, err := s.run(ctx, nil, "if "+aliveCmd(d)+"; then echo running; else echo stopped; fi")
+	out, err := s.run(ctx, nil, "if "+aliveCmd(d, strconv.Itoa(s.Port))+"; then echo running; else echo stopped; fi")
 	if err != nil {
 		return "", err
 	}
@@ -199,7 +203,7 @@ func (s *SSH) Status(ctx context.Context) (string, error) {
 // stop kills the relay and removes the key. The host and its other files are left alone.
 func (s *SSH) stop(ctx context.Context) error {
 	d := q(s.dir())
-	_, err := s.run(ctx, nil, stopCmd(d))
+	_, err := s.run(ctx, nil, stopCmd(d, strconv.Itoa(s.Port)))
 	return err
 }
 

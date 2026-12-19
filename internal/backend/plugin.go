@@ -21,6 +21,7 @@ const PluginPrefix = "satmux-flight-backend-"
 type Plugin struct {
 	PluginName string
 	Env        []string // extra KEY=value for the plugin
+	Secret     string   // the relay key, removed from the output of every verb, not only `up`
 }
 
 func (p *Plugin) Name() string { return p.PluginName }
@@ -29,8 +30,10 @@ func (p *Plugin) Name() string { return p.PluginName }
 // plugin that echoes its input cannot put the key into logs or reports.
 func (p *Plugin) run(ctx context.Context, stdin, secret string, verb string, args ...string) (string, error) {
 	clean := func(s string) string {
-		if t := strings.TrimSpace(secret); t != "" {
-			s = strings.ReplaceAll(s, t, "[key]")
+		for _, t := range []string{secret, p.Secret} {
+			if t = strings.TrimSpace(t); t != "" {
+				s = strings.ReplaceAll(s, t, "[key]")
+			}
 		}
 		return s
 	}

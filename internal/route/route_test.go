@@ -256,3 +256,26 @@ func TestEnableRefusesWhenGitSettingUnreadable(t *testing.T) {
 		t.Errorf("saved settings written for a refused change")
 	}
 }
+
+// Intent (exact restore): a git http.proxy with surrounding spaces comes back byte for byte, and one that is
+// set twice (which a single write could not put back) refuses the change before anything is saved.
+func TestGitProxyRestoredByteForByteAndDuplicatesRefused(t *testing.T) {
+	e := newEnv(t)
+	e.services("Wi-Fi")
+	os.WriteFile(e.gitConf, []byte("[http]\n\tproxy = \"  http://corp:3128  \"\n"), 0o600)
+	r := &Router{SavedPath: e.saved}
+	if err := r.Enable(Options{Git: true}, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Restore(); err != nil {
+		t.Fatal(err)
+	}
+	out, _ := exec.Command("git", "config", "--global", "--get", "--null", "http.proxy").Output()
+	if string(out) != "  http://corp:3128  \x00" {
+		t.Errorf("restored %q", out)
+	}
+	os.WriteFile(e.gitConf, []byte("[http]\n\tproxy = http://a:1\n\tproxy = http://b:2\n"), 0o600)
+	if err := r.Enable(Options{Git: true}, target); err == nil || r.Active() {
+		t.Errorf("a doubly set http.proxy was accepted: %v", err)
+	}
+}

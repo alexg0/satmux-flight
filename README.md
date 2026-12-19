@@ -104,6 +104,7 @@ On macOS, changing the system proxies uses `networksetup`, which can ask for you
 locked-down Mac. If it cannot change them, or you would rather not, use `satmux-flight up --env` (it starts the client
 and prints `HTTPS_PROXY` export lines for the shell) or `--no-route`. A network service whose proxy has a password
 cannot be saved and restored exactly, so `up` refuses to route that Mac and says which service; use `--env` there.
+One limit: `gh` cannot unset a setting, so if `http_unix_socket` was unset before, `off` writes it back empty, which `gh` treats as unset; `launchctl` likewise cannot tell an empty variable from a missing one.
 
 ## In the air
 
@@ -114,12 +115,17 @@ satmux-flight up 90m       # or any length: 90m, 3h, 2h30m, 45s
 
 `up` runs these steps and stops at the first that fails:
 
-1. check the Fly login (`fly auth whoami`; it never logs in for you);
+1. check the Fly login (`fly auth whoami`); with no terminal it prints the login command and exits, and in a terminal it
+   offers to run `fly auth login` and runs it only if you answer yes;
 2. find the relay node, or create it (about 20 s to a minute);
 3. start the client with 4 carriers (parallel connections) to the relay;
 4. fetch `example.com` through it, up to three times, and require a successful answer;
-5. only then change the Mac's settings, saving the old ones first (the `gh` socket is started only when routing `gh`);
-6. arm the auto-off.
+5. arm the auto-off deadline;
+6. only then change the Mac's settings, saving the old ones first (the `gh` socket is started only when routing `gh`).
+
+A client that is already running with other settings (relay, key, ports or carriers) is not replaced in place: `up`
+asks you to run `off` first, so a failed replacement can never leave the Mac pointing at nothing. A Fly node that was set
+up with a different relay key is left untouched; `up` says so and tells you to run `off --now` or restore the key file.
 
 Join the Wi-Fi and pass its sign-in page first. Running `up` again in the air reuses the node and cancels a pending
 delete. `satmux-flight status` shows the client, the node, the proxies and the time left.
@@ -243,7 +249,7 @@ Start with `satmux-flight doctor`. Common cases:
 | --- | --- |
 | Exit 3, "not logged in" or "rejected" | Run `fly auth login` yourself, then `up` again. |
 | Exit 4, "Fly is unreachable" | Often a stale proxy pointing at a client that is not running: `satmux-flight off`. Or the Wi-Fi sign-in page has not been passed: open `http://captive.apple.com`. |
-| Pages fail after the client crashed | `satmux-flight off` restores your settings. If the saved settings are gone, it switches off a proxy still pointing at this tool's own client ports (8118 and 1080 by default), and never any other proxy. |
+| Pages fail after the client crashed | `satmux-flight off` restores your settings. If the saved settings are gone, it switches off a proxy still pointing at this tool's own client ports (8118 and 1080 by default), but only when a recorded `up` session had routed this Mac and no client answers; a proxy on those ports with no such session is reported by `status` and `doctor` and left alone. |
 | Exit 6 | The client could not reach the relay, or the test fetch failed. Check `~/.local/state/satmux-flight/client.log`. UDP VPNs such as Tailscale slow it; pause them. |
 | An old node on your Fly account | `satmux-flight nodes --delete`. |
 

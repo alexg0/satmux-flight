@@ -14,9 +14,10 @@ func TestRedact(t *testing.T) {
 		"ok    key file /Users/alice/.config/satmux-flight/psk mode 0600",
 		"warn  SATMUX_FLIGHT_KEY=eyJjZXJ0IjoiLS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tXG5NSUlCIn0=",
 		"warn  proxy 127.0.0.1:8118 and 192.168.1.5 are local",
+		"fail  test fetch: Get \"https://u:pw@example.org/path?sig=SECRETQUERY\": timeout from 2001:db8::7",
 	}, "\n")
 	out := Redact(in)
-	for _, leak := range []string{"203.0.113.7", "198.51.100.20", "2001:db8", "3f9a1c", "me@example.com", "alice", "eyJjZXJ0"} {
+	for _, leak := range []string{"203.0.113.7", "198.51.100.20", "2001:db8", "3f9a1c", "me@example.com", "alice", "eyJjZXJ0", "SECRETQUERY", "u:pw", "2001:db8::7"} {
 		if strings.Contains(out, leak) {
 			t.Errorf("%q survived redaction:\n%s", leak, out)
 		}

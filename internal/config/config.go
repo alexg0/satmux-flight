@@ -376,7 +376,70 @@ func editLines(text, key, newLine string) (string, error) {
 	default:
 		lines = append(lines, "", "["+sec+"]", newLine)
 	}
-	return strings.Join(lines, "\n") + "\n", nil
+	out := strings.Join(lines, "\n") + "\n"
+	if err := verifyEdit(text, out, key, newLine); err != nil {
+		return "", err
+	}
+	return out, nil
+}
+
+func flatten(text string) (map[string]string, error) {
+	var raw map[string]any
+	if err := toml.Unmarshal([]byte(text), &raw); err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	var walk func(prefix string, m map[string]any)
+	walk = func(prefix string, m map[string]any) {
+		for k, v := range m {
+			if sub, ok := v.(map[string]any); ok {
+				walk(prefix+k+".", sub)
+				continue
+			}
+			out[prefix+k] = fmt.Sprint(v)
+		}
+	}
+	walk("", raw)
+	return out, nil
+}
+
+// verifyEdit parses the file before and after a line edit and refuses unless exactly the requested key
+// changed. Line matching cannot see TOML's own structure (a multi-line string that holds an assignment-like
+// line, a quoted table header), so the parsed result decides whether the edit is safe to write.
+func verifyEdit(before, after, key, newLine string) error {
+	b, err := flatten(before)
+	if err != nil {
+		return err
+	}
+	a, err := flatten(after)
+	if err != nil {
+		return fmt.Errorf("%s cannot be edited line by line in this file (the result would not be valid TOML); change it by hand", key)
+	}
+	want, remove := "", newLine == ""
+	if !remove {
+		w, err := flatten(newLine)
+		if err != nil || len(w) != 1 {
+			return fmt.Errorf("internal: bad setting line %q", newLine)
+		}
+		for _, v := range w {
+			want = v
+		}
+	}
+	for k, v := range b {
+		if k != key && a[k] != v {
+			return fmt.Errorf("%s cannot be edited line by line in this file (another setting would change); change it by hand", key)
+		}
+	}
+	for k := range a {
+		if _, had := b[k]; !had && k != key {
+			return fmt.Errorf("%s cannot be edited line by line in this file (another setting would appear); change it by hand", key)
+		}
+	}
+	got, has := a[key]
+	if remove && has || !remove && (!has || got != want) {
+		return fmt.Errorf("%s cannot be edited line by line in this file; change it by hand", key)
+	}
+	return nil
 }
 
 func header(all bool) string {

@@ -17,7 +17,7 @@ case "$1 $2" in
     esac ;;
   "apps list")
     if [ -n "${FAKE_APPS_FAIL:-}" ]; then echo 'Error: dial tcp: lookup api.fly.io: no such host' >&2; exit 1; fi
-    printf '['; sep=""; while read -r n; do [ -n "$n" ] && { printf '%s{"Name":"%s"}' "$sep" "$n"; sep=","; }; done <"$D/apps"; printf ']\n' ;;
+    printf '['; sep=""; while read -r n; do [ -n "$n" ] && { printf '%s{"Name":"%s","ID":"id-%s%s"}' "$sep" "$n" "$n" "${FAKE_ID_SUFFIX:-}"; sep=","; }; done <"$D/apps"; printf ']\n' ;;
   "apps create") echo "$3" >>"$D/apps"; if [ -n "${FAKE_CREATE_AMBIG:-}" ]; then echo "Error: context deadline exceeded" >&2; exit 1; fi ;;
   "apps destroy") grep -vx "$3" "$D/apps" >"$D/apps.new"; mv "$D/apps.new" "$D/apps"; rm -f "$D/machines-$3" "$D/ips-$3" ;;
   "secrets import") cat >"$D/secrets-$app" ;;

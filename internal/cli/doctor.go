@@ -94,7 +94,11 @@ func (d *DoctorCmd) Run(a *App) error {
 			det := fmt.Sprintf("%s, %s, %s", info.Org, info.City, info.Country)
 			if f, ok := be.(*fly.Fly); ok && info.HasLoc && cfg.Get("fly.region") == "auto" && login == nil {
 				// The same candidates `up` picks from, so doctor never names a region up would not use.
-				det += " -> Fly region " + netinfo.Nearest(f.Candidates(ctx), info.Lat, info.Lon).Code
+				if cands := f.Candidates(ctx); len(cands) > 0 {
+					det += " -> Fly region " + netinfo.Nearest(cands, info.Lat, info.Lon).Code
+				} else {
+					add(doctor.Fail, "Fly regions", "Fly's region list has none of the regions this tool provisions", "satmux-flight config set fly.region <code>")
+				}
 			}
 			add(doctor.OK, "internet exit", det, "")
 		}
@@ -111,13 +115,15 @@ func (d *DoctorCmd) Run(a *App) error {
 		} else if !clientUp {
 			add(doctor.Fail, "test fetch", "the client is not running", "satmux-flight up")
 		} else if err := testFetch(ctx, cfg); err != nil {
-			add(doctor.Fail, "test fetch", err.Error(), "run `satmux-flight status`; the relay may be down")
+			addRaw(doctor.Fail, "test fetch", err.Error(), "run `satmux-flight status`; the relay may be down")
 		} else {
 			add(doctor.OK, "test fetch", "a page came back through the relay", "")
 		}
 	}
 
-	if d.Fix {
+	if d.Fix && d.Offline {
+		fmt.Fprintln(a.Err, "--offline: no fixes were run, because a fix such as `off` may contact the backend; run them without --offline")
+	} else if d.Fix {
 		a.offerFixes(rep)
 	}
 	if d.Report {
@@ -269,14 +275,16 @@ func (a *App) checkNode(cfg *config.Config, be backend.Backend, berr, login erro
 	}
 	addRaw(doctor.OK, "node", strings.ReplaceAll(st, "\n", "; "), "")
 	// Dialing the relay port wakes a stopped Fly machine, so it runs only when asked for (--fetch) and only
-	// for a session that is still recorded.
-	if ep := strings.Fields(readFile(stPath(cfg, "endpoint"))); probe && readSession(cfg.Paths.State) != nil && len(ep) >= 2 {
-		c, err := net.DialTimeout("tcp", net.JoinHostPort(ep[0], ep[1]), 6*time.Second)
+	// for the session whose client is running against that very address; a failed attempt leaves an address
+	// behind that nothing uses.
+	if sess := readSession(cfg.Paths.State); probe && sess != nil && sess.Addr != "" && daemonPID(cfg) != 0 &&
+		strings.HasPrefix(strings.TrimSpace(readFile(stPath(cfg, "client.endpoint"))), sess.Addr+"|") {
+		c, err := net.DialTimeout("tcp", sess.Addr, 6*time.Second)
 		if err != nil {
-			add(doctor.Warn, "relay port", ep[0]+":"+ep[1]+" does not answer (a stopped Fly machine wakes on the first connection)", "satmux-flight up")
+			add(doctor.Warn, "relay port", sess.Addr+" does not answer (a stopped Fly machine wakes on the first connection)", "satmux-flight up")
 		} else {
 			c.Close()
-			add(doctor.OK, "relay port", ep[0]+":"+ep[1]+" open", "")
+			add(doctor.OK, "relay port", sess.Addr+" open", "")
 		}
 	}
 	if f, ok := be.(*fly.Fly); ok {
@@ -300,7 +308,7 @@ func (a *App) checkProxies(cfg *config.Config, clientUp bool, add adder) {
 	}
 	local, err := route.LocalProxies(proxyPorts(cfg))
 	if err != nil {
-		add(doctor.Warn, "Mac proxies", "could not read: "+err.Error(), "")
+		add(doctor.Warn, "Mac proxies", "could not read the settings", "")
 		return
 	}
 	switch {
@@ -308,9 +316,11 @@ func (a *App) checkProxies(cfg *config.Config, clientUp bool, add adder) {
 		add(doctor.OK, "Mac proxies", "off on all services", "")
 	case clientUp:
 		add(doctor.OK, "Mac proxies", "on, pointing at the running client", "")
-	default:
+	case routedByUs(cfg):
 		add(doctor.Fail, "Mac proxies", "a proxy points at this tool's client port but no client answers: all traffic is blocked ("+strings.Join(local, "; ")+")",
 			"satmux-flight off", a.Self, "off", "--now")
+	default:
+		add(doctor.Warn, "Mac proxies", "a proxy on this tool's client port is set, but no session of this tool set it, so nothing was changed ("+strings.Join(local, "; ")+")", "")
 	}
 }
 

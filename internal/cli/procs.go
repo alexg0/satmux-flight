@@ -40,19 +40,29 @@ func pidAlive(pid int) bool {
 	return err == nil && !strings.HasPrefix(strings.TrimSpace(string(out)), "Z")
 }
 
-// pidIs is true only for a live process whose command line holds marker. A pid file can outlive its process,
+// pidIs is true only for a live process whose command line holds every marker. A pid file can outlive its process,
 // and the number may since belong to an unrelated program that must never be signaled or trusted.
-func pidIs(pid int, marker string) bool {
+func pidIs(pid int, markers ...string) bool {
 	if !pidAlive(pid) {
 		return false
 	}
 	out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "command=").Output()
-	return err == nil && strings.Contains(string(out), marker)
+	if err != nil {
+		return false
+	}
+	for _, m := range markers {
+		if !strings.Contains(string(out), m) {
+			return false
+		}
+	}
+	return true
 }
 
 // daemonPID is the supervisor's pid, or 0 when none is running.
 func daemonPID(cfg *config.Config) int {
-	if p := readPID(stPath(cfg, "client.pid")); pidIs(p, "_daemon") {
+	// The listener address is part of the identity: another instance of this program on other ports is not
+	// this session's supervisor.
+	if p := readPID(stPath(cfg, "client.pid")); pidIs(p, "_daemon", "--http "+httpAddr(cfg)) {
 		return p
 	}
 	return 0
@@ -98,6 +108,13 @@ func writeSession(state string, s *session) error {
 		return err
 	}
 	return os.Rename(tmp, sessionPath(state))
+}
+
+// routedByUs is true when a recorded session was allowed to change this Mac's settings. A proxy on this
+// tool's port with no such session was set by something else and is reported, never changed.
+func routedByUs(cfg *config.Config) bool {
+	s := readSession(cfg.Paths.State)
+	return s != nil && s.Routed
 }
 
 func pinsOf(cfg *config.Config) map[string]string {
@@ -183,24 +200,39 @@ func (a *App) spawnReaper(cfg *config.Config) error {
 
 // stopDaemon asks the supervisor to stop (it stops the client too) and waits up to 5 s, then kills it. It
 // reports a supervisor that is still running afterwards, so `off` never claims a stop that failed.
+//
+// A supervisor blocked on the state lock (an auto-off racing a manual off) cannot stop its child, so the
+// child's own pid file is followed too, after the supervisor is gone and can no longer restart it.
 func stopDaemon(cfg *config.Config) error {
-	pid := daemonPID(cfg)
-	if pid == 0 {
-		_ = os.Remove(stPath(cfg, "client.pid"))
-		return nil
+	if pid := daemonPID(cfg); pid != 0 {
+		if err := stopPID(pid, "_daemon"); err != nil {
+			return err
+		}
 	}
+	if pid := readPID(stPath(cfg, "client.child")); pidIs(pid, "_client") {
+		if err := stopPID(pid, "_client"); err != nil {
+			return err
+		}
+	}
+	_ = os.Remove(stPath(cfg, "client.pid"))
+	_ = os.Remove(stPath(cfg, "client.child"))
+	return nil
+}
+
+// stopPID signals a process this tool started and waits for it to end. The identity is checked again before
+// the forced kill, because the number may have been reused while the polite signal was pending.
+func stopPID(pid int, marker string) error {
 	_ = syscall.Kill(pid, syscall.SIGTERM)
 	for i := 0; i < 25 && pidAlive(pid); i++ {
 		time.Sleep(200 * time.Millisecond)
 	}
-	if pidAlive(pid) {
+	if pidIs(pid, marker) {
 		_ = syscall.Kill(pid, syscall.SIGKILL)
 		time.Sleep(500 * time.Millisecond)
 	}
-	if pidAlive(pid) {
+	if pidIs(pid, marker) {
 		return fmt.Errorf("process %d did not stop", pid)
 	}
-	_ = os.Remove(stPath(cfg, "client.pid"))
 	return nil
 }
 

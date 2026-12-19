@@ -29,7 +29,7 @@ type UpCmd struct {
 	Duration string `arg:"" optional:"" help:"Turn everything off after this long, e.g. 90m, 5h, 2h30m (default from config: 5h)."`
 	Env      bool   `help:"Start the client and print shell export lines; change no system settings. Default on Linux."`
 	NoRoute  bool   `name:"no-route" help:"Start the client but leave this Mac's proxy, git and gh settings alone."`
-	Carriers int    `help:"Parallel connections to the relay." default:"0"`
+	Carriers *int   `help:"Parallel connections to the relay."`
 }
 
 // Run is the whole `up` sequence: login, node, client, test fetch, then routing.
@@ -38,8 +38,8 @@ func (u *UpCmd) Run(a *App) error {
 	if u.Duration != "" {
 		extra["duration"] = u.Duration
 	}
-	if u.Carriers > 0 {
-		extra["carriers"] = strconv.Itoa(u.Carriers)
+	if u.Carriers != nil { // a given value is validated like config and env, never silently dropped
+		extra["carriers"] = strconv.Itoa(*u.Carriers)
 	}
 	cfg, err := a.load(extra)
 	if err != nil {
@@ -82,7 +82,11 @@ func (u *UpCmd) Run(a *App) error {
 		return err
 	}
 	// The session is written before the node is acquired, so whatever the attempt acquires, `off` finds it.
-	if err := writeSession(cfg.Paths.State, &session{Pins: pins, Routed: routing}); err != nil {
+	pre := &session{Pins: pins, Routed: routing}
+	if working {
+		pre.Addr, pre.ID = old.Addr, old.ID // a renewal keeps addressing the node it is running on
+	}
+	if err := writeSession(cfg.Paths.State, pre); err != nil {
 		return err
 	}
 	// rollback undoes this attempt after a failure. It never touches a session that was already working.
@@ -92,7 +96,9 @@ func (u *UpCmd) Run(a *App) error {
 		}
 		bg, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
-		a.say(cfg, "start failed; undoing it")
+		if c := backend.CodeOf(cause); c != backend.ExitUsage && c != backend.ExitLogin {
+			a.say(cfg, "start failed; undoing it")
+		}
 		if err := router(cfg, a).Restore(); err != nil {
 			a.say(cfg, "could not restore this Mac's settings (%v); run `satmux-flight off`", err)
 			return cause
@@ -114,12 +120,8 @@ func (u *UpCmd) Run(a *App) error {
 	a.say(cfg, "getting a relay node (%s)...", be.Name())
 	ep, err := be.Up(ctx, key.Encode())
 	if err != nil {
-		if c := backend.CodeOf(err); c == backend.ExitUsage || c == backend.ExitLogin {
-			if !working {
-				_ = os.Remove(stPath(cfg, "session.json"))
-			}
-			return err
-		}
+		// Even a usage or login error can follow an acquisition (a node created, then a later step refused),
+		// so every failure takes the same undo; it leaves the session for `off` when the node cannot be ended.
 		return rollback(err)
 	}
 	addr := relayAddr(ep.Host, ep.Port)
@@ -137,12 +139,19 @@ func (u *UpCmd) Run(a *App) error {
 	}
 	ident := strings.Join([]string{addr, key.Fingerprint(), httpAddr(cfg), socksAddr(cfg), cfg.Get("carriers"), ghSock}, "|")
 	if daemonPID(cfg) != 0 && strings.TrimSpace(readFile(stPath(cfg, "client.endpoint"))) != ident {
-		a.say(cfg, "the client was started with other settings; restarting it")
-		if err := stopDaemon(cfg); err != nil {
-			return rollback(backend.Errf(backend.ExitClient, "run `satmux-flight off`", "could not stop the old client: %v", err))
-		}
+		// Replacing a working, possibly routed, client could leave the Mac pointing at nothing if the new one
+		// fails, so a changed setting needs an explicit `off` first.
+		return rollback(usageErr("a client is already running with other settings (relay, key, ports or carriers); run `satmux-flight off`, then `up` again"))
 	}
 	if daemonPID(cfg) == 0 {
+		for _, p := range []string{httpAddr(cfg), socksAddr(cfg)} {
+			if l, err := net.Listen("tcp", p); err != nil {
+				return rollback(backend.Errf(backend.ExitClient, "stop whatever uses it or change http_port/socks_port",
+					"%s is already in use by another program, so the client could not start: %v", p, err))
+			} else {
+				l.Close()
+			}
+		}
 		pid, err := a.spawn(cfg, "client.log", "_daemon", "--addr", addr,
 			"--carriers", cfg.Get("carriers"), "--http", httpAddr(cfg), "--socks", socksAddr(cfg), "--gh-sock", ghSock)
 		if err != nil {
@@ -247,7 +256,8 @@ func waitReady(ctx context.Context, cfg *config.Config, addr string, want int) e
 		if daemonPID(cfg) == 0 && time.Since(t0) > 3*time.Second { // ps may not yet show the new command line
 			return errors.New("the client process exited")
 		}
-		if st, err := fetchStatus(cfg); err == nil && st.Relay == addr {
+		child := readPID(stPath(cfg, "client.child"))
+		if st, err := fetchStatus(cfg); err == nil && st.Relay == addr && pidIs(child, "_client") {
 			if st.CarriersUp >= want || (st.CarriersUp >= 1 && time.Since(t0) >= 45*time.Second) {
 				return nil
 			}

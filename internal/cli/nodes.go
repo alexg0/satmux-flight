@@ -39,6 +39,7 @@ func (n *NodesCmd) Run(a *App) error {
 		return nil
 	}
 	var left []string
+	var leftNodes []fly.Node
 	for _, nd := range nodes {
 		tag := "leftover"
 		switch {
@@ -52,6 +53,7 @@ func (n *NodesCmd) Run(a *App) error {
 		fmt.Fprintf(a.Out, "%s  %s\n", nd.App, tag)
 		if nd.Leftover {
 			left = append(left, nd.App)
+			leftNodes = append(leftNodes, nd)
 		}
 	}
 	if !n.Delete {
@@ -71,7 +73,7 @@ func (n *NodesCmd) Run(a *App) error {
 			return &exitError{backend.ExitUsage, fmt.Errorf("nothing deleted")}
 		}
 	}
-	gone, err := f.DeleteLeftovers(ctx, left)
+	gone, err := f.DeleteLeftovers(ctx, leftNodes)
 	for _, g := range gone {
 		a.printf("deleted %s", g)
 	}

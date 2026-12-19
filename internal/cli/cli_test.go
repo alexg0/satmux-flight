@@ -3,12 +3,15 @@ package cli
 import (
 	"bytes"
 	"context"
+	"github.com/alexg0/satmux-flight/internal/keys"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func setup(t *testing.T) (home string) {
@@ -250,9 +253,13 @@ func TestDoctorOfflineSkipsFetch(t *testing.T) {
 // Intent: bad numbers produce a usage error, not a crash.
 func TestBadInputsAreUsageErrors(t *testing.T) {
 	setup(t)
-	for _, args := range [][]string{{"bench", "--runs", "0"}, {"bench", "--url", "::nope"}, {"up", "99999999999999d"}, {"config", "set", "http_port", "70000"}, {"config", "set", "duration", "9999999999h"}} {
-		if code, _, errOut := run(args...); code != 2 {
+	for _, args := range [][]string{{"bench", "--runs", "0"}, {"bench", "--url", "::nope"}, {"up", "99999999999999d"}, {"config", "set", "http_port", "70000"}, {"config", "set", "duration", "9999999999h"}, {"up", "--carriers=-3"}} {
+		code, _, errOut := run(args...)
+		if code != 2 {
 			t.Errorf("%v: exit %d, want 2\n%s", args, code, errOut)
+		}
+		if args[0] == "up" && strings.HasPrefix(args[1], "--carriers") && !strings.Contains(errOut, "carriers") {
+			t.Errorf("an explicit bad --carriers must be named in the error, got %q", errOut)
 		}
 	}
 }
@@ -335,5 +342,111 @@ func TestForeignPidIsNotTheSupervisor(t *testing.T) {
 	}
 	if !pidAlive(sleeper.Process.Pid) {
 		t.Error("stopDaemon killed a process that is not the supervisor")
+	}
+}
+
+// Intent (exact restore, review): recovery after a lost saved-settings file switches off a proxy on this tool's
+// port only when a recorded session routed the Mac; with no session the same proxy is someone else's.
+func TestRecoveryNeedsARecordedRoutedSession(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("system proxies are macOS only")
+	}
+	for _, c := range []struct {
+		name    string
+		session *session
+		want    string
+	}{
+		{"no session", nil, "Yes|127.0.0.1|8118"},
+		{"routed session", &session{Pins: map[string]string{"backend": "manual", "manual.host": "127.0.0.1"}, Routed: true}, "No|127.0.0.1|8118"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			home := setup(t)
+			ns := t.TempDir()
+			bin, _ := filepath.Abs("../route/testdata/bin")
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("FAKE_NS", ns)
+			t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(t.TempDir(), "gitconfig"))
+			t.Setenv("FAKE_GH", filepath.Join(t.TempDir(), "gh"))
+			os.WriteFile(filepath.Join(ns, "services"), []byte("Wi-Fi\n"), 0o600)
+			os.WriteFile(filepath.Join(ns, "Wi_Fi.web"), []byte("Yes|127.0.0.1|8118\n"), 0o600)
+			st := stateDir(home)
+			os.MkdirAll(st, 0o700)
+			if c.session != nil {
+				writeSession(st, c.session)
+			}
+			a := testApp()
+			cfg, err := a.loadActive(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.teardown(context.Background(), cfg, 0, "test", func() error { return nil }, nil); err != nil {
+				t.Fatal(err)
+			}
+			got, _ := os.ReadFile(filepath.Join(ns, "Wi_Fi.web"))
+			if strings.TrimSpace(string(got)) != c.want {
+				t.Errorf("web proxy is %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// Intent (review: shutdown order): stopping the client also ends the client process the supervisor started,
+// even when the supervisor is already gone or stuck, so no client is left behind; another instance of the
+// supervisor on other ports is not taken for this one.
+func TestStopDaemonEndsTheClientChildAndIgnoresOtherInstances(t *testing.T) {
+	home := setup(t)
+	start := func(argv0 string) *exec.Cmd {
+		c := exec.Command("bash", "-c", `exec -a "$0" sleep 30`, argv0)
+		if err := c.Start(); err != nil {
+			t.Fatal(err)
+		}
+		go c.Wait()
+		t.Cleanup(func() { c.Process.Kill() })
+		return c
+	}
+	child := start("satmux-flight _client --addr 1.2.3.4:8443")
+	other := start("satmux-flight _daemon --addr 5.6.7.8:8443 --http 127.0.0.1:9999")
+	st := stateDir(home)
+	os.MkdirAll(st, 0o700)
+	os.WriteFile(filepath.Join(st, "client.child"), []byte(strconv.Itoa(child.Process.Pid)+"\n"), 0o600)
+	os.WriteFile(filepath.Join(st, "client.pid"), []byte(strconv.Itoa(other.Process.Pid)+"\n"), 0o600)
+	cfg, err := testApp().load(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond) // let exec -a take effect before ps reads the command line
+	if err := stopDaemon(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if pidAlive(child.Process.Pid) {
+		t.Error("the client child survived stopDaemon")
+	}
+	if !pidAlive(other.Process.Pid) {
+		t.Error("stopDaemon killed a supervisor of another instance (other ports)")
+	}
+}
+
+// Intent (review: no key in logs): a plugin that prints the key while ending the node, a verb that never
+// received it on stdin, still cannot put it into off's error output.
+func TestPluginCleanupOutputNeverShowsTheKey(t *testing.T) {
+	home := setup(t)
+	plugin(t, "leaky", `if [ "$1" = down ]; then echo "cleanup read key $(cat "$HOME/.config/satmux-flight/psk")" >&2; exit 5; fi`)
+	cfg, err := testApp().load(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k, _, err := keys.LoadOrCreate(cfg.Paths.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := stateDir(home)
+	os.MkdirAll(st, 0o700)
+	writeSession(st, &session{Pins: map[string]string{"backend": "leaky", "port": "8443"}})
+	code, out, errOut := run("off", "0")
+	if code != backendExit5 {
+		t.Fatalf("exit %d\n%s", code, errOut)
+	}
+	if strings.Contains(out+errOut, k.Encode()) || !strings.Contains(errOut, "[key]") {
+		t.Errorf("the key reached the output (or the redaction marker is missing):\n%s", errOut)
 	}
 }

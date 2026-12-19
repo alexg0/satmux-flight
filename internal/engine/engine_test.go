@@ -98,3 +98,34 @@ func TestServeGhRefusesForeignSocketFolder(t *testing.T) {
 		t.Errorf("serveGh removed a path inside a folder it then refused: %v", err)
 	}
 }
+
+// Intent (review: gh socket lifecycle): the socket path is shared by every session of a user, so a second
+// session must refuse a live socket instead of unlinking it, while a stale socket file is cleared.
+func TestServeGhRefusesLiveIncumbentAndClearsStale(t *testing.T) {
+	dir, _ := os.MkdirTemp("/tmp", "sf-gh-")
+	defer os.RemoveAll(dir)
+	os.Chmod(dir, 0o700)
+	sock := filepath.Join(dir, "gh.sock")
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	stop, err := serveGh(sock, "127.0.0.1:1", log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := serveGh(sock, "127.0.0.1:1", log); err == nil {
+		t.Error("a second session took over a live socket")
+	}
+	if c, err := net.Dial("unix", sock); err != nil {
+		t.Errorf("the incumbent's socket was broken: %v", err)
+	} else {
+		c.Close()
+	}
+	stop()
+	stale, _ := net.Listen("unix", sock) // a socket file left behind by a dead process
+	stale.(*net.UnixListener).SetUnlinkOnClose(false)
+	stale.Close()
+	stop2, err := serveGh(sock, "127.0.0.1:1", log)
+	if err != nil {
+		t.Fatalf("stale socket not cleared: %v", err)
+	}
+	stop2()
+}

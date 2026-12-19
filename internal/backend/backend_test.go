@@ -193,6 +193,12 @@ esac`)
 	if err == nil || strings.Contains(err.Error(), "THE-KEY") || CodeOf(err) != ExitClient {
 		t.Errorf("up error must keep code 6 and hide the key: %v", err)
 	}
+	// Later verbs no longer receive the key, but a plugin may still echo it: the known key is hidden there too.
+	writePlugin(t, "echoer", `echo "cleanup saw THE-KEY" >&2; exit 5`)
+	e := &Plugin{PluginName: "echoer", Secret: "THE-KEY"}
+	if err := e.Destroy(context.Background()); err == nil || strings.Contains(err.Error(), "THE-KEY") {
+		t.Errorf("destroy error leaked the key: %v", err)
+	}
 }
 
 // Intent (spec): the ssh backend only accepts a Linux server; it never copies a binary to anything else.
@@ -212,6 +218,33 @@ func TestSSHDownIgnoresForeignPid(t *testing.T) {
 	t.Setenv("FAKE_REMOTE_HOME", home)
 	// A live process whose command line mentions "relay" but is not the relay: a loose match would signal it.
 	sleeper := exec.Command("sh", "-c", "sleep 30 & wait", "relay")
+	sleeper.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := sleeper.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Kill(-sleeper.Process.Pid, syscall.SIGKILL)
+	os.MkdirAll(filepath.Join(home, ".satmux-flight"), 0o700)
+	os.WriteFile(filepath.Join(home, ".satmux-flight", "pid"), []byte(strconv.Itoa(sleeper.Process.Pid)+"\n"), 0o600)
+	fakessh, _ := filepath.Abs("testdata/fakessh.sh")
+	s := &SSH{Host: "me@vps", Dir: ".satmux-flight", SSHBin: fakessh}
+	if st, _ := s.Status(context.Background()); !strings.Contains(st, "stopped") {
+		t.Errorf("a foreign pid was reported as the relay: %q", st)
+	}
+	if _, err := s.Down(context.Background(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Kill(sleeper.Process.Pid, 0); err != nil {
+		t.Errorf("down killed a process that is not the relay: %v", err)
+	}
+}
+
+// Intent (review: process identity): a relay of another folder or port on the same server is not this session's.
+func TestSSHDownIgnoresAnotherRelayInstance(t *testing.T) {
+	home := t.TempDir()
+	realHome, _ := filepath.EvalSymlinks(home) // the same folder as ours, only the port differs
+	t.Setenv("FAKE_REMOTE_HOME", home)
+	// The same program started elsewhere (another folder and port): matching on "relay --listen" alone would take it for ours.
+	sleeper := exec.Command("bash", "-c", `exec -a "$0/.satmux-flight/relay relay --listen :9999" sleep 30`, realHome)
 	sleeper.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := sleeper.Start(); err != nil {
 		t.Fatal(err)

@@ -110,16 +110,61 @@ func TestUpCreatesOnceAndReuses(t *testing.T) {
 	}
 }
 
-// Intent (spec): reuse a node only if its key matches. A new key re-keys the one app, never adds a second.
-func TestUpWithNewKeyRekeysSameApp(t *testing.T) {
+// Intent (spec): reuse a node only if its key matches. A different key leaves the app untouched (no new
+// secret, no redeploy, no second app) and says how to resolve it.
+func TestUpWithDifferentKeyLeavesTheAppAlone(t *testing.T) {
 	r := newRig(t)
-	ep, _ := r.f.Up(context.Background(), testKey)
-	ep2, err := r.f.Up(context.Background(), "ANOTHER-KEY")
-	if err != nil || ep2.ID != ep.ID {
-		t.Fatalf("%+v %v", ep2, err)
+	if _, err := r.f.Up(context.Background(), testKey); err != nil {
+		t.Fatal(err)
 	}
-	if r.count("apps create") != 1 || r.count("secrets import") != 2 || r.count("deploy") != 2 {
+	_, err := r.f.Up(context.Background(), "ANOTHER-KEY")
+	if err == nil || backend.CodeOf(err) != backend.ExitBackend || !strings.Contains(err.Error(), "off --now") {
+		t.Fatalf("want a backend error with a way out, got %v", err)
+	}
+	if r.count("apps create") != 1 || r.count("secrets import") != 1 || r.count("deploy") != 1 {
 		t.Errorf("calls:\n%s", strings.Join(r.calls(), "\n"))
+	}
+}
+
+// Intent (spec): nodes --delete deletes what was confirmed. An app that reuses a confirmed name but is a
+// different app (new id) is not what the person saw.
+func TestDeleteLeftoversSkipsReplacedApp(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	ep, _ := r.f.Up(ctx, testKey)
+	os.WriteFile(filepath.Join(r.fake, "apps"), []byte(ep.ID+"\nsatmux-temp-lax-abcdef\n"), 0o600)
+	listed, _ := r.f.Nodes(ctx)
+	t.Setenv("FAKE_ID_SUFFIX", "-replacement")
+	gone, err := r.f.DeleteLeftovers(ctx, []Node{listed[1]})
+	if err != nil || len(gone) != 0 {
+		t.Fatalf("deleted a replaced app: gone=%v err=%v", gone, err)
+	}
+}
+
+// Intent (spec, one app only): an app that already holds the proposed name is never taken for ours.
+func TestProposalNeverAdoptsAnExistingApp(t *testing.T) {
+	r := newRig(t)
+	t.Setenv("FAKE_CREATE_AMBIG", "1")
+	if _, err := r.f.Up(context.Background(), testKey); err == nil {
+		t.Fatal("create failure not reported")
+	}
+	// Fly did not make the proposed app in this variant: it is absent, so the record is forgotten.
+	os.WriteFile(filepath.Join(r.fake, "apps"), []byte("satmux-temp-lax-abcdef\n"), 0o600)
+	if _, err := r.f.Down(context.Background(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if left := strings.Join(r.apps(), " "); !strings.Contains(left, "lax-abcdef") {
+		t.Errorf("deleted an app this tool never made: %s", left)
+	}
+}
+
+// Intent (spec): a region list that Fly returned is final; none of ours in it is reported, not guessed.
+func TestAutoRegionWithNoOfferedRegionIsAnError(t *testing.T) {
+	r := newRig(t)
+	t.Setenv("FAKE_REGIONS", "xyz")
+	_, err := r.f.Up(context.Background(), testKey)
+	if err == nil || r.count("apps create") != 0 {
+		t.Fatalf("err=%v creates=%d", err, r.count("apps create"))
 	}
 }
 
@@ -163,7 +208,7 @@ func TestOwnershipAndLeftovers(t *testing.T) {
 	if len(nodes) != 2 || !nodes[0].Current || !nodes[1].Leftover || nodes[1].Owned {
 		t.Errorf("nodes %+v", nodes)
 	}
-	gone, err := r.f.DeleteLeftovers(ctx, []string{"satmux-temp-lax-abcdef"})
+	gone, err := r.f.DeleteLeftovers(ctx, []Node{nodes[1]})
 	if err != nil || len(gone) != 1 || gone[0] != "satmux-temp-lax-abcdef" {
 		t.Fatalf("gone=%v err=%v", gone, err)
 	}
@@ -313,7 +358,8 @@ func TestDeleteLeftoversOnlyConfirmedNames(t *testing.T) {
 	ctx := context.Background()
 	ep, _ := r.f.Up(ctx, testKey)
 	os.WriteFile(filepath.Join(r.fake, "apps"), []byte(ep.ID+"\nsatmux-temp-lax-abcdef\nsatmux-temp-sin-123abc\n"), 0o600)
-	gone, err := r.f.DeleteLeftovers(ctx, []string{"satmux-temp-lax-abcdef", ep.ID})
+	listed, _ := r.f.Nodes(ctx)
+	gone, err := r.f.DeleteLeftovers(ctx, []Node{listed[1], listed[0]}) // the current node is confirmed too, and must stay
 	if err != nil || len(gone) != 1 || gone[0] != "satmux-temp-lax-abcdef" {
 		t.Fatalf("gone=%v err=%v (the current node and unconfirmed nodes must stay)", gone, err)
 	}

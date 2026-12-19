@@ -116,7 +116,7 @@ func (r *Router) store(s *Saved) error {
 // gitGet reads git's http.proxy. `git config --get` exits 1 when the key is simply unset; any other failure
 // means the value is unknown, and routing must not guess "unset" because restore would then delete it.
 func gitGet() (Value, error) {
-	out, err := run("git", "config", "--global", "--get", "http.proxy")
+	out, err := run("git", "config", "--global", "--get-all", "--null", "http.proxy")
 	if err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) && ee.ExitCode() == 1 {
@@ -124,16 +124,21 @@ func gitGet() (Value, error) {
 		}
 		return Value{}, fmt.Errorf("cannot read git's http.proxy: %w", err)
 	}
-	return Value{Set: true, Value: strings.TrimSpace(out)}, nil
+	// --null keeps the value byte for byte (no trimming) and shows a setting written more than once, which
+	// one `git config` write could not put back.
+	vals := strings.Split(strings.TrimSuffix(out, "\x00"), "\x00")
+	if len(vals) != 1 {
+		return Value{}, fmt.Errorf("git's http.proxy is set %d times; remove the extra entries first so it can be restored exactly", len(vals))
+	}
+	return Value{Set: true, Value: vals[0]}, nil
 }
 
+// ghGet reads gh's http_unix_socket. gh has a default of "" for it, so an unset key answers with exit 0 and
+// empty output; any failure therefore means the value is unknown. gh cannot unset a key, so "unset" and
+// "empty" are one state and restore writes the empty value back, which gh treats as unset.
 func ghGet() (Value, error) {
 	out, err := run("gh", "config", "get", "http_unix_socket")
 	if err != nil {
-		var ee *exec.ExitError
-		if errors.As(err, &ee) && ee.ExitCode() == 1 && strings.TrimSpace(out) == "" {
-			return Value{}, nil
-		}
 		return Value{}, fmt.Errorf("cannot read gh's http_unix_socket: %w", err)
 	}
 	if v := strings.TrimSpace(out); v != "" {

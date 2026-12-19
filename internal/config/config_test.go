@@ -214,3 +214,26 @@ func TestRejectsOutOfRangeNumbers(t *testing.T) {
 		delete(e, EnvName(k))
 	}
 }
+
+// Intent (review: single-key edits): an assignment-looking line inside a multi-line string, or a table written
+// with a quoted name, is never edited or duplicated; the file stays as it was and Set reports an error.
+func TestSetRefusesStructureLineEditingCannotSee(t *testing.T) {
+	cases := []struct{ name, text, key, val string }{
+		{"multiline string", "note = \"\"\"\nport = 1234\n\"\"\"\n", "port", "9100"},
+		{"quoted table", "[\"fly\"]\nregion = \"lhr\"\n", "fly.region", "ams"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "config.toml")
+			if err := os.WriteFile(p, []byte(c.text), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := Set(p, c.key, c.val); err == nil {
+				t.Error("Set edited a file it cannot edit safely")
+			}
+			if got, _ := os.ReadFile(p); string(got) != c.text {
+				t.Errorf("file changed: %q", got)
+			}
+		})
+	}
+}
