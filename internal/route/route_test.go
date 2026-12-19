@@ -648,3 +648,115 @@ func TestGhRestoreFromAnotherWorkingDirectory(t *testing.T) {
 		t.Errorf("restore wrote into the other directory: %v", ents)
 	}
 }
+
+type stopped struct{}
+
+// stopAt makes the first gh write stop, as a crash would, at the named point.
+func stopAt(t *testing.T, stage string) {
+	t.Helper()
+	ghInterrupt = func(s string) {
+		if s == stage {
+			panic(stopped{})
+		}
+	}
+	t.Cleanup(func() { ghInterrupt = func(string) {} })
+}
+
+func enableUntilStopped(r *Router) (crashed bool) {
+	defer func() {
+		if v := recover(); v != nil {
+			if _, ok := v.(stopped); !ok {
+				panic(v)
+			}
+			crashed = true
+		}
+	}()
+	_ = r.Enable(Options{Gh: true}, target)
+	return false
+}
+
+// Intent (review: first write interrupted): with no gh config and no directory, a process that stops after the
+// directory is made but before the rename, or after the rename, leaves nothing behind once restore runs: no
+// file, no directory and no temporary copy.
+func TestGhFirstWriteStoppedAtEachPointLeavesNothingAfterRestore(t *testing.T) {
+	for _, stage := range []string{"before-rename", "after-rename"} {
+		t.Run(stage, func(t *testing.T) {
+			e := newEnv(t)
+			e.services("Wi-Fi")
+			root := t.TempDir()
+			t.Setenv("GH_CONFIG_DIR", filepath.Join(root, "new", "gh"))
+			stopAt(t, stage)
+			r := &Router{SavedPath: e.saved}
+			if !enableUntilStopped(r) {
+				t.Fatal("the write did not reach the stopping point")
+			}
+			if err := r.Restore(); err != nil {
+				t.Fatal(err)
+			}
+			if ents, _ := os.ReadDir(root); len(ents) != 0 {
+				t.Errorf("stopped %s: left %v behind", stage, ents)
+			}
+		})
+	}
+}
+
+// Intent (review: verified target): a config path replaced by a symbolic link after routing started, or a
+// directory that now resolves elsewhere, is neither written through nor removed; restore refuses and keeps its
+// record, and an ordinary unrelated edit to the saved file is still restored.
+func TestGhRestoreRefusesAReplacedTargetAndKeepsItsRecord(t *testing.T) {
+	setup := func(t *testing.T) (*env, *Router, string) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		e.gh1("editor: vim\n")
+		r := &Router{SavedPath: e.saved}
+		if err := r.Enable(Options{Gh: true}, target); err != nil {
+			t.Fatal(err)
+		}
+		return e, r, filepath.Dir(e.gh)
+	}
+	t.Run("leaf becomes a symlink", func(t *testing.T) {
+		e, r, _ := setup(t)
+		other := filepath.Join(t.TempDir(), "other.yml")
+		os.WriteFile(other, []byte("precious: yes\n"), 0o600)
+		os.Remove(e.gh)
+		os.Symlink(other, e.gh)
+		if err := r.Restore(); err == nil {
+			t.Fatal("restore went through a symlink")
+		}
+		if b, _ := os.ReadFile(other); string(b) != "precious: yes\n" {
+			t.Errorf("the link target was written: %q", b)
+		}
+		if !r.Active() {
+			t.Error("the saved record was dropped")
+		}
+	})
+	t.Run("directory retargeted", func(t *testing.T) {
+		e, r, dir := setup(t)
+		elsewhere := t.TempDir()
+		os.WriteFile(filepath.Join(elsewhere, "config.yml"), []byte("other: config\n"), 0o600)
+		moved := dir + ".moved"
+		os.Rename(dir, moved)
+		os.Symlink(elsewhere, dir)
+		if err := r.Restore(); err == nil {
+			t.Fatal("restore went through a retargeted directory")
+		}
+		if b, _ := os.ReadFile(filepath.Join(elsewhere, "config.yml")); string(b) != "other: config\n" {
+			t.Errorf("the retargeted directory was written: %q", b)
+		}
+		os.Remove(dir)
+		os.Rename(moved, dir)
+		if err := r.Restore(); err != nil {
+			t.Fatalf("once the path is the saved one again, restore works: %v", err)
+		}
+		if e.ghBytes() != "editor: vim\n" {
+			t.Errorf("got %q", e.ghBytes())
+		}
+	})
+	t.Run("unrelated edit is still fine", func(t *testing.T) {
+		e, r, _ := setup(t)
+		os.WriteFile(e.gh, append([]byte(e.ghBytes()), []byte("pager: less\n")...), 0o640)
+		if err := r.Restore(); err != nil || e.ghBytes() != "editor: vim\npager: less\n" {
+			t.Errorf("%v %q", err, e.ghBytes())
+		}
+	})
+}

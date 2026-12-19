@@ -168,6 +168,9 @@ type ghFile struct {
 	PostSum string `json:"post_sum,omitempty"`
 	// NewDir is the highest directory routing had to create for a file that did not exist.
 	NewDir string `json:"new_dir,omitempty"`
+	// RealDir is the config directory with every symbolic link resolved, as it was when routing started. A path
+	// that resolves elsewhere later, or a leaf that has become a link, is not the file that was saved.
+	RealDir string `json:"real_dir,omitempty"`
 }
 
 // ghConfigPath names gh's config file as an absolute path. A relative GH_CONFIG_DIR or XDG_CONFIG_HOME would
@@ -240,6 +243,9 @@ func ghGet() (Value, *ghFile, error) {
 		return refuse("config file is a symbolic link", errors.New(path))
 	}
 	f := &ghFile{Path: path}
+	if f.RealDir, err = realParent(path); err != nil {
+		return refuse("config directory cannot be resolved", err)
+	}
 	var text string
 	if b, rerr := os.ReadFile(path); rerr == nil {
 		f.Existed, f.Bytes, text = true, b, string(b)
@@ -268,6 +274,44 @@ func ghGet() (Value, *ghFile, error) {
 		return refuse("gh and its config file disagree", fmt.Errorf("gh reports %q, file holds %q", strings.TrimSpace(out), raw))
 	}
 	return Value{Set: len(idx) == 1, Value: raw}, f, nil
+}
+
+// realParent resolves every symbolic link in a file's directory, or in its deepest existing ancestor when the
+// directory is not made yet, and appends the part that does not exist.
+func realParent(path string) (string, error) {
+	d, rest := filepath.Dir(path), ""
+	for {
+		if real, err := filepath.EvalSymlinks(d); err == nil {
+			return filepath.Join(real, rest), nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		if filepath.Dir(d) == d {
+			return "", errors.New("no existing ancestor")
+		}
+		rest = filepath.Join(filepath.Base(d), rest)
+		d = filepath.Dir(d)
+	}
+}
+
+// ghTarget refuses a saved config path that no longer names the file that was saved: a leaf that has become a
+// symbolic link, or a directory chain that now resolves somewhere else. Writes and restores go through it, and
+// a refusal keeps the saved record.
+func ghTarget(f *ghFile) error {
+	if f == nil || !filepath.IsAbs(f.Path) || f.RealDir == "" {
+		return errors.New("gh's saved config file record is missing, relative or unverified, so its setting cannot be changed exactly")
+	}
+	if fi, err := os.Lstat(f.Path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("gh's config file %s is now a symbolic link, not the file that was saved; nothing was changed", f.Path)
+	}
+	real, err := realParent(f.Path)
+	if err != nil {
+		return fmt.Errorf("cannot resolve gh's config directory: %w", err)
+	}
+	if real != f.RealDir {
+		return fmt.Errorf("gh's config directory now resolves to %s, not %s where it was saved; nothing was changed", real, f.RealDir)
+	}
+	return nil
 }
 
 func fileSum(b []byte) string {
@@ -451,24 +495,32 @@ func withKeyLine(text, line string) (string, error) {
 	return strings.Join(lines, "\n"), nil
 }
 
+// ghInterrupt is a test seam: it is called at the named points of the first write so a test can stop the
+// process exactly there, as a crash would.
+var ghInterrupt = func(stage string) {}
+
+// tempName is the one temporary copy replaceFile uses, so an interrupted replacement can be found and removed.
+func tempName(path string) string { return path + ".satmux-flight-new" }
+
 // replaceFile writes data beside path and renames it over, so an interrupted write never leaves a truncated
 // config file.
 func replaceFile(path string, data []byte, mode os.FileMode) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".satmux-flight-*")
-	if err != nil {
-		return err
-	}
-	name := tmp.Name()
-	_, werr := tmp.Write(data)
-	cerr := tmp.Close()
-	if err := errors.Join(werr, cerr, os.Chmod(name, mode)); err != nil {
+	name := tempName(path)
+	_ = os.Remove(name)
+	if err := os.WriteFile(name, data, mode); err != nil {
 		_ = os.Remove(name)
 		return err
 	}
+	if err := os.Chmod(name, mode); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	ghInterrupt("before-rename")
 	if err := os.Rename(name, path); err != nil {
 		_ = os.Remove(name)
 		return err
 	}
+	ghInterrupt("after-rename")
 	return nil
 }
 
@@ -477,8 +529,8 @@ func replaceFile(path string, data []byte, mode os.FileMode) error {
 // afterwards, restore can tell the file is routing's own, or that the write never happened.
 func (r *Router) writeGhSocket(saved *Saved, sock string) error {
 	f := saved.GhFile
-	if f == nil || !filepath.IsAbs(f.Path) {
-		return errors.New("gh's saved config file record is missing or not absolute; its setting was not changed")
+	if err := ghTarget(f); err != nil {
+		return err
 	}
 	cur, err := os.ReadFile(f.Path)
 	missing := errors.Is(err, os.ErrNotExist)
@@ -539,17 +591,20 @@ func (r *Router) writeGhSocket(saved *Saved, sock string) error {
 // which keeps the saved record for a retry.
 func (r *Router) restoreGh(saved *Saved) error {
 	f := saved.GhFile
-	if f == nil || !filepath.IsAbs(f.Path) {
-		return errors.New("gh's saved config file record is missing or not an absolute path, so its setting cannot be restored exactly")
+	if err := ghTarget(f); err != nil {
+		return err
 	}
+	_ = os.Remove(tempName(f.Path)) // a replacement that was stopped before its rename
 	cur, err := os.ReadFile(f.Path)
 	missing := errors.Is(err, os.ErrNotExist)
 	if err != nil && !missing {
 		return fmt.Errorf("cannot read gh's config file %s: %w", f.Path, err)
 	}
 	switch {
-	case missing && !f.Existed, !missing && f.Existed && bytes.Equal(cur, f.Bytes):
-		return nil // already as it was, or the write never happened
+	case missing && !f.Existed:
+		return removeGhFile(f) // the write never happened; take away any directory made for it
+	case !missing && f.Existed && bytes.Equal(cur, f.Bytes):
+		return nil // already as it was
 	case missing && f.Existed:
 		return writeGhFile(f)
 	case f.PostSum != "" && fileSum(cur) == f.PostSum:
