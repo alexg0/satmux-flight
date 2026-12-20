@@ -3,12 +3,19 @@ name: release
 on:
   push:
     tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (e.g. v0.1.0) to attach the npm tarball to
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   release:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write # create the GitHub release
@@ -45,12 +52,18 @@ jobs:
 
   npm:
     needs: release
+    # Run after release succeeds on a tag push, or on workflow_dispatch to attach the npm tarball to an existing release without moving its tag.
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.release.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write # attach the npm tarball to the release
       id-token: write # npm trusted publishing and provenance
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
       - uses: actions/setup-node@v4
         with:
           node-version: 24 # trusted publishing needs Node 22.14+ and npm 11.5.1+
@@ -59,21 +72,30 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          case "$RELEASE_TAG" in
+            v*.*.*) ;;
+            *) echo "::error::tag '$RELEASE_TAG' must match vX.Y.Z"; exit 1 ;;
+          esac
+          version="${RELEASE_TAG#v}"
+          have="$(node -p "require('./package.json').version")"
+          if [ "$version" != "$have" ]; then
+            echo "::error::tag $RELEASE_TAG does not match package.json version $have"
+            exit 1
+          fi
           mkdir "$RUNNER_TEMP/release"
-          gh release download "$GITHUB_REF_NAME" --dir "$RUNNER_TEMP/release" --pattern '*.tar.gz' --pattern checksums.txt
+          gh release download "$RELEASE_TAG" --dir "$RUNNER_TEMP/release" --pattern '*.tar.gz' --pattern checksums.txt
           (cd "$RUNNER_TEMP/release" && sha256sum --check --ignore-missing checksums.txt)
           scripts/stage-npm.sh archives "$RUNNER_TEMP/release"
           node scripts/check-npm-pack.js
           mkdir -p "$RUNNER_TEMP/out" # npm pack does not create its destination directory
           npm pack --pack-destination "$RUNNER_TEMP/out"
           (cd "$RUNNER_TEMP/out" && sha256sum "satmux-flight-$version.tgz" | tee "satmux-flight-$version.tgz.sha256")
-          gh release upload "$GITHUB_REF_NAME" "$RUNNER_TEMP/out/satmux-flight-$version.tgz" "$RUNNER_TEMP/out/satmux-flight-$version.tgz.sha256" --clobber
+          gh release upload "$RELEASE_TAG" "$RUNNER_TEMP/out/satmux-flight-$version.tgz" "$RUNNER_TEMP/out/satmux-flight-$version.tgz.sha256" --clobber
       - name: Publish to npm (trusted publishing)
         env:
           TRUSTED: ${{ vars.NPM_TRUSTED_PUBLISHING }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          version="${RELEASE_TAG#v}"
           if [ "$TRUSTED" != "true" ]; then
             echo "::notice title=npm publish skipped::Trusted publishing is not on. Publish satmux-flight-$version.tgz by hand once, add this repository and release.yml as a trusted publisher on npmjs.com, then set the repository variable NPM_TRUSTED_PUBLISHING to true."
             exit 0
