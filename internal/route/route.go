@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/alexg0/satmux-flight/internal/sysproxy"
 )
@@ -975,7 +976,6 @@ func (r *Router) restoreGh(saved *Saved) error {
 		}
 		return errors.New("gh's config file still selects routing's socket in a form that cannot be edited exactly, so it was not restored; fix it by hand and run `satmux-flight off` again")
 	}
-	r.logf("gh's config file changed during the session; only its http_unix_socket line was put back")
 	next, err := withKeyLine(string(cur), f.KeyLine)
 	if err != nil {
 		return fmt.Errorf("gh's config file cannot be restored exactly (%v); fix it by hand and run `satmux-flight off` again", err)
@@ -989,21 +989,60 @@ func (r *Router) restoreGh(saved *Saved) error {
 	if !missing {
 		mode = os.FileMode(was.mode)
 	}
-	return replaceFile(f, []byte(next), mode, func() error { return r.store(saved) }, was)
+	if err := replaceFile(f, []byte(next), mode, func() error { return r.store(saved) }, was); err != nil {
+		return err
+	}
+	r.logf("gh's config file changed during the session; only its http_unix_socket line was put back")
+	return nil
 }
 
-// ghReadsOriginal reports an error unless gh, reading text from a scratch config directory, sees the setting
-// that keyLine held (an empty keyLine means the key was absent).
+// ghReadsOriginal reports an error unless gh, reading text, sees the setting that keyLine held (an empty keyLine
+// means the key was absent). The text reaches gh through a named pipe in a scratch directory, so no copy of the
+// person's config is ever written to disk and nothing is left behind to find if the check is interrupted; the
+// directory holds only the empty pipe.
 func ghReadsOriginal(text, keyLine string) error {
 	dir, err := os.MkdirTemp("", "satmux-gh-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(dir)
-	if err := os.WriteFile(filepath.Join(dir, "config.yml"), []byte(text), 0o600); err != nil {
+	pipe := filepath.Join(dir, "config.yml")
+	if err := syscall.Mkfifo(pipe, 0o600); err != nil {
 		return err
 	}
+	ghInterrupt("verify-pipe")
+	stop, done := make(chan struct{}), make(chan struct{})
+	// gh may read its config more than once, so the text is served until gh has exited.
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			w, err := os.OpenFile(pipe, os.O_WRONLY, 0)
+			if err != nil {
+				return
+			}
+			w.WriteString(text)
+			w.Close()
+		}
+	}()
 	eff, err := runGh(dir, "config", "get", "http_unix_socket")
+	close(stop)
+	// A writer blocked in open for a reader that will not come is released by a reader that reads nothing.
+	for released := false; !released; {
+		select {
+		case <-done:
+			released = true
+		default:
+			if r, rerr := os.OpenFile(pipe, os.O_RDONLY|syscall.O_NONBLOCK, 0); rerr == nil {
+				r.Close()
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
 	if err != nil {
 		return err
 	}

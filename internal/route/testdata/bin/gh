@@ -6,7 +6,7 @@
 f="$GH_CONFIG_DIR/config.yml"
 case "$1 $2" in
   "config get")
-    [ -f "$f" ] && sed -n "s/^http_unix_socket: *//p" "$f" | head -1 | sed -e "s/^'\(.*\)'\$/\1/" -e 's/^"\(.*\)"$/\1/' || true ;;
+    [ -e "$f" ] && sed -n "s/^http_unix_socket: *//p" "$f" | head -1 | sed -e "s/^'\(.*\)'\$/\1/" -e 's/^"\(.*\)"$/\1/' || true ;;
   "config set")
     mkdir -p "$GH_CONFIG_DIR"
     [ -f "$f" ] || printf 'version: 1\ngit_protocol: https\n' >"$f"

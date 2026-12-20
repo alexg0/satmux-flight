@@ -2052,3 +2052,56 @@ func TestGhRestoreChecksWhatGhWouldReadBeforeTheOneKeyEdit(t *testing.T) {
 		t.Errorf("restore edited a file whose effective setting it could not put back: %v active=%v %q", err, r.Active(), e.ghBytes())
 	}
 }
+
+// Intent (review: no untracked copy of the person's gh config): the text gh is asked about is never written
+// to disk; while gh reads it the scratch directory holds only a named pipe, and the directory is gone after.
+func TestGhVerificationLeavesNoCopyOfTheConfigOnDisk(t *testing.T) {
+	realGh(t)
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	var seen []os.FileMode
+	ghInterrupt = func(stage string) {
+		if stage != "verify-pipe" {
+			return
+		}
+		dirs, _ := filepath.Glob(filepath.Join(tmp, "satmux-gh-*"))
+		for _, d := range dirs {
+			es, _ := os.ReadDir(d)
+			for _, e := range es {
+				fi, _ := e.Info()
+				seen = append(seen, fi.Mode())
+			}
+		}
+	}
+	t.Cleanup(func() { ghInterrupt = func(string) {} })
+	if err := ghReadsOriginal("editor: vim\nhttp_unix_socket: /x.sock\n", "http_unix_socket: /x.sock"); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 1 || seen[0]&os.ModeNamedPipe == 0 {
+		t.Errorf("the scratch directory held %v instead of one named pipe", seen)
+	}
+	if left, _ := filepath.Glob(filepath.Join(tmp, "satmux-gh-*")); len(left) != 0 {
+		t.Errorf("scratch directory left behind: %v", left)
+	}
+}
+
+// Intent (review: success is announced only after the write): a refused one-key restore does not say the
+// socket line was put back.
+func TestGhRefusedOneKeyRestoreDoesNotAnnounceSuccess(t *testing.T) {
+	e := newEnv(t)
+	e.services("Wi-Fi")
+	e.gh1("editor: vim\n")
+	var log strings.Builder
+	r := &Router{SavedPath: e.saved, Log: func(f string, a ...any) { fmt.Fprintf(&log, f+"\n", a...) }}
+	if err := r.Enable(Options{Gh: true}, target); err != nil {
+		t.Fatal(err)
+	}
+	realGh(t)
+	os.WriteFile(e.gh, []byte("editor: vim\nhttp_unix_socket: "+target.GhSocket+"\n\"http_unix_\\x73ocket\": "+target.GhSocket+"\n"), 0o600)
+	if err := r.Restore(); err == nil {
+		t.Fatal("restore reported success")
+	}
+	if strings.Contains(log.String(), "was put back") {
+		t.Errorf("a refused restore announced success: %q", log.String())
+	}
+}
