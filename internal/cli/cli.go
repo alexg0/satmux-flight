@@ -71,10 +71,14 @@ type App struct {
 	degraded bool
 }
 
+// executable names the program started for the background processes (client, reaper). Tests replace it so a
+// start never runs the test binary itself, which would run the whole suite again as a background process.
+var executable = os.Executable
+
 // Run parses args and runs the selected command, returning the process exit code.
 func Run(version string, args []string, out, errw io.Writer) int {
 	var c CLI
-	self, _ := os.Executable()
+	self, _ := executable()
 	app := &App{Version: version, Globals: &c.Globals, Out: out, Err: errw, In: os.Stdin, Self: self}
 	exited := -1
 	parser, err := kong.New(&c,

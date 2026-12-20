@@ -993,10 +993,10 @@ func (f *Fly) Reap(ctx context.Context) (pending bool, err error) {
 // still ahead. An app that cannot be confirmed as the one this tool made is left alone and its record kept.
 func (f *Fly) reapKept(ctx context.Context) (pending bool, err error) {
 	k := f.Kept()
-	if k == nil || !k.Maker || k.Expires.IsZero() {
+	if k == nil || !k.Maker || k.DeleteAt.IsZero() {
 		return false, nil
 	}
-	if !k.Expired(f.now()) {
+	if f.now().Before(k.DeleteAt) {
 		return true, nil
 	}
 	rows, err := f.appRows(ctx)
@@ -1007,7 +1007,7 @@ func (f *Fly) reapKept(ctx context.Context) (pending bool, err error) {
 		// A list that does not show the app is not proof it is gone: this login or token may be unable to see
 		// it, and a hidden app still bills. The deletion stays owed and is tried again for a day after the
 		// expiry; after that the record stays for `node drop --forget` and the person is told.
-		if f.now().Before(k.Expires.Add(keptRetryFor)) {
+		if f.now().Before(k.DeleteAt.Add(keptRetryFor)) {
 			return true, nil
 		}
 		f.logf("the kept node %s expired but Fly did not show the app this tool made for a day; it was not deleted and its record was kept (`satmux-flight node drop` or `node drop --forget`)", k.App)
@@ -1206,7 +1206,7 @@ func (f *Fly) provision(ctx context.Context, app, region, key string) (string, e
 		return "", e
 	}
 	expiry := f.expirySecret(app)
-	if f.readFile("key-"+app) != f.keyID(app, key) || expiry != "" && f.readFile("kept-pushed") != expiry {
+	if f.readFile("key-"+app) != f.keyID(app, key) || expiry != "" && f.deadlineUnsettled(app) {
 		// SATMUX_FLIGHT_KEY on stdin only; the value never reaches an argument list or a log.
 		if r := f.run(ctx, quick, "SATMUX_FLIGHT_KEY="+key+"\n"+expiry+"\n", "secrets", "import", "--stage", "-a", app); r.err != nil {
 			return "", f.fail("fly secrets import", redact(r, key))
@@ -1247,11 +1247,6 @@ func (f *Fly) provision(ctx context.Context, app, region, key string) (string, e
 		}
 		if err := f.writeFile("key-"+app, f.keyID(app, key)); err != nil {
 			return "", err
-		}
-		if expiry != "" {
-			if err := f.writeFile("kept-pushed", expiry); err != nil {
-				return "", err
-			}
 		}
 	}
 	ip, err = f.ipv4(ctx, app)

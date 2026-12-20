@@ -638,7 +638,7 @@ func TestKeepSettlesAProposalForAnAppItVerifiedAsItsOwn(t *testing.T) {
 	k := r.keep()
 	os.Remove(filepath.Join(r.f.dir(), "kept-app"))
 	os.Remove(filepath.Join(r.f.dir(), "owned-apps")) // the create failed between recording the id and ownership
-	os.Remove(filepath.Join(r.f.dir(), "kept-maker"))
+	os.Remove(filepath.Join(r.f.dir(), lifecycleFile))
 	r.f.writeFile(keptProposal, k.App+" "+itoa(r.now.Unix()))
 	before := r.count("apps create")
 	got, _, err := r.f.Keep(context.Background(), keptKey(t))
@@ -906,7 +906,7 @@ func TestIncompleteLocalCleanupIsReportedAndRetryable(t *testing.T) {
 	k := r.keep()
 	app, id := r.f.KeptID()
 	// a directory where a record file should be makes its removal fail
-	marker := filepath.Join(r.f.dir(), "kept-maker")
+	marker := filepath.Join(r.f.dir(), lifecycleFile)
 	os.Remove(marker)
 	os.MkdirAll(filepath.Join(marker, "x"), 0o700)
 	err := r.f.ForgetKept(app, id)
@@ -920,7 +920,7 @@ func TestIncompleteLocalCleanupIsReportedAndRetryable(t *testing.T) {
 
 	r2 := newRig(t)
 	k2 := r2.keep()
-	m2 := filepath.Join(r2.f.dir(), "kept-maker")
+	m2 := filepath.Join(r2.f.dir(), lifecycleFile)
 	os.Remove(m2)
 	os.MkdirAll(filepath.Join(m2, "x"), 0o700)
 	msg, err := r2.drop()
@@ -952,7 +952,7 @@ func TestForgetKeepsThePointerWhileTheIdCannotBeRemoved(t *testing.T) {
 // so a retry grants that authority instead of provisioning an app nothing will delete.
 func TestInterruptedCreateKeepsItsProposalUntilTheMakerIsArmed(t *testing.T) {
 	r := newRig(t)
-	maker := filepath.Join(r.f.dir(), "kept-maker")
+	maker := filepath.Join(r.f.dir(), lifecycleFile)
 	os.MkdirAll(filepath.Join(maker, "x"), 0o700)
 	if _, _, err := r.f.Keep(context.Background(), keptKey(t)); err == nil {
 		t.Fatal("keep succeeded though the maker record could not be written")
@@ -1033,8 +1033,11 @@ func TestRetryAfterAnInterruptedKeepKeepsTheExpiryArmed(t *testing.T) {
 	if _, created, err := r.f.Keep(context.Background(), keptKey(t)); err == nil || !created {
 		t.Fatalf("expected a failed provision after the create: created=%v err=%v", created, err)
 	}
-	if k := r.f.Kept(); k == nil || !k.Maker || k.Expires.IsZero() {
+	if k := r.f.Kept(); k == nil || !k.Maker || k.DeleteAt.IsZero() {
 		t.Fatalf("after the failed keep: %+v", k)
+	}
+	if r.spawn == 0 {
+		t.Error("the deletion was not scheduled before the billed provisioning that failed")
 	}
 	t.Setenv("FAKE_FAIL", "")
 	k, created, err := r.f.Keep(context.Background(), keptKey(t))
@@ -1044,6 +1047,26 @@ func TestRetryAfterAnInterruptedKeepKeepsTheExpiryArmed(t *testing.T) {
 	r.now = r.now.Add(DefaultKeptTTL + time.Minute)
 	if pending, err := r.f.Reap(context.Background()); err != nil || pending || r.count("apps destroy") != 1 {
 		t.Errorf("the retried node was not deleted at expiry: pending=%v err=%v destroys=%d", pending, err, r.count("apps destroy"))
+	}
+}
+
+// Intent (reviewer finding): the deletion is scheduled at the durable maker transition, before anything that
+// bills starts, so an address that was allocated and a deploy that then failed still have the cleanup running
+// without anyone invoking the reaper.
+func TestCleanupIsScheduledBeforeBilledProvisioningAndSurvivesItsFailure(t *testing.T) {
+	r := newRig(t)
+	t.Setenv("FAKE_FAIL", "machine list")
+	if _, _, err := r.f.Keep(context.Background(), keptKey(t)); err == nil {
+		t.Fatal("keep succeeded though the machine could not be checked")
+	}
+	if r.count("ips allocate-v4") != 1 {
+		t.Fatalf("the failure did not come after the address was allocated:\n%s", strings.Join(r.calls(), "\n"))
+	}
+	if r.spawn == 0 {
+		t.Error("the process that deletes the node at its deadline was not started before the address was allocated")
+	}
+	if k := r.f.Kept(); k == nil || !k.Maker || k.DeleteAt.IsZero() {
+		t.Errorf("no deletion deadline is recorded for the billed node: %+v", k)
 	}
 }
 
@@ -1127,51 +1150,63 @@ func TestTheNodeIsToldItsDeadlineAndExtendMovesIt(t *testing.T) {
 	}
 }
 
-// Intent (reviewer finding, captain's approved expiry): this computer never deletes at a deadline earlier than
-// one the node may hold. A shortened deadline Fly did not accept, or an extension Fly accepted that this
-// computer could not record, both leave the later deadline in force, and a retry settles it.
+// Intent (reviewer finding, captain's approved expiry): this computer never deletes before a deadline the node
+// may still hold, however many updates fail, and the deadline shown as serving is only a confirmed one. A refused
+// shorter deadline, an extension Fly accepted that this computer could not record, and a later failed update
+// each leave the latest possible deadline as the earliest deletion.
 func TestAnUnsettledDeadlineNeverLetsTheReaperDeleteEarly(t *testing.T) {
 	ctx := context.Background()
 	r := newRig(t)
 	k := r.keep()
 	old := k.Expires
-	// Shorter deadline that Fly refuses.
+	// A shorter deadline that Fly refuses: the node still holds the old one.
 	r.f.KeptFor = time.Hour
 	t.Setenv("FAKE_FAIL", "secrets import")
 	if _, _, err := r.f.Keep(ctx, keptKey(t)); err == nil {
 		t.Fatal("keep reported success though the node was not told")
 	}
 	t.Setenv("FAKE_FAIL", "")
-	if got := r.f.Kept().Expires; !got.Equal(old) {
-		t.Errorf("a refused shorter deadline moved the deletion to %v, want it left at %v", got, old)
+	if got := r.f.Kept(); !got.Expires.Equal(old) || !got.DeleteAt.Equal(old) {
+		t.Errorf("a refused shorter deadline: serving %v, deletion %v, want both %v", got.Expires, got.DeleteAt, old)
 	}
 	// The retry tells the node and settles the shorter deadline.
 	k2, _, err := r.f.Keep(ctx, keptKey(t))
-	if err != nil || !k2.Expires.Before(old) || !strings.Contains(r.secrets(k.App), fmt.Sprintf("SATMUX_FLIGHT_EXPIRES=%d", k2.Expires.Unix())) {
-		t.Fatalf("retry: %v %v\n%s", k2.Expires, err, r.secrets(k.App))
+	if err != nil || !k2.Expires.Before(old) || !k2.DeleteAt.Equal(k2.Expires) || !strings.Contains(r.secrets(k.App), fmt.Sprintf("SATMUX_FLIGHT_EXPIRES=%d", k2.Expires.Unix())) {
+		t.Fatalf("retry: %+v %v\n%s", k2, err, r.secrets(k.App))
 	}
-	if _, err := os.Stat(filepath.Join(r.f.dir(), "kept-next")); err == nil {
-		t.Error("the unsettled marker was left after the node was told")
-	}
-	// Extension that Fly accepted but this computer could not record.
+	r.f.KeptFor = 0
+	// An extension that Fly accepts but this computer cannot record (the state directory turns read-only
+	// right after the node is told).
 	r.now = r.now.Add(time.Minute)
-	long := r.now.Add(300 * time.Hour)
-	os.Remove(filepath.Join(r.f.dir(), "kept-pushed"))
-	if err := os.MkdirAll(filepath.Join(r.f.dir(), "kept-pushed", "x"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	friday := r.now.Add(300 * time.Hour)
+	t.Setenv("FAKE_LOCK_DIR", r.f.dir())
 	if _, err := r.f.ExtendKept(ctx, 300*time.Hour); err == nil {
 		t.Fatal("extend reported success though it could not record the push")
 	}
-	if got := r.f.Kept().Expires; !got.Equal(long) {
-		t.Errorf("deletion at %v after Fly accepted %v: the old deadline would end a node that now serves", got, long)
+	t.Setenv("FAKE_LOCK_DIR", "")
+	os.Chmod(r.f.dir(), 0o700)
+	if got := r.f.Kept(); !got.DeleteAt.Equal(friday) || got.Expires.Equal(friday) {
+		t.Errorf("after an unrecorded extension: serving %v, deletion %v; want deletion at %v and serving still the old deadline", got.Expires, got.DeleteAt, friday)
 	}
-	os.RemoveAll(filepath.Join(r.f.dir(), "kept-pushed"))
+	// A second, shorter update that Fly then refuses must not erase that protection.
+	t.Setenv("FAKE_FAIL", "secrets import")
+	if _, err := r.f.ExtendKept(ctx, 24*time.Hour); err == nil {
+		t.Fatal("extend reported success though Fly refused it")
+	}
+	t.Setenv("FAKE_FAIL", "")
+	if got := r.f.Kept().DeleteAt; !got.Equal(friday) {
+		t.Errorf("a second failed update moved the earliest deletion to %v, want %v", got, friday)
+	}
+	r.now = friday.Add(-time.Hour)
+	if pending, err := r.f.Reap(ctx); err != nil || !pending || r.count("apps destroy") != 0 {
+		t.Errorf("the reaper deleted before a deadline the node may hold: pending=%v err=%v destroys=%d", pending, err, r.count("apps destroy"))
+	}
+	// A retry that succeeds makes the told deadline the only one.
 	if _, err := r.f.ExtendKept(ctx, 300*time.Hour); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(r.f.dir(), "kept-next")); err == nil {
-		t.Error("the unsettled marker survived a successful extend")
+	if got := r.f.Kept(); !got.Expires.Equal(got.DeleteAt) {
+		t.Errorf("after a confirmed extension serving %v and deletion %v differ", got.Expires, got.DeleteAt)
 	}
 }
 

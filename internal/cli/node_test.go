@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -870,6 +871,37 @@ func TestMakerWithARunningClientRefusesADifferentIdentity(t *testing.T) {
 	}
 }
 
+// keptDeadlines reads the kept node's lifecycle record the way the program writes it.
+func keptDeadlines(t *testing.T, home string) (rec struct {
+	App     string `json:"app"`
+	ID      string `json:"id"`
+	Maker   bool   `json:"maker"`
+	Serving int64  `json:"serving"`
+	Cleanup int64  `json:"cleanup"`
+	Target  int64  `json:"target"`
+}) {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(stateDir(home), "fly", "kept-lifecycle"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(b, &rec); err != nil {
+		t.Fatal(err)
+	}
+	return rec
+}
+
+// expireKept makes the recorded kept node long past its deadline.
+func expireKept(t *testing.T, home string) {
+	t.Helper()
+	rec := keptDeadlines(t, home)
+	rec.Serving, rec.Cleanup, rec.Target = 1, 1, 0
+	b, _ := json.Marshal(rec)
+	if err := os.WriteFile(filepath.Join(stateDir(home), "fly", "kept-lifecycle"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func keptFile(home, name string) string {
 	b, _ := os.ReadFile(filepath.Join(stateDir(home), "fly", name))
 	return strings.TrimSpace(string(b))
@@ -884,14 +916,14 @@ func TestNodeKeepForAndExtendMoveTheExpiry(t *testing.T) {
 	if code != 0 || !strings.Contains(errOut, "unless you run `satmux-flight node extend`") {
 		t.Fatalf("keep --for: %d %s", code, errOut)
 	}
-	first, _ := strconv.ParseInt(keptFile(home, "kept-expires"), 10, 64)
+	first := keptDeadlines(t, home).Serving
 	if d := time.Until(time.Unix(first, 0)); d < 71*time.Hour || d > 73*time.Hour {
 		t.Errorf("expiry %v from now, want about 72h", d)
 	}
 	if code, _, errOut := run("node", "extend", "--for", "240h"); code != 0 || !strings.Contains(errOut, "now expires at") {
 		t.Fatalf("extend: %d %s", code, errOut)
 	}
-	second, _ := strconv.ParseInt(keptFile(home, "kept-expires"), 10, 64)
+	second := keptDeadlines(t, home).Serving
 	if d := time.Until(time.Unix(second, 0)); d < 239*time.Hour || d > 241*time.Hour {
 		t.Errorf("extended expiry %v from now, want about 240h", d)
 	}
@@ -914,11 +946,11 @@ func TestNodeExtendIsRefusedOnAComputerThatImportedTheNode(t *testing.T) {
 	if code, _, errOut := run("node", "import", bundle); code != 0 {
 		t.Fatal(errOut)
 	}
-	before := keptFile(home2, "kept-expires")
+	before := keptDeadlines(t, home2).Serving
 	if code, _, errOut := run("node", "extend"); code == 0 || !strings.Contains(errOut, "another computer") {
 		t.Errorf("extend on an importer: %d %s", code, errOut)
 	}
-	if keptFile(home2, "kept-expires") != before {
+	if keptDeadlines(t, home2).Serving != before {
 		t.Error("the importer's expiry changed")
 	}
 }
@@ -969,7 +1001,7 @@ func TestNodeDropForgetClearsTheRecordWithoutDeleting(t *testing.T) {
 	if code != 0 || !strings.Contains(errOut, "nothing was deleted") {
 		t.Fatalf("forget: %d %s", code, errOut)
 	}
-	if keptFile(home, "kept-app") != "" || keptFile(home, "kept-expires") != "" {
+	if keptFile(home, "kept-app") != "" || keptFile(home, "kept-lifecycle") != "" {
 		t.Error("the record stayed")
 	}
 	if !strings.Contains(fakeApps(t), app) {
@@ -998,7 +1030,7 @@ func TestDoctorDoesNotProbeAnExpiredKeptNode(t *testing.T) {
 	old := probeKept
 	probeKept = func(ctx context.Context, k fly.KeptInfo, d time.Duration) error { probes++; return nil }
 	defer func() { probeKept = old }()
-	os.WriteFile(filepath.Join(stateDir(home), "fly", "kept-expires"), []byte("1\n"), 0o600)
+	expireKept(t, home)
 	cfg, _ := testApp().load(nil)
 	be, _ := testApp().buildBackend(cfg)
 	f := be.(*fly.Fly)
@@ -1039,7 +1071,7 @@ func TestDoctorFetchLeavesAnExpiredKeptSessionAlone(t *testing.T) {
 			c.Close()
 		}
 	}()
-	os.WriteFile(filepath.Join(stateDir(home), "fly", "kept-expires"), []byte("1\n"), 0o600)
+	expireKept(t, home)
 	cfg, _ := testApp().load(nil)
 	st := stateDir(home)
 	addr := ln.Addr().String()
