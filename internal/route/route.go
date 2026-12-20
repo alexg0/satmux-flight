@@ -257,15 +257,9 @@ func ghValue(line string) string {
 	return v
 }
 
-// ghEscaped finds double-quoted text with a numeric escape.
-var ghEscaped = regexp.MustCompile(`"[^"\n]*\\[xuU][^"\n]*"`)
-
 // ghAmbiguous is true when the key's name appears in the text in any form other than the plain top-level line
 // that ghKeyLines finds (a quoted key, flow style, a nested copy): such a file cannot be edited exactly.
 func ghAmbiguous(text string) bool {
-	if ghEscaped.MatchString(text) {
-		return true // a numeric escape in any double-quoted text can spell the key or its value another way
-	}
 	lines := strings.Split(text, "\n")
 	idx := ghKeyLines(lines)
 	if strings.Count(text, "http_unix_socket") != len(idx) {
@@ -963,17 +957,23 @@ func (r *Router) restoreGh(saved *Saved) error {
 		}
 		return writeGhFile(r, saved, was)
 	}
-	// Only the setting routing wrote is put back. It is told by its effective value, so a reformatted line (other
-	// quoting or spacing) is still ours; anything else was written by someone else and stays.
+	// Only the setting routing wrote is put back, and only through the one plain line this file reader can edit
+	// exactly. Anything else is judged by what gh itself reads from the saved directory: a setting that no
+	// longer selects routing's socket belongs to someone else and stays; one that still does, in a form that
+	// cannot be edited exactly (another spelling of the key or value), keeps the record for a retry.
 	lines := strings.Split(string(cur), "\n")
-	switch idx := ghKeyLines(lines); {
-	case ghAmbiguous(string(cur)):
-		return errors.New("gh's config file now holds http_unix_socket in a form that cannot be told from routing's setting, so it was not restored; fix it by hand and run `satmux-flight off` again")
-	case len(idx) > 1:
-		return errors.New("gh's config file now holds http_unix_socket more than once, so it cannot be restored exactly; fix it by hand and run `satmux-flight off` again")
-	case len(idx) == 0 || ghValue(lines[idx[0]]) != ghValue(f.OurLine):
-		r.logf("gh's http_unix_socket is not the setting routing wrote, so it was left as it is")
-		return nil
+	idx := ghKeyLines(lines)
+	ours := ghValue(f.OurLine)
+	if ghAmbiguous(string(cur)) || len(idx) != 1 || ghValue(lines[idx[0]]) != ours {
+		eff, gerr := runGh(filepath.Dir(f.Path), "config", "get", "http_unix_socket")
+		if gerr != nil {
+			return fmt.Errorf("gh's config file cannot be checked for routing's socket (%v), so it was not restored; run `satmux-flight off` again", gerr)
+		}
+		if strings.TrimSpace(eff) != ours {
+			r.logf("gh's http_unix_socket is not the setting routing wrote, so it was left as it is")
+			return nil
+		}
+		return errors.New("gh's config file still selects routing's socket in a form that cannot be edited exactly, so it was not restored; fix it by hand and run `satmux-flight off` again")
 	}
 	r.logf("gh's config file changed during the session; only its http_unix_socket line was put back")
 	next, err := withKeyLine(string(cur), f.KeyLine)

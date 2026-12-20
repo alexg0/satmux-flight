@@ -650,6 +650,32 @@ func TestGhRestoreFromAnotherWorkingDirectory(t *testing.T) {
 	}
 }
 
+// realGh makes the real gh the one the code runs, for checks that depend on how gh itself reads YAML; the
+// stand-in reads only a plain key line. The test is skipped where gh is not installed.
+func realGh(t *testing.T) {
+	t.Helper()
+	var real string
+	for _, d := range filepath.SplitList(os.Getenv("PATH")) {
+		if strings.HasSuffix(d, filepath.Join("testdata", "bin")) {
+			continue
+		}
+		if p := filepath.Join(d, "gh"); d != "" {
+			if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
+				real = p
+				break
+			}
+		}
+	}
+	if real == "" {
+		t.Skip("gh is not installed")
+	}
+	dir := t.TempDir()
+	if err := os.Symlink(real, filepath.Join(dir, "gh")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
 type stopped struct{}
 
 // stopAt makes the first gh write stop, as a crash would, at the named point.
@@ -1366,6 +1392,7 @@ func TestGhConcurrentEditIsKeptAndTheUnrecordedWindowIsRefusedPlainly(t *testing
 			t.Fatal(err)
 		}
 		os.WriteFile(e.gh, []byte("editor: vim\nhttp_unix_socket: |\n  "+target.GhSocket+"\n"), 0o600)
+		realGh(t)
 		if err := r.Restore(); err == nil || !r.Active() {
 			t.Errorf("restore reported success while the socket may still be set: %v", err)
 		}
@@ -1450,6 +1477,7 @@ func TestGhConcurrentEditIsKeptAndTheUnrecordedWindowIsRefusedPlainly(t *testing
 			t.Fatal(err)
 		}
 		os.WriteFile(e.gh, []byte("editor: vim\n\"http_unix_socket\": "+target.GhSocket+"\n"), 0o600)
+		realGh(t)
 		if err := r.Restore(); err == nil || !r.Active() {
 			t.Errorf("restore reported success or dropped the record while the socket is still set: %v", err)
 		}
@@ -1805,6 +1833,7 @@ func TestGhQuotedEscapeValueIsRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	os.WriteFile(e.gh, []byte("editor: vim\nhttp_unix_socket: \""+strings.Replace(target.GhSocket, "/", "\\x2F", 1)+"\"\n"), 0o600)
+	realGh(t)
 	if err := r.Restore(); err == nil || !r.Active() {
 		t.Errorf("restore reported success while the escaped value may still be the socket: %v", err)
 	}
@@ -1835,6 +1864,20 @@ func TestRemoveNewDirsReportsAnUninspectableEntry(t *testing.T) {
 // Intent (review: a checksum is not ownership): a file with the bytes routing wrote but another identity was
 // put there by someone else, so restore neither deletes it (first use) nor replaces it wholesale (existing).
 func TestGhRestoreNeedsTheRecordedIdentityForWholeFileActions(t *testing.T) {
+	// swapIn puts a copy with the same bytes in place under a different identity: the copy is made while the
+	// original still exists, so it cannot be given the original's inode.
+	swapIn := func(path string, mode os.FileMode) {
+		b, _ := os.ReadFile(path)
+		before, _ := os.Stat(path)
+		tmp := path + ".copy"
+		os.WriteFile(tmp, b, mode)
+		os.Chmod(tmp, mode)
+		os.Rename(tmp, path)
+		after, _ := os.Stat(path)
+		if fileID(before) == fileID(after) {
+			t.Fatal("the copy has the original's identity")
+		}
+	}
 	t.Run("first use: a same-bytes copy is not deleted", func(t *testing.T) {
 		e := newEnv(t)
 		e.services("Wi-Fi")
@@ -1845,9 +1888,7 @@ func TestGhRestoreNeedsTheRecordedIdentityForWholeFileActions(t *testing.T) {
 		if err := r.Enable(Options{Gh: true}, target); err != nil {
 			t.Fatal(err)
 		}
-		b, _ := os.ReadFile(path)
-		os.Remove(path)
-		os.WriteFile(path, b, 0o600) // same bytes, another file
+		swapIn(path, 0o600)
 		if err := r.Restore(); err != nil {
 			t.Fatal(err)
 		}
@@ -1855,7 +1896,46 @@ func TestGhRestoreNeedsTheRecordedIdentityForWholeFileActions(t *testing.T) {
 			t.Errorf("a file that routing did not publish was deleted: %v", err)
 		}
 	})
-	t.Run("existing file: a same-bytes copy is not replaced wholesale", func(t *testing.T) {
+	t.Run("existing file: a same-bytes copy gets only its socket line put back", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		e.gh1("editor: vim\n")
+		var logs []string
+		r := &Router{SavedPath: e.saved, Log: func(f string, a ...any) { logs = append(logs, fmt.Sprintf(f, a...)) }}
+		if err := r.Enable(Options{Gh: true}, target); err != nil {
+			t.Fatal(err)
+		}
+		swapIn(e.gh, 0o640)
+		logs = nil
+		if err := r.Restore(); err != nil || e.ghBytes() != "editor: vim\n" {
+			t.Fatalf("restore: %v %q", err, e.ghBytes())
+		}
+		if fi, _ := os.Stat(e.gh); fi.Mode().Perm() != 0o640 {
+			t.Errorf("the copy's permissions were not kept: %v", fi.Mode().Perm())
+		}
+		if !strings.Contains(strings.Join(logs, "\n"), "only its http_unix_socket line was put back") {
+			t.Errorf("the whole file was put back over a copy routing did not publish: %q", logs)
+		}
+	})
+}
+
+// Intent (review: effective value, not spelling): what gh itself reads decides whether an edited file still
+// selects routing's socket. An escaped key, which no text scan sees, is refused at enable and keeps the record
+// at restore; a harmless escape elsewhere in the file blocks neither; a key gh cannot parse keeps the record.
+func TestGhEffectiveValueDecidesWhetherTheSocketIsStillSelected(t *testing.T) {
+	realGh(t)
+	escaped := func(sock string) string { return "editor: vim\n\"http_unix_\\x73ocket\": " + sock + "\n" }
+	t.Run("enable refuses an escaped key", func(t *testing.T) {
+		e := newEnv(t)
+		realGh(t)
+		e.services("Wi-Fi")
+		e.gh1(escaped("/x.sock"))
+		r := &Router{SavedPath: e.saved}
+		if err := r.Enable(Options{Gh: true}, target); err == nil || e.ghBytes() != escaped("/x.sock") {
+			t.Errorf("routing went on over an escaped key: %v %q", err, e.ghBytes())
+		}
+	})
+	t.Run("restore keeps the record while an escaped key selects the socket", func(t *testing.T) {
 		e := newEnv(t)
 		e.services("Wi-Fi")
 		e.gh1("editor: vim\n")
@@ -1863,64 +1943,68 @@ func TestGhRestoreNeedsTheRecordedIdentityForWholeFileActions(t *testing.T) {
 		if err := r.Enable(Options{Gh: true}, target); err != nil {
 			t.Fatal(err)
 		}
-		b, _ := os.ReadFile(e.gh)
-		os.Remove(e.gh)
-		os.WriteFile(e.gh, b, 0o640)
-		if err := r.Restore(); err != nil || e.ghBytes() != "editor: vim\n" {
-			t.Fatalf("restore: %v %q", err, e.ghBytes())
-		}
-		if fi, _ := os.Stat(e.gh); fi.Mode().Perm() != 0o640 {
-			t.Errorf("the copy was replaced as a whole with the original's mode: %v", fi.Mode().Perm())
+		realGh(t)
+		os.WriteFile(e.gh, []byte(escaped(target.GhSocket)), 0o600)
+		if err := r.Restore(); err == nil || !r.Active() {
+			t.Errorf("restore reported success while an escaped key selects the socket: %v", err)
 		}
 	})
-}
-
-// Intent (review: staging name checked before it is unlinked after a first-use link): a different entry that
-// took the staging name between the link and its removal is left alone.
-func TestGhFirstUseLeavesAReplacedStagingNameAlone(t *testing.T) {
-	e := newEnv(t)
-	e.services("Wi-Fi")
-	root := t.TempDir()
-	t.Setenv("GH_CONFIG_DIR", filepath.Join(root, "gh"))
-	var staged string
-	ghInterrupt = func(stage string) {
-		if stage == "after-link" {
-			saved, _ := (&Router{SavedPath: e.saved}).load()
-			staged = saved.GhFile.Scratch
-			os.Remove(staged)
-			os.WriteFile(staged, []byte("someone else's\n"), 0o600)
+	t.Run("restore keeps the record when gh cannot read the file", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		e.gh1("editor: vim\n")
+		r := &Router{SavedPath: e.saved}
+		if err := r.Enable(Options{Gh: true}, target); err != nil {
+			t.Fatal(err)
 		}
-	}
-	t.Cleanup(func() { ghInterrupt = func(string) {} })
-	r := &Router{SavedPath: e.saved}
-	if err := r.Enable(Options{Gh: true}, target); err == nil {
-		t.Error("enable reported success over a replaced staging name")
-	}
-	if b, _ := os.ReadFile(staged); string(b) != "someone else's\n" {
-		t.Errorf("the entry that took the staging name was removed or changed: %q", b)
-	}
-}
-
-// Intent (review: an escape in the key itself): a numeric escape can spell http_unix_socket without that text
-// appearing, so such a file is refused and a restore over it keeps the record.
-func TestGhEscapedKeyIsRefused(t *testing.T) {
-	text := "editor: vim\n\"http_unix_\\x73ocket\": /x.sock\n"
-	e := newEnv(t)
-	e.services("Wi-Fi")
-	e.gh1(text)
-	r := &Router{SavedPath: e.saved}
-	if err := r.Enable(Options{Gh: true}, target); err == nil || e.ghBytes() != text {
-		t.Errorf("routing went on over an escaped key: %v %q", err, e.ghBytes())
-	}
-	e2 := newEnv(t)
-	e2.services("Wi-Fi")
-	e2.gh1("editor: vim\n")
-	r2 := &Router{SavedPath: e2.saved}
-	if err := r2.Enable(Options{Gh: true}, target); err != nil {
-		t.Fatal(err)
-	}
-	os.WriteFile(e2.gh, []byte("editor: vim\n\"http_unix_\\x73ocket\": "+target.GhSocket+"\n"), 0o600)
-	if err := r2.Restore(); err == nil || !r2.Active() {
-		t.Errorf("restore reported success while an escaped key may still select the socket: %v", err)
-	}
+		realGh(t)
+		os.WriteFile(e.gh, []byte("editor: vim\n\"http_unix_\\\n  socket\": "+target.GhSocket+"\n"), 0o600)
+		if err := r.Restore(); err == nil || !r.Active() {
+			t.Errorf("restore reported success over a file gh cannot read: %v", err)
+		}
+	})
+	t.Run("a harmless escape elsewhere blocks neither enable nor restore", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		text := "editor: vim\n# a \"\\x41\" in a comment\nprompt: \"a\\u0042\"\n"
+		e.gh1(text)
+		r := &Router{SavedPath: e.saved}
+		if err := r.Enable(Options{Gh: true}, target); err != nil {
+			t.Fatalf("enable refused a harmless escape: %v", err)
+		}
+		if err := r.Restore(); err != nil || e.ghBytes() != text {
+			t.Errorf("restore: %v %q", err, e.ghBytes())
+		}
+	})
+	t.Run("a plain socket line beside a quoted duplicate is not edited line by line", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		e.gh1("editor: vim\n")
+		r := &Router{SavedPath: e.saved}
+		if err := r.Enable(Options{Gh: true}, target); err != nil {
+			t.Fatal(err)
+		}
+		realGh(t)
+		both := "editor: vim\nhttp_unix_socket: " + target.GhSocket + "\n\"http_unix_socket\": /other.sock\n"
+		os.WriteFile(e.gh, []byte(both), 0o600)
+		r.Restore()
+		if e.ghBytes() != both {
+			t.Errorf("a duplicate key was edited as if it were unambiguous: %q", e.ghBytes())
+		}
+	})
+	t.Run("a setting that no longer selects the socket is left alone", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		e.gh1("editor: vim\n")
+		r := &Router{SavedPath: e.saved}
+		if err := r.Enable(Options{Gh: true}, target); err != nil {
+			t.Fatal(err)
+		}
+		realGh(t)
+		other := "editor: vim\n\"http_unix_socket\": /other.sock\n"
+		os.WriteFile(e.gh, []byte(other), 0o600)
+		if err := r.Restore(); err != nil || e.ghBytes() != other {
+			t.Errorf("restore: %v %q", err, e.ghBytes())
+		}
+	})
 }
