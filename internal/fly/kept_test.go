@@ -283,7 +283,7 @@ func TestUpFallsBackToTempWhenKeptNodeIsGone(t *testing.T) {
 func TestBundleIsWrittenWithMode0600(t *testing.T) {
 	old := syscall.Umask(0)
 	defer syscall.Umask(old)
-	b := Bundle{Version: 2, App: "satmux-kept-lhr-0a1b2c", ID: "i", Address: "203.0.113.7", Port: 8443, Token: "tok", Pin: "pin", Cert: "cert"}
+	b := Bundle{Version: 2, App: "satmux-kept-lhr-0a1b2c", ID: "i", Address: "203.0.113.7", Port: 8443, Token: "tok", Pin: "pin", Cert: "cert", Expires: 1893456000}
 	path := filepath.Join(t.TempDir(), "bundle.json")
 	if err := WriteBundle(path, b, false); err != nil {
 		t.Fatal(err)
@@ -316,7 +316,7 @@ func TestBundleIsWrittenWithMode0600(t *testing.T) {
 // Intent (review): a forced export never truncates the old file in place. A handle opened on the old file
 // keeps seeing the old bytes, so the new credentials are never readable through it.
 func TestForcedBundleReplacesTheFileAtomically(t *testing.T) {
-	b := Bundle{Version: 2, App: "satmux-kept-lhr-0a1b2c", ID: "i", Address: "203.0.113.7", Port: 8443, Token: "tok", Pin: "pin", Cert: "cert"}
+	b := Bundle{Version: 2, App: "satmux-kept-lhr-0a1b2c", ID: "i", Address: "203.0.113.7", Port: 8443, Token: "tok", Pin: "pin", Cert: "cert", Expires: 1893456000}
 	path := filepath.Join(t.TempDir(), "bundle.json")
 	os.WriteFile(path, []byte("old\n"), 0o644)
 	old, _ := os.Open(path)
@@ -1614,6 +1614,55 @@ func TestRepairHintWithoutAPointerDoesNotOfferForget(t *testing.T) {
 		t.Fatalf("keep: %v", err)
 	}
 	if strings.Contains(e.Hint, "--forget") || !strings.Contains(e.Hint, lifecycleFile) {
+		t.Errorf("hint: %q", e.Hint)
+	}
+}
+
+// Intent (reviewer finding): a bundle with no expiry never replaces a working import; every export carries a
+// confirmed deadline, so it is asked to be exported again.
+func TestImportRefusesABundleWithNoExpiryAndKeepsTheWorkingImport(t *testing.T) {
+	a := newRig(t)
+	k := a.keep()
+	_, id := a.f.KeptID()
+	b := newRig(t)
+	sharedAccount(t, a, b)
+	if err := importWith(b.f, bundleFor(t, k, id, k.Host), keptKey(t)); err != nil {
+		t.Fatal(err)
+	}
+	before := b.f.readFile(lifecycleFile)
+	bad := bundleFor(t, k, id, k.Host)
+	bad.Expires = 0
+	if err := importWith(b.f, bad, keptKey(t)); err == nil || !strings.Contains(err.Error(), "no expiry") {
+		t.Fatalf("a bundle with no expiry was imported: %v", err)
+	}
+	if got := b.f.readFile(lifecycleFile); got != before {
+		t.Errorf("the lifecycle record changed: %q -> %q", before, got)
+	}
+	if _, err := b.f.Up(context.Background(), keptKey(t)); err != nil {
+		t.Errorf("the working import stopped working: %v", err)
+	}
+}
+
+// Intent (reviewer finding): with the pointer gone and a saved id that differs from the bundle's, the advice
+// never sends the person to a lifecycle file the refusal did not read, and never offers a forget that needs the
+// pointer.
+func TestImportIdConflictWithoutAPointerGivesAdviceThatCanClearIt(t *testing.T) {
+	a := newRig(t)
+	k := a.keep()
+	_, id := a.f.KeptID()
+	b := newRig(t)
+	sharedAccount(t, a, b)
+	if err := importWith(b.f, bundleFor(t, k, id, k.Host), keptKey(t)); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(filepath.Join(b.f.dir(), "kept-app"))
+	other := bundleFor(t, k, id+"-other", k.Host)
+	_, err := b.f.ImportKept(context.Background(), other, keptKey(t))
+	var e *backend.Error
+	if !errors.As(err, &e) {
+		t.Fatalf("import: %v", err)
+	}
+	if strings.Contains(e.Hint, "--forget") || strings.Contains(e.Hint, lifecycleFile) || !strings.Contains(e.Hint, "recorded here") {
 		t.Errorf("hint: %q", e.Hint)
 	}
 }

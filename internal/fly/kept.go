@@ -228,6 +228,15 @@ func (f *Fly) recordRepairHint() string {
 	return "repair " + filepath.Join(f.dir(), lifecycleFile) + " so it names the kept node's app and Fly id, then run again; if that app is no longer wanted, delete it in the Fly dashboard first, because nothing here can verify and remove it"
 }
 
+// idConflictHint says what to do when a bundle is for another Fly app than the one recorded here under the same
+// name. Editing the lifecycle file cannot clear it, and nothing is deleted or rewritten on a name alone.
+func (f *Fly) idConflictHint() string {
+	if f.Kept() != nil {
+		return "if the earlier app is gone, run `satmux-flight node drop --forget`, then import again"
+	}
+	return "import a bundle exported for the app recorded here, or recover this computer's original record; if that earlier app is gone, confirm it on Fly before clearing this computer's records, because a list that does not show it may only be hiding it"
+}
+
 // restorePointer writes the kept-app pointer back from a surviving lifecycle record, so every check that works
 // from the pointer (keep, the deleting process) applies to the node the record describes, visible on Fly or not.
 // It does nothing while a pointer exists or when there is no record, and refuses a record that names an app the
@@ -824,6 +833,9 @@ func (f *Fly) ImportKept(ctx context.Context, b Bundle, ownKey string) (addr str
 	if b.Version != 2 || b.Cert == "" {
 		return "", backend.Errf(backend.ExitUsage, "export a fresh bundle with this version of satmux-flight", "the bundle is not a client bundle of this version")
 	}
+	if b.Expires <= 0 {
+		return "", backend.Errf(backend.ExitUsage, "export a fresh bundle on the computer that made the node", "the bundle carries no expiry, and a node with no confirmed expiry is not used here; nothing was changed")
+	}
 	rec := f.Kept()
 	if rec != nil && rec.App != b.App {
 		return "", backend.Errf(backend.ExitUsage, "run `satmux-flight node drop` first",
@@ -832,7 +844,7 @@ func (f *Fly) ImportKept(ctx context.Context, b Bundle, ownKey string) (addr str
 	// What this computer already holds for the app is judged from its own files, never from the pointer alone:
 	// a lost pointer must not let an import replace the maker's surviving record.
 	if have := f.readFile("id-" + b.App); have != "" && have != b.ID {
-		return "", backend.Errf(backend.ExitUsage, f.recordRepairHint(),
+		return "", backend.Errf(backend.ExitUsage, f.idConflictHint(),
 			"this computer's record of %s is for a different app than the bundle's; nothing was changed", b.App)
 	}
 	held, herr := f.readLifecycle()
@@ -846,7 +858,7 @@ func (f *Fly) ImportKept(ctx context.Context, b Bundle, ownKey string) (addr str
 			"this computer made the kept node %s and still holds its record", held.App)
 	}
 	if hasHeld && held.App == b.App && held.ID != "" && held.ID != b.ID {
-		return "", backend.Errf(backend.ExitUsage, f.recordRepairHint(),
+		return "", backend.Errf(backend.ExitUsage, f.idConflictHint(),
 			"this computer's lifecycle record of %s is for a different app than the bundle's; nothing was changed", b.App)
 	}
 	makerHere := hasHeld && held.Maker && held.App == b.App && held.ID == b.ID
@@ -987,7 +999,7 @@ func ProbeKept(ctx context.Context, k KeptInfo, timeout time.Duration) error {
 // Bundle is what the router or a second Mac needs to reach the kept node, and no more: the relay's certificate
 // (public), its token and pin, which are what a client checks. It never holds the certificate's private key, so a
 // copy that leaks cannot be used to run a relay. ID is the Fly id of the app at export time: import refuses an
-// app whose id differs. Expires is when the node is due to be deleted unless extended (zero for none).
+// app whose id differs. Expires is the confirmed deadline the node holds; a bundle without one is refused.
 type Bundle struct {
 	Version int    `json:"version"`
 	App     string `json:"app"`
@@ -1056,7 +1068,7 @@ func ReadBundle(path string) (Bundle, error) {
 	if err := json.Unmarshal(raw, &b); err != nil {
 		return b, fmt.Errorf("%s is not a kept-node bundle: %w", path, err)
 	}
-	if b.Version != 2 || !KeptNameRE.MatchString(b.App) || b.ID == "" || b.Address == "" || b.Port != keptPort || b.Cert == "" || b.Token == "" || b.Pin == "" {
+	if b.Version != 2 || !KeptNameRE.MatchString(b.App) || b.ID == "" || b.Address == "" || b.Port != keptPort || b.Cert == "" || b.Token == "" || b.Pin == "" || b.Expires <= 0 {
 		return b, fmt.Errorf("%s is not a complete kept-node bundle", path)
 	}
 	return b, nil
