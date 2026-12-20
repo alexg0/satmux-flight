@@ -65,6 +65,7 @@ jobs:
           (cd "$RUNNER_TEMP/release" && sha256sum --check --ignore-missing checksums.txt)
           scripts/stage-npm.sh archives "$RUNNER_TEMP/release"
           node scripts/check-npm-pack.js
+          mkdir -p "$RUNNER_TEMP/out" # npm pack does not create its destination directory
           npm pack --pack-destination "$RUNNER_TEMP/out"
           (cd "$RUNNER_TEMP/out" && sha256sum "satmux-flight-$version.tgz" | tee "satmux-flight-$version.tgz.sha256")
           gh release upload "$GITHUB_REF_NAME" "$RUNNER_TEMP/out/satmux-flight-$version.tgz" "$RUNNER_TEMP/out/satmux-flight-$version.tgz.sha256" --clobber
