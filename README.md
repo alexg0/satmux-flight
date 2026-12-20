@@ -282,7 +282,7 @@ Every backend answers five verbs: `check`, `up` (prints `ENDPOINT <host> <port> 
 
 - **fly** (default): one `shared-cpu-1x` machine with 256 MB that stops when idle, one dedicated IPv4, an app named
   `satmux-temp-<region>-<6 hex>`, or a kept node (see above). At most one throwaway node and one kept node exist at a
-  time. Only throwaway apps this tool created are deleted automatically, and never the kept node. `fly.region = "auto"` picks the nearest of Fly's provisionable regions to your internet exit. Fly's own
+  time. Throwaway apps this tool created are deleted automatically; the kept node is deleted only by `node drop` or, on the computer that made it, at its expiry. `fly.region = "auto"` picks the nearest of Fly's provisionable regions to your internet exit. Fly's own
   error text is shown, with a hint when the account has no payment method.
 - **ssh**: a Linux server you already have. It copies the relay and key over ssh, starts the relay with `nohup`, checks the
   port, and `off` only stops it. It never deletes or reboots the host. If your laptop is not Linux, set `ssh.binary` to a

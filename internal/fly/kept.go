@@ -469,8 +469,8 @@ func (f *Fly) ExtendKept(ctx context.Context, d time.Duration) (time.Time, error
 		d = f.ttl()
 	}
 	at := f.now().Add(d)
-	// The node's own deadline moves first: if Fly cannot be told, nothing changed here either, so the two
-	// never disagree in the direction that deletes a node early.
+	// The app is verified before anything is recorded. After that the deadline is only proposed (kept-next)
+	// until the node has been told, so the two never disagree in the direction that deletes a node early.
 	rows, err := f.appRows(ctx)
 	if err != nil {
 		return time.Time{}, err

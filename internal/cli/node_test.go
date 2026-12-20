@@ -355,6 +355,66 @@ func TestUpRenewsAKeptClientStartedWithTheImportedClientKey(t *testing.T) {
 	}
 }
 
+// Intent (captain, reviewer finding): the first `up` on a Mac that imported the node records the client key's
+// fingerprint, which is the one renewal later compares against.
+func TestFirstUpOnAnImportingMacRecordsTheClientKeyIdentity(t *testing.T) {
+	_, app := keepNode(t)
+	bundle := filepath.Join(t.TempDir(), "b.json")
+	if code, _, errOut := run("node", "export", bundle); code != 0 {
+		t.Fatal(errOut)
+	}
+	home2 := setup(t)
+	if code, _, errOut := run("node", "import", bundle); code != 0 {
+		t.Fatal(errOut)
+	}
+	client, err := keys.Decode(keptFile(home2, "kept-key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	own, _, _ := keys.LoadOrCreate(filepath.Join(home2, ".config", "satmux-flight", "psk"))
+	if own.Fingerprint() == client.Fingerprint() {
+		t.Fatal("the importing Mac must have a different own key")
+	}
+	endpoint := filepath.Join(stateDir(home2), "client.endpoint")
+	seen := make(chan string, 1)
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() { // the record exists only while the start is in progress
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(20 * time.Millisecond):
+				if b, err := os.ReadFile(endpoint); err == nil && len(b) > 0 {
+					select {
+					case seen <- strings.TrimSpace(string(b)):
+					default:
+					}
+					// Ending the client lets the start fail in seconds instead of waiting for carriers.
+					time.Sleep(200 * time.Millisecond)
+					if pb, err := os.ReadFile(filepath.Join(stateDir(home2), "client.pid")); err == nil {
+						if pid, err := strconv.Atoi(strings.Fields(string(pb))[0]); err == nil {
+							syscall.Kill(pid, syscall.SIGKILL)
+						}
+					}
+					return
+				}
+			}
+		}
+	}()
+	run("up", "--no-route")
+	run("off")
+	select {
+	case got := <-seen:
+		fields := strings.Split(got, "|")
+		if len(fields) < 2 || fields[1] != client.Fingerprint() {
+			t.Errorf("client.endpoint %q does not carry the client key's fingerprint %q (own key %q, app %s)", got, client.Fingerprint(), own.Fingerprint(), app)
+		}
+	default:
+		t.Fatal("the first start never recorded the client's identity")
+	}
+}
+
 // Intent (captain): a client running against the kept node refuses `up --temp` before any Fly call.
 func TestUpTempCommandRefusedWhileTheKeptNodeIsInUse(t *testing.T) {
 	home, app := keepNode(t)
@@ -974,20 +1034,48 @@ func TestDoctorFetchLeavesAnExpiredKeptSessionAlone(t *testing.T) {
 	if err := writeSession(st, &session{Pins: pinsOf(cfg), Addr: addr, ID: app}); err != nil {
 		t.Fatal(err)
 	}
-	c := exec.Command("bash", "-c", `exec -a "$0" sleep 60`, "satmux-flight _daemon --addr "+addr+" --http "+httpAddr(cfg))
-	if err := c.Start(); err != nil {
+	// A supervisor and a verified client child: the child answers the status and proxy requests on the
+	// session's ports and logs every request that is not the status read, so a fetch through it shows.
+	proxied := filepath.Join(t.TempDir(), "proxied.log")
+	script := `
+import http.server, socket, sys, threading
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if not self.path.endswith("/status"):
+            open(sys.argv[5], "a").write(self.path + "\n")
+        self.send_response(200); self.end_headers(); self.wfile.write(b"{}")
+    def log_message(self, *a): pass
+host, port = sys.argv[3].rsplit(":", 1)
+shost, sport = sys.argv[4].rsplit(":", 1)
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((shost, int(sport))); s.listen(4)
+http.server.ThreadingHTTPServer((host, int(port)), H).serve_forever()`
+	sup := exec.Command("bash", "-c", `exec -a "$0" sleep 60`, "satmux-flight _daemon --addr "+addr+" --http "+httpAddr(cfg))
+	// The words the session looks for are ordinary arguments, because the interpreter may rewrite argv[0].
+	child := exec.Command("python3", "-c", script, "_client", "--http "+httpAddr(cfg), httpAddr(cfg), socksAddr(cfg), proxied)
+	for _, c := range []*exec.Cmd{sup, child} {
+		if err := c.Start(); err != nil {
+			t.Fatal(err)
+		}
+		go c.Wait()
+		t.Cleanup(func() { c.Process.Kill() })
+	}
+	time.Sleep(700 * time.Millisecond)
+	if err := writePIDFile(filepath.Join(st, "client.pid"), sup.Process.Pid); err != nil {
 		t.Fatal(err)
 	}
-	go c.Wait()
-	t.Cleanup(func() { c.Process.Kill() })
-	time.Sleep(300 * time.Millisecond)
-	if err := writePIDFile(filepath.Join(st, "client.pid"), c.Process.Pid); err != nil {
+	if err := writePIDFile(filepath.Join(st, "client.child"), child.Process.Pid); err != nil {
 		t.Fatal(err)
 	}
 	os.WriteFile(filepath.Join(st, "client.endpoint"), []byte(addr+"|x\n"), 0o600)
+	if _, ok, err := ownedStatus(cfg); err != nil || !ok {
+		t.Fatalf("the stand-in client is not seen as this session's verified client: verified=%v err=%v", ok, err)
+	}
 	_, out, errOut := run("doctor", "--fetch")
 	if n := dials.Load(); n != 0 {
 		t.Errorf("doctor --fetch connected to an expired kept node %d times\n%s%s", n, out, errOut)
+	}
+	if b, _ := os.ReadFile(proxied); len(b) != 0 {
+		t.Errorf("doctor --fetch fetched through the client of an expired kept session: %s", b)
 	}
 	if !strings.Contains(out+errOut, "EXPIRED") {
 		t.Errorf("doctor did not say the node expired:\n%s%s", out, errOut)
