@@ -169,7 +169,11 @@ When you have dealt with the node, `satmux-flight off --release` clears the hold
 | `status [--json]` | Client carriers, node state, proxies, auto-off time. |
 | `doctor` | Checks and fixes, as above. |
 | `config [show\|init\|set\|unset\|path\|edit\|key]` | See below. |
-| `nodes [--delete]` | List satmux nodes on your Fly account; `--delete` shows the leftovers and deletes exactly those you confirm. |
+| `nodes [--delete]` | List satmux nodes on your Fly account, the kept node apart; `--delete` shows the leftovers and deletes exactly those you confirm. It never offers the kept node. |
+| `node keep [--region r]` | Create or adopt the kept node (see [The kept node](#the-kept-node)). |
+| `node drop [--yes]` | Delete the kept node, after asking. |
+| `node export [path]` / `node import <path>` | Write or read a 0600 bundle so a router or a second Mac shares the kept node. |
+| `up --temp` | Make a throwaway node even when a kept node exists. |
 | `off --release` | Clear the hold on a node a failed start kept for review, without ending it. |
 | `bench` | Time a few URLs directly and through the client. |
 | `--version` | Print the version. |
@@ -203,6 +207,7 @@ carriers     = 4
 
 [fly]
 region    = "auto"     # nearest of iad sjc lhr fra sin nrt to the plane's internet exit
+kept_region = "auto"   # region of a new kept node; used only when `node keep` creates it
 org       = "personal"
 memory_mb = 256
 
@@ -223,6 +228,34 @@ launchd = false        # launchd proxy variables, for GUI apps
 The relay key is `~/.config/satmux-flight/psk`, mode 0600, made on first `up`. State, pids and logs are in
 `~/.local/state/satmux-flight`. Delete the key file and the next `up` makes a new one; the node is then re-keyed, never
 duplicated.
+
+## The kept node
+
+By default every flight makes a throwaway Fly node and deletes it after you land. If you would rather have one node that
+stays, for a router or a second Mac or just to skip the creation wait, make a kept node. It is opt-in: with none,
+nothing changes.
+
+```sh
+satmux-flight node keep            # create it (or adopt the one this Mac already has)
+satmux-flight node keep --region lhr   # pick the region; or set fly.kept_region. Only used at creation.
+satmux-flight up                   # reuses it while this Mac's relay key is the one it was set up with
+satmux-flight up --temp            # a throwaway node anyway; the kept node is not touched
+satmux-flight node drop            # delete it (asks first; --yes for scripts)
+```
+
+It is one Fly app named `satmux-kept-<region>-<6 hex>` running the same relay on port 8443: one `shared-cpu-1x` machine
+with 256 MB that Fly stops when idle and starts again on the first connection, and one dedicated IPv4 address. `off`, the
+delayed delete and the overdue-node reaper never delete it, and neither does `nodes --delete`; only `node drop` does. If
+`up` finds the kept node set up with another relay key, it makes a throwaway node and leaves the kept one alone.
+
+**Cost.** About $2.30 a month while idle: $2 for the IPv4 address plus the stopped machine's disk. Each hour the machine
+runs adds about 0.3 cent. `satmux-flight node drop` ends all of it; `nodes` and `doctor` show whether one is still there.
+`doctor` also opens a connection to the node's port, which wakes the machine for a few seconds, to show that it answers.
+
+**Sharing it.** `node export` writes `satmux-kept.json` (mode 0600) with the address, port, relay token, pinned key and the
+relay key itself. On a second Mac run `node import satmux-kept.json` in the same Fly account: it installs the key and
+`up` there reuses the node. The file is a credential; move it only over a channel you trust and delete it afterwards.
+`import` refuses a file that other users can read, and will not replace a different relay key on that Mac without `--force`.
 
 ## Backends
 
@@ -259,6 +292,7 @@ Your own Fly account pays.
   node releases it.
 - A stopped machine still costs for its disk (about $0.15 per GB-month). A node you forget costs at most about $4 a
   month; `doctor` lists leftovers and `nodes --delete` removes them.
+- The kept node (above) is the one node that is meant to stay: about $2.30 a month idle.
 - New Fly accounts must add a payment method before machines start.
 
 ## Troubleshooting

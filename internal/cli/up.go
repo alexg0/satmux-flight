@@ -31,6 +31,7 @@ type UpCmd struct {
 	Env      bool   `help:"Start the client and print shell export lines; change no system settings. Default on Linux."`
 	NoRoute  bool   `name:"no-route" help:"Start the client but leave this Mac's proxy, git and gh settings alone."`
 	Carriers *int   `help:"Parallel connections to the relay."`
+	Temp     bool   `help:"Make a throwaway node even when a kept node exists (see node keep)."`
 }
 
 // Run is the whole `up` sequence: login, node, client, test fetch, then routing.
@@ -143,6 +144,7 @@ func (u *UpCmd) Run(a *App) error {
 	if f, ok := be.(*fly.Fly); ok {
 		// After a hold, an overdue scheduled delete is not run: the app is reused or left for review.
 		f.KeepOverdue = old != nil && old.Keep
+		f.Temp = u.Temp
 	}
 	a.say(cfg, "getting a relay node (%s)...", be.Name())
 	ep, err := be.Up(ctx, key.Encode())

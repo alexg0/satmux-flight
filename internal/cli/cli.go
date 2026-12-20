@@ -33,7 +33,8 @@ type CLI struct {
 	Status StatusCmd `cmd:"" help:"Show the client, the relay node, the proxies and the auto-off time."`
 	Doctor DoctorCmd `cmd:"" help:"Check everything flights depend on, with a fix for each problem."`
 	Config ConfigCmd `cmd:"" help:"Show, create or change the config file."`
-	Nodes  NodesCmd  `cmd:"" help:"List the Fly relay nodes in your account; --delete removes leftovers."`
+	Nodes  NodesCmd  `cmd:"" help:"List the Fly relay nodes in your account, the kept node apart; --delete removes leftovers."`
+	Node   NodeCmd   `cmd:"" help:"Keep one long-lived Fly node for flights: keep, drop, export, import."`
 	Bench  BenchCmd  `cmd:"" help:"Time a few URLs direct and through the running client."`
 
 	Relay  RelayCmd  `cmd:"" help:"Run the relay (the same binary runs on Fly or your own server)." group:"internal"`
@@ -217,7 +218,7 @@ func (a *App) buildBackend(cfg *config.Config) (backend.Backend, error) {
 	switch name := cfg.Get("backend"); name {
 	case "fly":
 		return &fly.Fly{
-			Org: cfg.Get("fly.org"), Region: cfg.Get("fly.region"), Image: cfg.Get("fly.image"),
+			Org: cfg.Get("fly.org"), Region: cfg.Get("fly.region"), KeptRegion: cfg.Get("fly.kept_region"), Image: cfg.Get("fly.image"),
 			Version: a.Version, MemoryMB: cfg.Int("fly.memory_mb"), Port: cfg.Int("port"),
 			StateDir: cfg.Paths.State, LinuxBinary: os.Getenv("SATMUX_FLIGHT_LINUX_BINARY"),
 			Held:  func() bool { return sessionHeld(cfg.Paths.State) },

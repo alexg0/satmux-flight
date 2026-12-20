@@ -46,6 +46,7 @@ var Keys = []Key{
 	{"http_port", Int, "8118", "local HTTP proxy port"},
 	{"socks_port", Int, "1080", "local SOCKS5 port"},
 	{"fly.region", String, "auto", "auto, or one of iad sjc lhr fra sin nrt; auto picks the one nearest the internet exit"},
+	{"fly.kept_region", String, "auto", "region of the kept node `node keep` makes: auto, or a code such as lhr; used only when it is created"},
 	{"fly.org", String, "personal", "Fly organization that owns the node"},
 	{"fly.image", String, "", "relay image; empty uses the release image for this version, \"build\" builds one from SATMUX_FLIGHT_LINUX_BINARY"},
 	{"fly.memory_mb", Int, "256", "machine memory in MB"},

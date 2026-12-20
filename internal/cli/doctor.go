@@ -315,6 +315,7 @@ func (a *App) checkNode(cfg *config.Config, be backend.Backend, berr, login erro
 		}
 	}
 	if f, ok := be.(*fly.Fly); ok {
+		a.checkKept(ctx, f, add, addRaw)
 		if nodes, err := f.Nodes(ctx); err == nil {
 			left := 0
 			for _, n := range nodes {
@@ -398,5 +399,38 @@ func (a *App) offerFixes(rep doctor.Report) {
 		if err := cmd.Run(); err != nil {
 			fmt.Fprintf(a.Err, "fix failed: %v\n", err)
 		}
+	}
+}
+
+// checkKept reports the kept node, whether its port answers, and what it costs idle. Dialing the port wakes a
+// stopped machine for a few seconds, which is the point: it shows the node answers a first connection.
+func (a *App) checkKept(ctx context.Context, f *fly.Fly, add, addRaw adder) {
+	st, err := f.KeptState(ctx)
+	if err != nil {
+		addRaw(doctor.Warn, "kept node", err.Error(), "")
+		return
+	}
+	for _, o := range st.Others {
+		add(doctor.Warn, "kept node elsewhere", o+" is in this Fly account but was not made by this computer; this tool never deletes it", "satmux-flight node import <bundle>")
+	}
+	k := st.Recorded
+	if k == nil {
+		return
+	}
+	switch {
+	case st.Unverified:
+		addRaw(doctor.Warn, "kept node", k.App+" is listed on Fly but its id cannot be verified", "satmux-flight nodes")
+		return
+	case !st.OnFly:
+		addRaw(doctor.Warn, "kept node", k.App+" is recorded here but missing on Fly", "satmux-flight node drop")
+		return
+	}
+	addRaw(doctor.OK, "kept node", fmt.Sprintf("%s %s port %d, machine %s; %s", k.App, k.Host, k.Port, st.Machine, fly.KeptIdleCost), "")
+	pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := fly.ProbeKept(pctx, *k, 25*time.Second); err != nil {
+		addRaw(doctor.Warn, "kept node port", fmt.Sprintf("%s does not answer (%v)", relayAddr(k.Host, k.Port), err), "satmux-flight up")
+	} else {
+		addRaw(doctor.OK, "kept node port", relayAddr(k.Host, k.Port)+" answers", "")
 	}
 }

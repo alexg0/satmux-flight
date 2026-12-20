@@ -2,7 +2,8 @@
 //
 // It never logs in on its own and never creates a second app while one exists. Only apps named
 // satmux-temp-<region>-<6 hex> that this tool created (recorded in the state folder) are deleted
-// automatically; `nodes --delete` is the one place the user can ask for others by name.
+// automatically; `nodes --delete` is the one place the user can ask for others by name. The one kept node,
+// satmux-kept-<region>-<6 hex>, is never deleted automatically and never by `nodes --delete`: only DropKept ends it.
 package fly
 
 import (
@@ -39,9 +40,13 @@ var dockerfile string
 
 // Fly is the Fly Machines backend.
 type Fly struct {
-	Bin      string // flyctl; empty means look for fly, then flyctl, on PATH
-	Org      string
-	Region   string // "auto" or a code
+	Bin    string // flyctl; empty means look for fly, then flyctl, on PATH
+	Org    string
+	Region string // "auto" or a code
+	// KeptRegion is the region of a new kept node: "auto" or a code (fly.kept_region).
+	KeptRegion string
+	// Temp makes Up ignore a kept node and make a throwaway one (up --temp).
+	Temp     bool
 	Image    string // "" means the release image for Version; "build" builds one from LinuxBinary
 	Version  string
 	MemoryMB int
@@ -553,15 +558,20 @@ func (f *Fly) Candidates(ctx context.Context) []netinfo.Region {
 }
 
 func (f *Fly) resolveRegion(ctx context.Context) (string, error) {
-	if r := strings.ToLower(f.Region); r != "" && r != "auto" {
+	return f.resolveRegionOf(ctx, f.Region, "fly.region")
+}
+
+// resolveRegionOf turns a setting (auto or a code, named key in messages) into a region code.
+func (f *Fly) resolveRegionOf(ctx context.Context, value, key string) (string, error) {
+	if r := strings.ToLower(value); r != "" && r != "auto" {
 		if !regexp.MustCompile(`^[a-z]{3}$`).MatchString(r) {
-			return "", backend.Errf(backend.ExitUsage, "satmux-flight config set fly.region lhr", "fly.region %q is not a three-letter Fly region code", f.Region)
+			return "", backend.Errf(backend.ExitUsage, "satmux-flight config set "+key+" lhr", "%s %q is not a three-letter Fly region code", key, value)
 		}
 		return r, nil
 	}
 	regions := f.Candidates(ctx)
 	if len(regions) == 0 {
-		return "", backend.Errf(backend.ExitBackend, "pick a region Fly offers with `satmux-flight config set fly.region <code>`",
+		return "", backend.Errf(backend.ExitBackend, "pick a region Fly offers with `satmux-flight config set "+key+" <code>`",
 			"Fly's region list has none of the regions this tool provisions")
 	}
 	lookup := f.Exit
@@ -595,7 +605,7 @@ func (f *Fly) deploy(ctx context.Context, app, region string) error {
 		return err
 	}
 	build := f.Image == "build"
-	r := strings.NewReplacer("@APP@", app, "@REGION@", region, "@PORT@", strconv.Itoa(f.Port), "@MEM@", strconv.Itoa(f.MemoryMB))
+	r := strings.NewReplacer("@APP@", app, "@REGION@", region, "@PORT@", strconv.Itoa(f.Port), "@MEM@", strconv.Itoa(f.memoryFor(app)))
 	toml := r.Replace(tomlTmpl)
 	args := []string{"deploy", "-a", app, "--config", "fly.toml", "--ha=false", "--yes", "--regions", region}
 	if build {
@@ -662,6 +672,11 @@ func (f *Fly) up(ctx context.Context, key string, created *bool) (backend.Endpoi
 	if err != nil {
 		return backend.Endpoint{}, err // cannot see Fly: never guess "none" and create a duplicate
 	}
+	if !f.Temp {
+		if ep, ok, err := f.upKept(ctx, rows, key); ok || err != nil {
+			return ep, err
+		}
+	}
 	if open, appeared := f.reconcile(rows); open != "" {
 		return backend.Endpoint{}, unverified(open, appeared)
 	}
@@ -715,113 +730,19 @@ func (f *Fly) up(ctx context.Context, key string, created *bool) (backend.Endpoi
 		if region, err = f.resolveRegion(ctx); err != nil {
 			return backend.Endpoint{}, err
 		}
-		for app == "" || contains(existing, app) { // never propose the name of an app that already exists
-			var b [3]byte
-			if _, err := rand.Read(b[:]); err != nil {
-				return backend.Endpoint{}, err
-			}
-			app = fmt.Sprintf("satmux-temp-%s-%s", region, hex.EncodeToString(b[:]))
+		var cerr error
+		if app, cerr = f.createApp(ctx, existing, "satmux-temp", region, "current-app"); cerr != nil {
+			return backend.Endpoint{}, cerr
 		}
-		f.logf("creating %s", app)
-		// The name is only a proposal until the create is confirmed: if flyctl dies after Fly made the app, the
-		// next up or off finds the proposal open and refuses to create another (see reconcile). A proposal
-		// never makes any app ours.
-		if err := f.stamp("create-proposal", app); err != nil {
-			return backend.Endpoint{}, err
-		}
-		if r := f.run(ctx, quick, "", "apps", "create", app, "--org", f.Org); r.err != nil {
-			return backend.Endpoint{}, f.fail("fly apps create", r)
-		}
-		// The app is ours only once Fly's list shows it with an id; until then the proposal stays open and the
-		// next up or off settles it (see reconcile).
-		now, err := f.appRows(ctx)
-		if err != nil {
-			return backend.Endpoint{}, err
-		}
-		id := ""
-		for _, r := range now {
-			if r[0] == app {
-				id = r[1]
-			}
-		}
-		if id == "" {
-			return backend.Endpoint{}, backend.Errf(backend.ExitBackend, "wait a few minutes and run `satmux-flight up` again",
-				"%s was created but Fly's list does not show it yet; it is kept pending", app)
-		}
-		if err := f.recordID(app, id); err != nil {
-			return backend.Endpoint{}, err
-		}
-		if err := f.addOwned(app); err != nil {
-			return backend.Endpoint{}, err
-		}
-		if err := f.writeFile("current-app", app); err != nil {
-			return backend.Endpoint{}, err
-		}
-		_ = os.Remove(filepath.Join(f.dir(), "create-proposal"))
 		*created = true
 	} else {
 		f.logf("reusing %s", app)
 		region = regionOf(app)
 	}
 
-	needDeploy := false
-	if have := f.readFile("key-" + app); have != "" && have != keyHash(key) {
-		// Staging the new key and redeploying would replace the key of a node an earlier session may still use.
-		e := backend.Errf(backend.ExitBackend,
-			"restore the earlier key file; or end that app yourself with `fly apps destroy "+app+"`, then run `satmux-flight off --release` and `up` again",
-			"%s was set up with a different relay key; it was left unchanged", app)
-		e.Untouched = true
-		return backend.Endpoint{}, e
-	}
-	if f.readFile("key-"+app) != keyHash(key) {
-		// SATMUX_FLIGHT_KEY on stdin only; the value never reaches an argument list or a log.
-		if r := f.run(ctx, quick, "SATMUX_FLIGHT_KEY="+key+"\n", "secrets", "import", "--stage", "-a", app); r.err != nil {
-			return backend.Endpoint{}, f.fail("fly secrets import", redact(r, key))
-		}
-		needDeploy = true
-	}
-	ip, err := f.ipv4(ctx, app)
+	ip, err := f.provision(ctx, app, region, key)
 	if err != nil {
 		return backend.Endpoint{}, err
-	}
-	if ip != "" {
-		_ = os.Remove(filepath.Join(f.dir(), f.allocFile(app)))
-	} else {
-		// An allocation that failed ambiguously may still have been billed: until the list shows it, or the
-		// node is ended, no second address is requested.
-		if p, _ := f.stamped(f.allocFile(app)); p != "" && p == f.readFile("id-"+app) {
-			return backend.Endpoint{}, backend.Errf(backend.ExitBackend, "wait a few minutes and run `satmux-flight up` again; if the address never appears, check it with `fly ips list -a "+app+"`, and end the app yourself with `fly apps destroy "+app+"` and run `satmux-flight off --release`",
-				"an earlier address request for %s is not confirmed yet; no second address is requested until it is", app)
-		}
-		if err := f.stamp(f.allocFile(app), f.readFile("id-"+app)); err != nil {
-			return backend.Endpoint{}, err
-		}
-		if r := f.run(ctx, quick, "", "ips", "allocate-v4", "--yes", "-a", app); r.err != nil {
-			return backend.Endpoint{}, f.fail("fly ips allocate-v4", r)
-		}
-	}
-	states, err := f.machineStates(ctx, app)
-	if err != nil {
-		return backend.Endpoint{}, err
-	}
-	if !healthy(states) {
-		f.logf("%s has no runnable machine; deploying", app)
-		needDeploy = true
-	}
-	if needDeploy {
-		if err := f.deploy(ctx, app, region); err != nil {
-			return backend.Endpoint{}, err
-		}
-		if err := f.writeFile("key-"+app, keyHash(key)); err != nil {
-			return backend.Endpoint{}, err
-		}
-	}
-	ip, err = f.ipv4(ctx, app)
-	if err != nil {
-		return backend.Endpoint{}, err
-	}
-	if ip == "" {
-		return backend.Endpoint{}, backend.Errf(backend.ExitBackend, "run `satmux-flight nodes` to see it", "no IPv4 address on %s", app)
 	}
 	return backend.Endpoint{Host: ip, Port: f.Port, ID: app}, nil
 }
@@ -847,6 +768,8 @@ func redact(r result, secret string) result {
 // an explicit delete, the id the person was shown (which must exist). A different app under the same name is
 // left untouched.
 func (f *Fly) destroyApp(ctx context.Context, app, shownID string, explicit bool) error {
+	// A kept node never matches NameRE, so off, the delayed delete, the reaper and `nodes --delete` cannot end it;
+	// only DropKept does.
 	if !NameRE.MatchString(app) || (!explicit && !f.owned(app)) {
 		return backend.Errf(backend.ExitBackend, "", "refusing to delete %s: satmux-flight did not create it", app)
 	}
@@ -928,6 +851,9 @@ func (f *Fly) Status(ctx context.Context) (string, error) {
 			fmt.Fprintf(&sb, "node: %s ipv4 %s port %d, machine %s", app, ip, f.Port, strings.Join(st, ","))
 		}
 	}
+	if k := f.Kept(); k != nil {
+		fmt.Fprintf(&sb, "\nkept: %s %s port %d", k.App, k.Host, k.Port)
+	}
 	if at, a, ok := f.pending(); ok {
 		state := "scheduled"
 		if !at.After(f.now()) {
@@ -958,6 +884,9 @@ func (f *Fly) Down(ctx context.Context, delay time.Duration) (string, error) {
 	}
 	app := f.Current()
 	if app == "" {
+		if k := f.Kept(); k != nil {
+			return "no temporary node to delete; the kept node " + k.App + " stays (" + KeptIdleCost + "); `satmux-flight node drop` deletes it", nil
+		}
 		return "no satmux-flight node to delete", nil
 	}
 	if delay <= 0 {
@@ -1002,6 +931,12 @@ func (f *Fly) Reap(ctx context.Context) (pending bool, err error) {
 	defer unlock()
 	at, app, ok := f.pending()
 	if !ok {
+		return false, nil
+	}
+	if KeptNameRE.MatchString(app) {
+		// A kept node is never on a delete schedule; a record that says so is stale and is dropped, not run.
+		f.logf("%s is a kept node; the scheduled delete was discarded", app)
+		_ = os.Remove(filepath.Join(f.dir(), "destroy-at"))
 		return false, nil
 	}
 	if at.After(f.now()) {
@@ -1075,4 +1010,120 @@ func (f *Fly) DeleteLeftovers(ctx context.Context, confirmed []Node) ([]string, 
 		gone = append(gone, n.App)
 	}
 	return gone, nil
+}
+
+// createApp proposes a name "<prefix>-<region>-<6 hex>", creates it and, once Fly's list shows it with an id,
+// records it as ours and points the pointer file at it. See reconcile for why a name is only a proposal until
+// then.
+func (f *Fly) createApp(ctx context.Context, existing []string, prefix, region, pointer string) (string, error) {
+	app := ""
+	for app == "" || contains(existing, app) { // never propose the name of an app that already exists
+		var b [3]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			return "", err
+		}
+		app = fmt.Sprintf("%s-%s-%s", prefix, region, hex.EncodeToString(b[:]))
+	}
+	f.logf("creating %s", app)
+	// The name is only a proposal until the create is confirmed: if flyctl dies after Fly made the app, the
+	// next up or off finds the proposal open and refuses to create another (see reconcile). A proposal
+	// never makes any app ours.
+	if err := f.stamp("create-proposal", app); err != nil {
+		return "", err
+	}
+	if r := f.run(ctx, quick, "", "apps", "create", app, "--org", f.Org); r.err != nil {
+		return "", f.fail("fly apps create", r)
+	}
+	// The app is ours only once Fly's list shows it with an id; until then the proposal stays open and the
+	// next up or off settles it (see reconcile).
+	now, err := f.appRows(ctx)
+	if err != nil {
+		return "", err
+	}
+	id := ""
+	for _, r := range now {
+		if r[0] == app {
+			id = r[1]
+		}
+	}
+	if id == "" {
+		return "", backend.Errf(backend.ExitBackend, "wait a few minutes and run `satmux-flight up` again",
+			"%s was created but Fly's list does not show it yet; it is kept pending", app)
+	}
+	if err := f.recordID(app, id); err != nil {
+		return "", err
+	}
+	if err := f.addOwned(app); err != nil {
+		return "", err
+	}
+	if err := f.writeFile(pointer, app); err != nil {
+		return "", err
+	}
+	_ = os.Remove(filepath.Join(f.dir(), "create-proposal"))
+	return app, nil
+}
+
+// provision makes sure app has the relay key, one dedicated IPv4 and a runnable machine, deploying when any of
+// that was missing, and returns the IPv4. Temporary and kept nodes share it.
+func (f *Fly) provision(ctx context.Context, app, region, key string) (string, error) {
+	needDeploy := false
+	if have := f.readFile("key-" + app); have != "" && have != keyHash(key) {
+		// Staging the new key and redeploying would replace the key of a node an earlier session may still use.
+		e := backend.Errf(backend.ExitBackend,
+			"restore the earlier key file; or end that app yourself with `fly apps destroy "+app+"`, then run `satmux-flight off --release` and `up` again",
+			"%s was set up with a different relay key; it was left unchanged", app)
+		e.Untouched = true
+		return "", e
+	}
+	if f.readFile("key-"+app) != keyHash(key) {
+		// SATMUX_FLIGHT_KEY on stdin only; the value never reaches an argument list or a log.
+		if r := f.run(ctx, quick, "SATMUX_FLIGHT_KEY="+key+"\n", "secrets", "import", "--stage", "-a", app); r.err != nil {
+			return "", f.fail("fly secrets import", redact(r, key))
+		}
+		needDeploy = true
+	}
+	ip, err := f.ipv4(ctx, app)
+	if err != nil {
+		return "", err
+	}
+	if ip != "" {
+		_ = os.Remove(filepath.Join(f.dir(), f.allocFile(app)))
+	} else {
+		// An allocation that failed ambiguously may still have been billed: until the list shows it, or the
+		// node is ended, no second address is requested.
+		if p, _ := f.stamped(f.allocFile(app)); p != "" && p == f.readFile("id-"+app) {
+			return "", backend.Errf(backend.ExitBackend, "wait a few minutes and run `satmux-flight up` again; if the address never appears, check it with `fly ips list -a "+app+"`, and end the app yourself with `fly apps destroy "+app+"` and run `satmux-flight off --release`",
+				"an earlier address request for %s is not confirmed yet; no second address is requested until it is", app)
+		}
+		if err := f.stamp(f.allocFile(app), f.readFile("id-"+app)); err != nil {
+			return "", err
+		}
+		if r := f.run(ctx, quick, "", "ips", "allocate-v4", "--yes", "-a", app); r.err != nil {
+			return "", f.fail("fly ips allocate-v4", r)
+		}
+	}
+	states, err := f.machineStates(ctx, app)
+	if err != nil {
+		return "", err
+	}
+	if !healthy(states) {
+		f.logf("%s has no runnable machine; deploying", app)
+		needDeploy = true
+	}
+	if needDeploy {
+		if err := f.deploy(ctx, app, region); err != nil {
+			return "", err
+		}
+		if err := f.writeFile("key-"+app, keyHash(key)); err != nil {
+			return "", err
+		}
+	}
+	ip, err = f.ipv4(ctx, app)
+	if err != nil {
+		return "", err
+	}
+	if ip == "" {
+		return "", backend.Errf(backend.ExitBackend, "run `satmux-flight nodes` to see it", "no IPv4 address on %s", app)
+	}
+	return ip, nil
 }

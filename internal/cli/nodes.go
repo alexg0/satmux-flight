@@ -59,10 +59,17 @@ func (n *NodesCmd) Run(a *App) error {
 			}
 		}
 	}
-	if len(nodes) == 0 {
-		fmt.Fprintln(a.Out, "no satmux nodes on this Fly account")
+	kept, err := f.KeptState(ctx)
+	if err != nil {
+		return err
+	}
+	if hasKept := printKept(a, kept); len(nodes) == 0 {
+		if !hasKept {
+			fmt.Fprintln(a.Out, "no satmux nodes on this Fly account")
+		}
 		return nil
 	}
+	fmt.Fprintln(a.Out, "temporary and leftover nodes:")
 	var left []string
 	var leftNodes []fly.Node
 	for _, nd := range nodes {
@@ -104,4 +111,32 @@ func (n *NodesCmd) Run(a *App) error {
 		a.printf("deleted %s", g)
 	}
 	return err
+}
+
+// printKept prints the kept node apart from the temporary ones, and says whether there was anything to print.
+// No kept node is ever listed as a leftover, so `nodes --delete` cannot offer it.
+func printKept(a *App, k fly.KeptState) bool {
+	printed := false
+	if k.Recorded != nil {
+		printed = true
+		state := "kept (made or imported by this computer)"
+		switch {
+		case k.Unverified:
+			state = "kept, but listed on Fly with an id that cannot be verified"
+		case !k.OnFly:
+			state = "recorded here but missing on Fly (`satmux-flight node drop` forgets it)"
+		}
+		fmt.Fprintf(a.Out, "kept node:\n%s  %s\n", k.Recorded.App, state)
+		if k.OnFly {
+			fmt.Fprintf(a.Out, "  %s port %d, machine %s; %s; `satmux-flight node drop` deletes it\n", k.Recorded.Host, k.Recorded.Port, k.Machine, fly.KeptIdleCost)
+		}
+	}
+	for _, o := range k.Others {
+		printed = true
+		fmt.Fprintf(a.Out, "kept node not recorded on this computer:\n%s  (made elsewhere; `satmux-flight node import` with its bundle shares it. This tool never deletes it.)\n", o)
+	}
+	if printed {
+		fmt.Fprintln(a.Out)
+	}
+	return printed
 }

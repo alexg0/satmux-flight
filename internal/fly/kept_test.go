@@ -1,0 +1,349 @@
+package fly
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func (r *rig) keep() KeptInfo {
+	r.t.Helper()
+	k, _, err := r.f.Keep(context.Background(), testKey)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return k
+}
+
+// Intent (captain): the kept node is named satmux-kept-<region>-<6 hex>, and its name never matches the
+// temp-node rule that every automatic delete works from.
+func TestKeptNameAndTempNameNeverOverlap(t *testing.T) {
+	for name, want := range map[string][2]bool{ // {matches KeptNameRE, matches NameRE}
+		"satmux-kept-lhr-0a1b2c":  {true, false},
+		"satmux-temp-lhr-0a1b2c":  {false, true},
+		"satmux-kept-lhr-0a1b2":   {false, false},
+		"satmux-kept-lhr-0A1B2C":  {false, false},
+		"satmux-kept-lh-0a1b2c":   {false, false},
+		"satmux-kept-lhr-0a1b2cd": {false, false},
+		"xsatmux-kept-lhr-0a1b2c": {false, false},
+		"satmux-keptx-lhr-0a1b2c": {false, false},
+	} {
+		if got := KeptNameRE.MatchString(name); got != want[0] {
+			t.Errorf("KeptNameRE(%q) = %v, want %v", name, got, want[0])
+		}
+		if got := NameRE.MatchString(name); got != want[1] {
+			t.Errorf("NameRE(%q) = %v, want %v", name, got, want[1])
+		}
+	}
+}
+
+// Intent (captain): one app, SAF-2's relay on the configured port, one shared-cpu-1x 256 MB machine that stops
+// and starts by itself, one dedicated IPv4; region auto at creation, fly.kept_region pins it; a second keep
+// adopts instead of creating.
+func TestKeepCreatesOneAppAndAdoptsItNextTime(t *testing.T) {
+	r := newRig(t)
+	r.f.MemoryMB = 1024 // the temp-node setting must not leak into the kept node
+	k, created, err := r.f.Keep(context.Background(), testKey)
+	if err != nil || !created {
+		t.Fatalf("keep: %v created=%v", err, created)
+	}
+	if !KeptNameRE.MatchString(k.App) || !strings.HasPrefix(k.App, "satmux-kept-lhr-") || k.Port != 8443 || !strings.HasPrefix(k.Host, "203.0.113.") {
+		t.Errorf("kept node %+v: want satmux-kept-lhr-<6 hex> (Paris exit -> lhr) on 8443", k)
+	}
+	toml, _ := os.ReadFile(filepath.Join(r.f.dir(), "fly.toml"))
+	for _, want := range []string{`size = "shared-cpu-1x"`, `memory = "256mb"`, `auto_stop_machines = "stop"`, "auto_start_machines = true", "internal_port = 8443", `app = "` + k.App + `"`} {
+		if !strings.Contains(string(toml), want) {
+			t.Errorf("fly.toml lacks %s:\n%s", want, toml)
+		}
+	}
+	if r.count("ips allocate-v4 --yes") != 1 || r.count("deploy") != 1 || !strings.Contains(strings.Join(r.calls(), "\n"), "--ha=false") {
+		t.Errorf("want one IPv4 and one single-machine deploy, calls:\n%s", strings.Join(r.calls(), "\n"))
+	}
+	if got := r.f.Kept(); got == nil || *got != k {
+		t.Errorf("Kept() = %+v, want %+v", got, k)
+	}
+
+	k2, created2, err := r.f.Keep(context.Background(), testKey)
+	if err != nil || created2 || k2 != k {
+		t.Fatalf("second keep: %+v created=%v err=%v", k2, created2, err)
+	}
+	if r.count("apps create") != 1 || r.count("deploy") != 1 || len(r.apps()) != 1 {
+		t.Errorf("second keep made or deployed again; apps=%v", r.apps())
+	}
+}
+
+func TestKeepRegionAutoOrPinned(t *testing.T) {
+	r := newRig(t)
+	r.f.KeptRegion = "nrt"
+	if k := r.keep(); !strings.HasPrefix(k.App, "satmux-kept-nrt-") {
+		t.Errorf("fly.kept_region = nrt gave %s", k.App)
+	}
+	r2 := newRig(t)
+	r2.f.KeptRegion = "Tokyo"
+	if _, _, err := r2.f.Keep(context.Background(), testKey); err == nil || r2.count("apps create") != 0 {
+		t.Errorf("a bad region code must be refused before any app is made: %v", err)
+	}
+}
+
+// Intent (captain): never a second kept app; one this tool made but lost track of is adopted, one it did not
+// make is refused and never touched.
+func TestKeepAdoptsOwnedAndRefusesForeign(t *testing.T) {
+	r := newRig(t)
+	k := r.keep()
+	if err := os.Remove(filepath.Join(r.f.dir(), "kept-app")); err != nil {
+		t.Fatal(err)
+	}
+	k2, created, err := r.f.Keep(context.Background(), testKey)
+	if err != nil || created || k2.App != k.App || r.count("apps create") != 1 {
+		t.Fatalf("lost pointer: %+v created=%v err=%v creates=%d", k2, created, err, r.count("apps create"))
+	}
+
+	r3 := newRig(t)
+	os.WriteFile(filepath.Join(r3.fake, "apps"), []byte("satmux-kept-sjc-aaaaaa\n"), 0o600)
+	if _, _, err := r3.f.Keep(context.Background(), testKey); err == nil || !strings.Contains(err.Error(), "did not make") {
+		t.Errorf("a foreign kept app must be refused: %v", err)
+	}
+	if r3.count("apps create") != 0 || r3.count("apps destroy") != 0 || len(r3.apps()) != 1 {
+		t.Errorf("a foreign kept app was touched; apps=%v calls:\n%s", r3.apps(), strings.Join(r3.calls(), "\n"))
+	}
+}
+
+// Intent (captain): off, the delayed delete, the overdue-node reaper and nodes --delete never delete a kept
+// node. The reaper case has an overdue destroy-at naming the kept app, the worst a damaged state file can say.
+func TestOffDelayedDeleteReaperAndLeftoversSkipKeptNode(t *testing.T) {
+	r := newRig(t)
+	k := r.keep()
+	ctx := context.Background()
+	stillThere := func(step string) {
+		t.Helper()
+		if r.count("apps destroy") != 0 {
+			t.Fatalf("%s destroyed an app:\n%s", step, strings.Join(r.calls(), "\n"))
+		}
+		if got := r.apps(); len(got) != 1 || got[0] != k.App {
+			t.Fatalf("%s: apps = %v", step, got)
+		}
+		if r.f.Kept() == nil {
+			t.Fatalf("%s forgot the kept node", step)
+		}
+	}
+
+	if msg, err := r.f.Down(ctx, 0); err != nil || !strings.Contains(msg, k.App) || !strings.Contains(msg, "node drop") {
+		t.Errorf("off now: %q %v", msg, err)
+	}
+	stillThere("Down(0)")
+	if _, err := r.f.Down(ctx, 30*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	stillThere("Down(delay)")
+	if err := r.f.Destroy(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stillThere("Destroy")
+
+	due := time.Now().Add(-time.Hour).Unix()
+	r.f.writeFile("destroy-at", strings.Join([]string{itoa(due), k.App}, " "))
+	r.now = time.Now()
+	if pending, err := r.f.Reap(ctx); pending || err != nil {
+		t.Errorf("reap: pending=%v err=%v", pending, err)
+	}
+	stillThere("Reap")
+	if _, err := os.Stat(filepath.Join(r.f.dir(), "destroy-at")); !os.IsNotExist(err) {
+		t.Error("the stale destroy-at naming a kept node was left to retry every minute")
+	}
+
+	nodes, err := r.f.Nodes(ctx)
+	if err != nil || len(nodes) != 0 {
+		t.Fatalf("a kept node is not a temp node or a leftover: %+v %v", nodes, err)
+	}
+	if gone, err := r.f.DeleteLeftovers(ctx, []Node{{App: k.App, ID: "id-" + k.App, Leftover: true}}); err != nil || len(gone) != 0 {
+		t.Errorf("DeleteLeftovers took the kept node: %v %v", gone, err)
+	}
+	stillThere("DeleteLeftovers")
+	if err := r.f.destroyApp(ctx, k.App, "id-"+k.App, true); err == nil {
+		t.Error("destroyApp, even explicit, must refuse a kept name")
+	}
+	stillThere("destroyApp")
+}
+
+func itoa(n int64) string { return strconv.FormatInt(n, 10) }
+
+// Intent (captain): node drop deletes the kept node, and only the app with the id recorded for it.
+func TestDropKeptDeletesOnlyTheRecordedApp(t *testing.T) {
+	r := newRig(t)
+	k := r.keep()
+	t.Setenv("FAKE_ID_SUFFIX", "-replaced") // the name now belongs to a different app
+	if _, err := r.f.DropKept(context.Background()); err == nil || r.count("apps destroy") != 0 {
+		t.Fatalf("a replaced app was deleted: %v", err)
+	}
+	t.Setenv("FAKE_ID_SUFFIX", "")
+	msg, err := r.f.DropKept(context.Background())
+	if err != nil || !strings.Contains(msg, "deleted "+k.App) {
+		t.Fatalf("drop: %q %v", msg, err)
+	}
+	if len(r.apps()) != 0 || r.f.Kept() != nil || r.f.owned(k.App) {
+		t.Errorf("apps=%v kept=%v owned=%v", r.apps(), r.f.Kept(), r.f.owned(k.App))
+	}
+	if _, err := r.f.DropKept(context.Background()); err == nil {
+		t.Error("dropping with nothing recorded must say so")
+	}
+}
+
+func TestDropKeptForgetsAnAppAlreadyGoneFromFly(t *testing.T) {
+	r := newRig(t)
+	k := r.keep()
+	os.WriteFile(filepath.Join(r.fake, "apps"), nil, 0o600)
+	msg, err := r.f.DropKept(context.Background())
+	if err != nil || !strings.Contains(msg, "already gone") || r.f.Kept() != nil || r.count("apps destroy") != 0 {
+		t.Errorf("%q %v kept=%v (app %s)", msg, err, r.f.Kept(), k.App)
+	}
+}
+
+// Intent (captain): up reuses the kept node when its key matches and starts nothing new; a different key makes
+// a temp node and leaves the kept one alone; up --temp always makes the throwaway node.
+func TestUpReusesKeptNodeOnlyWhenKeyMatches(t *testing.T) {
+	r := newRig(t)
+	k := r.keep()
+	before := len(r.calls())
+	ep, err := r.f.Up(context.Background(), testKey)
+	if err != nil || ep.ID != k.App || ep.Host != k.Host || ep.Port != k.Port || ep.Created {
+		t.Fatalf("up with the kept node's key: %+v %v", ep, err)
+	}
+	for _, c := range r.calls()[before:] {
+		if strings.HasPrefix(c, "apps create") || strings.HasPrefix(c, "deploy") || strings.HasPrefix(c, "ips allocate") || strings.HasPrefix(c, "secrets") {
+			t.Errorf("reusing the kept node ran %q", c)
+		}
+	}
+
+	r.f.Temp = true
+	tmp, err := r.f.Up(context.Background(), testKey)
+	if err != nil || !NameRE.MatchString(tmp.ID) || !tmp.Created {
+		t.Fatalf("up --temp: %+v %v", tmp, err)
+	}
+	r.f.Temp = false
+
+	r2 := newRig(t)
+	k2 := r2.keep()
+	other, err := r2.f.Up(context.Background(), testKey+"-other")
+	if err != nil || !NameRE.MatchString(other.ID) || other.ID == k2.App {
+		t.Fatalf("up with another key: %+v %v", other, err)
+	}
+	if r2.count("apps destroy") != 0 || len(r2.apps()) != 2 {
+		t.Errorf("the kept node must be left as it was; apps=%v", r2.apps())
+	}
+}
+
+// Intent (captain): with no kept node nothing changes: up makes the temp node exactly as before.
+func TestUpWithNoKeptNodeStillMakesATempNode(t *testing.T) {
+	r := newRig(t)
+	ep, err := r.f.Up(context.Background(), testKey)
+	if err != nil || !NameRE.MatchString(ep.ID) || r.f.Kept() != nil {
+		t.Fatalf("%+v %v", ep, err)
+	}
+}
+
+// Intent (captain): when the kept node is gone from Fly, up does not fail the flight; it makes a temp node.
+func TestUpFallsBackToTempWhenKeptNodeIsGone(t *testing.T) {
+	r := newRig(t)
+	k := r.keep()
+	os.WriteFile(filepath.Join(r.fake, "apps"), nil, 0o600)
+	ep, err := r.f.Up(context.Background(), testKey)
+	if err != nil || !NameRE.MatchString(ep.ID) {
+		t.Fatalf("%+v %v", ep, err)
+	}
+	if r.f.Kept() == nil || r.f.Kept().App != k.App {
+		t.Error("the record of the kept node must stay until node drop forgets it")
+	}
+}
+
+// Intent (captain): node export writes a bundle with mode 0600 whatever the umask, and import reads only one
+// that other users cannot read.
+func TestBundleIsWrittenWithMode0600(t *testing.T) {
+	old := syscall.Umask(0)
+	defer syscall.Umask(old)
+	b := Bundle{Version: 1, App: "satmux-kept-lhr-0a1b2c", Address: "203.0.113.7", Port: 8443, Token: "tok", Pin: "pin", Key: "key"}
+	path := filepath.Join(t.TempDir(), "bundle.json")
+	if err := WriteBundle(path, b, false); err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o600 {
+		t.Errorf("mode = %04o, want 0600", fi.Mode().Perm())
+	}
+	if err := WriteBundle(path, b, false); err == nil {
+		t.Error("an existing bundle was replaced without force")
+	}
+	os.Chmod(path, 0o644)
+	if _, err := ReadBundle(path); err == nil || !strings.Contains(err.Error(), "readable by other users") {
+		t.Errorf("a 0644 bundle was read: %v", err)
+	}
+	if err := WriteBundle(path, b, true); err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o600 {
+		t.Errorf("force kept the old mode: %04o", fi.Mode().Perm())
+	}
+	got, err := ReadBundle(path)
+	if err != nil || got != b {
+		t.Errorf("round trip: %+v %v", got, err)
+	}
+}
+
+func TestReadBundleRefusesIncompleteOrMisnamedBundles(t *testing.T) {
+	dir := t.TempDir()
+	for name, content := range map[string]string{
+		"empty.json":   `{}`,
+		"temp.json":    `{"version":1,"app":"satmux-temp-lhr-0a1b2c","address":"1.2.3.4","port":8443,"token":"t","pin":"p","key":"k"}`,
+		"garbage.json": `not json`,
+	} {
+		p := filepath.Join(dir, name)
+		os.WriteFile(p, []byte(content), 0o600)
+		if _, err := ReadBundle(p); err == nil {
+			t.Errorf("%s was accepted", name)
+		}
+	}
+}
+
+// Intent (captain): a second Mac shares the node. After import, up reuses it with the same key and creates
+// nothing; a node that is not in the account is refused.
+func TestImportKeptLetsASecondMacReuseTheNode(t *testing.T) {
+	a := newRig(t)
+	k := a.keep()
+	b := newRig(t)
+	t.Setenv("FAKE_DIR", a.fake) // the same Fly account
+	b.fake = a.fake
+	bundle := Bundle{Version: 1, App: k.App, Address: k.Host, Port: k.Port, Token: "t", Pin: "p", Key: testKey}
+	if err := b.f.ImportKept(context.Background(), bundle, testKey); err != nil {
+		t.Fatal(err)
+	}
+	before := len(b.calls())
+	ep, err := b.f.Up(context.Background(), testKey)
+	if err != nil || ep.ID != k.App || ep.Created {
+		t.Fatalf("second Mac up: %+v %v", ep, err)
+	}
+	for _, c := range b.calls()[before:] {
+		if strings.HasPrefix(c, "apps create") || strings.HasPrefix(c, "deploy") {
+			t.Errorf("second Mac ran %q", c)
+		}
+	}
+
+	c := newRig(t)
+	if err := c.f.ImportKept(context.Background(), bundle, testKey); err == nil || c.f.Kept() != nil {
+		t.Errorf("a node outside this account was imported: %v", err)
+	}
+}
+
+func TestKeptStateListsRecordedAndForeignNodesApart(t *testing.T) {
+	r := newRig(t)
+	k := r.keep()
+	f, _ := os.OpenFile(filepath.Join(r.fake, "apps"), os.O_APPEND|os.O_WRONLY, 0o600)
+	f.WriteString("satmux-kept-sjc-aaaaaa\n")
+	f.Close()
+	st, err := r.f.KeptState(context.Background())
+	if err != nil || st.Recorded == nil || st.Recorded.App != k.App || !st.OnFly || st.Machine != "stopped" || len(st.Others) != 1 || st.Others[0] != "satmux-kept-sjc-aaaaaa" {
+		t.Errorf("%+v %v", st, err)
+	}
+}
