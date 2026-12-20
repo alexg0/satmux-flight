@@ -1458,3 +1458,18 @@ func TestAConflictingLifecycleMakesTheExpiryUnknown(t *testing.T) {
 		t.Errorf("forget: %v", err)
 	}
 }
+
+// Intent (reviewer finding): an unreadable lifecycle record that survives the loss of the pointer stops keep
+// before it makes or changes anything.
+func TestKeepRefusesAnUnreadableLifecycleWhenThePointerIsMissing(t *testing.T) {
+	r := newRig(t)
+	r.keep()
+	os.Remove(filepath.Join(r.f.dir(), "kept-app"))
+	os.WriteFile(filepath.Join(r.f.dir(), lifecycleFile), []byte("{not json"), 0o600)
+	if _, _, err := r.f.Keep(context.Background(), keptKey(t)); err == nil || !strings.Contains(err.Error(), "no node was made or changed") {
+		t.Errorf("keep over an unreadable record with no pointer: %v", err)
+	}
+	if r.f.readFile("kept-app") != "" || r.count("apps create") != 1 {
+		t.Errorf("keep changed something:\n%s", strings.Join(r.calls(), "\n"))
+	}
+}

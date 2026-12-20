@@ -1249,9 +1249,21 @@ func TestAKeptNodeWithAnUntrustedLifecycleIsNotUsedOrExported(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(stateDir(home), "fly", "kept-lifecycle"), b, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if code, out, errOut := run("nodes"); code != 0 || !strings.Contains(out+errOut, "expiry unknown") {
+	if code, out, errOut := run("nodes"); code != 0 || !strings.Contains(out+errOut, "its lifecycle record cannot be trusted") {
 		t.Errorf("nodes: %d\n%s%s", code, out, errOut)
 	}
+	cfg, _ := testApp().load(nil)
+	be, err := testApp().buildBackend(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSession(stateDir(home), &session{Pins: pinsOf(cfg), Addr: "127.0.0.1:9", ID: app}); err != nil {
+		t.Fatal(err)
+	}
+	if !keptSessionUnusable(cfg, be) {
+		t.Error("doctor --fetch would dial or fetch through a kept session whose expiry is unknown")
+	}
+	os.Remove(filepath.Join(stateDir(home), "session.json"))
 	if _, out, errOut := run("doctor"); !strings.Contains(out+errOut, "cannot be trusted") {
 		t.Errorf("doctor did not warn:\n%s%s", out, errOut)
 	}
