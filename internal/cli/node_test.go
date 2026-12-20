@@ -1103,6 +1103,10 @@ class H(http.server.BaseHTTPRequestHandler):
         if self.path != "/" and not self.path.endswith("/status"):
             open(sys.argv[5], "a").write(self.path + "\n")
         self.send_response(200); self.end_headers(); self.wfile.write(b"{}")
+    def do_CONNECT(self):
+        # An https fetch through the proxy arrives as CONNECT.
+        open(sys.argv[5], "a").write("CONNECT " + self.path + "\n")
+        self.send_response(200); self.end_headers()
     def log_message(self, *a): pass
 host, port = sys.argv[3].rsplit(":", 1)
 shost, sport = sys.argv[4].rsplit(":", 1)
