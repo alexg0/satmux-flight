@@ -1,6 +1,6 @@
 #!/bin/sh
 # Install satmux-flight: download the release binary for this machine, check its SHA-256, link it into ~/.local/bin.
-#   curl -fsSL https://raw.githubusercontent.com/alexg0/satmux-flight/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/alexg0/satmux-flight/master/install.sh | sh
 # Environment (all optional):
 #   SATMUX_FLIGHT_VERSION   a version such as 0.1.0 (default: the latest release)
 #   SATMUX_FLIGHT_BIN_DIR   where to link the command (default: ~/.local/bin)

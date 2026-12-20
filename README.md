@@ -56,7 +56,7 @@ Pick one:
 ```
 brew install alexg0/tap/satmux-flight                                                       # Homebrew (also installs flyctl)
 npm i -g satmux-flight                                                                      # npm; or try it first: npx satmux-flight doctor
-curl -fsSL https://raw.githubusercontent.com/alexg0/satmux-flight/main/install.sh | sh     # no Node or Homebrew needed
+curl -fsSL https://raw.githubusercontent.com/alexg0/satmux-flight/master/install.sh | sh    # no Node or Homebrew needed
 ```
 
 | Channel | What you get | Needs |
