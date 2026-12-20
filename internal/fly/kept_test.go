@@ -210,7 +210,7 @@ func TestDropKeptRetainsARecordTheListDoesNotShowAndForgetClearsIt(t *testing.T)
 	r := newRig(t)
 	k := r.keep()
 	os.WriteFile(filepath.Join(r.fake, "apps"), nil, 0o600)
-	if msg, err := r.drop(); err == nil || r.f.Kept() == nil || r.count("apps destroy") != 0 {
+	if msg, err := r.drop(); err == nil || !strings.Contains(err.Error(), "not in the list Fly returned") || r.f.Kept() == nil || r.count("apps destroy") != 0 {
 		t.Errorf("%q %v kept=%v (app %s)", msg, err, r.f.Kept(), k.App)
 	}
 	app, id := r.f.KeptID()
@@ -939,9 +939,10 @@ func TestForgetKeepsThePointerWhileTheIdCannotBeRemoved(t *testing.T) {
 	idf := filepath.Join(r.f.dir(), "id-"+app)
 	os.Remove(idf)
 	os.MkdirAll(filepath.Join(idf, "x"), 0o700)
-	if err := r.f.ForgetKept(app, id); err == nil {
+	if err := r.f.forgetKept(app); err == nil {
 		t.Fatal("forget reported success over an id it could not remove")
 	}
+	_ = id
 	if a := r.f.readFile("kept-app"); a != app {
 		t.Errorf("the pointer was removed (%q) while the id record stayed", a)
 	}
