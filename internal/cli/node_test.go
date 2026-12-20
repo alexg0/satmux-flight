@@ -376,6 +376,18 @@ func TestFirstUpOnAnImportingMacRecordsTheClientKeyIdentity(t *testing.T) {
 		t.Fatal("the importing Mac must have a different own key")
 	}
 	endpoint := filepath.Join(stateDir(home2), "client.endpoint")
+	t.Cleanup(func() { // a start that failed may leave its client holding the ports the next run needs
+		for _, n := range []string{"client.pid", "client.child"} {
+			if b, err := os.ReadFile(filepath.Join(stateDir(home2), n)); err == nil {
+				if f := strings.Fields(string(b)); len(f) > 0 {
+					if pid, err := strconv.Atoi(f[0]); err == nil {
+						syscall.Kill(pid, syscall.SIGKILL)
+					}
+				}
+			}
+		}
+		time.Sleep(500 * time.Millisecond)
+	})
 	seen := make(chan string, 1)
 	stop := make(chan struct{})
 	defer close(stop)
@@ -1056,8 +1068,9 @@ http.server.ThreadingHTTPServer((host, int(port)), H).serve_forever()`
 		if err := c.Start(); err != nil {
 			t.Fatal(err)
 		}
-		go c.Wait()
-		t.Cleanup(func() { c.Process.Kill() })
+		exited := make(chan struct{})
+		go func() { c.Wait(); close(exited) }()
+		t.Cleanup(func() { c.Process.Kill(); <-exited }) // the next run needs the ports free
 	}
 	time.Sleep(700 * time.Millisecond)
 	if err := writePIDFile(filepath.Join(st, "client.pid"), sup.Process.Pid); err != nil {
