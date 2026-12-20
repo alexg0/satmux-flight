@@ -1308,6 +1308,18 @@ func TestImportRefusesAConflictingRecordWhenThePointerIsMissing(t *testing.T) {
 	if r.f.readFile(lifecycleFile) != before {
 		t.Error("the lifecycle record changed")
 	}
+	// The same refusal when only the lifecycle record, not the id file, names another app.
+	if err := os.Remove(filepath.Join(r.f.dir(), "id-"+k.App)); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(r.f.dir(), lifecycleFile), []byte(`{"app":"`+k.App+`","id":"another","maker":true,"cleanup":1}`), 0o600)
+	before = r.f.readFile(lifecycleFile)
+	if err := importWith(r.f, b, keptKey(t)); err == nil || !strings.Contains(err.Error(), "lifecycle record") {
+		t.Errorf("an import replaced a lifecycle record held for another Fly id: %v", err)
+	}
+	if r.f.readFile(lifecycleFile) != before {
+		t.Error("the lifecycle record changed")
+	}
 }
 
 // Intent (reviewer finding): a lifecycle record that exists but cannot be read is never taken for no record:
@@ -1333,8 +1345,8 @@ func TestAnUnreadableLifecycleIsNeverTreatedAsAbsent(t *testing.T) {
 	if _, err := r.f.ExtendKept(context.Background(), time.Hour); err == nil || !strings.Contains(err.Error(), "cannot be read") {
 		t.Errorf("extend over an unreadable record: %v", err)
 	}
-	if err := r.f.commitDeadline(k.App); err == nil {
-		t.Error("a deadline was reported recorded though the record cannot be read")
+	if err := r.f.commitDeadline(k.App); err == nil || !strings.Contains(err.Error(), "damaged") {
+		t.Errorf("a deadline was reported recorded though the record cannot be read: %v", err)
 	}
 	if err := r.f.armExpiry(k.App); err == nil {
 		t.Error("a new maker record replaced an unreadable one")
