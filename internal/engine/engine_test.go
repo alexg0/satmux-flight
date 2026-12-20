@@ -151,6 +151,11 @@ func TestRealGhClientUsesTheSocket(t *testing.T) {
 	defer func() { ghTLS = nil }()
 	var mu sync.Mutex
 	var connects []string
+	seen := func() []string { // the proxy handler appends from its own goroutine
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), connects...)
+	}
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		connects = append(connects, r.Host)
@@ -199,7 +204,7 @@ func TestRealGhClientUsesTheSocket(t *testing.T) {
 	if out, err := gh(plain, "api", "--hostname", host, "/user"); err == nil {
 		t.Fatalf("gh reached %s without the socket setting, so this test would prove nothing: %s", host, out)
 	}
-	if n := len(connects); n != 0 {
+	if n := len(seen()); n != 0 {
 		t.Fatalf("the proxy saw %d connections without the socket setting", n)
 	}
 	env = append(append([]string{}, base...), "GH_CONFIG_DIR="+t.TempDir())
@@ -213,10 +218,8 @@ func TestRealGhClientUsesTheSocket(t *testing.T) {
 	if !strings.Contains(string(out), `"auth": "token throwaway"`) && !strings.Contains(string(out), `"auth":"token throwaway"`) {
 		t.Errorf("gh's request did not arrive through the socket with its token: %s", out)
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	if len(connects) == 0 || !strings.HasPrefix(connects[0], host) {
-		t.Errorf("the proxy never saw a CONNECT to the gh host: %v", connects)
+	if got := seen(); len(got) == 0 || !strings.HasPrefix(got[0], host) {
+		t.Errorf("the proxy never saw a CONNECT to the gh host: %v", got)
 	}
 }
 
