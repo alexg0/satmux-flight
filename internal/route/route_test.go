@@ -1721,3 +1721,113 @@ func TestReadDestRefusesAPermissionChangedWhileItIsRead(t *testing.T) {
 		t.Error("a reading with the permissions from before a change was accepted")
 	}
 }
+
+// Intent (review: staged file changed in place; first write cannot replace): a staged file changed in place
+// after it was verified is reported once published, a destination that appears after the last check is not
+// replaced by a first write, and a stop between the link and the removal of the staging name is recovered.
+func TestGhPublicationBoundaries(t *testing.T) {
+	t.Run("a staged file changed in place after verification is reported", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		e.gh1("editor: vim\n")
+		ghInterrupt = func(stage string) {
+			if stage == "before-publish" {
+				saved, _ := (&Router{SavedPath: e.saved}).load()
+				f, err := os.OpenFile(saved.GhFile.Scratch, os.O_WRONLY|os.O_APPEND, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.WriteString("evil: yes\n")
+				f.Close()
+			}
+		}
+		t.Cleanup(func() { ghInterrupt = func(string) {} })
+		r := &Router{SavedPath: e.saved}
+		if err := r.Enable(Options{Gh: true}, target); err == nil {
+			t.Error("a staged file changed in place was taken for what was written")
+		}
+	})
+	t.Run("a destination that appears after the last check is not replaced by a first write", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		root := t.TempDir()
+		t.Setenv("GH_CONFIG_DIR", filepath.Join(root, "gh"))
+		path := filepath.Join(root, "gh", "config.yml")
+		ghInterrupt = func(stage string) {
+			if stage == "before-publish" {
+				os.WriteFile(path, []byte("editor: emacs\n"), 0o600)
+			}
+		}
+		t.Cleanup(func() { ghInterrupt = func(string) {} })
+		r := &Router{SavedPath: e.saved}
+		if err := r.Enable(Options{Gh: true}, target); err == nil {
+			t.Error("a first write replaced a file that appeared meanwhile")
+		}
+		if b, _ := os.ReadFile(path); string(b) != "editor: emacs\n" {
+			t.Errorf("the file that appeared was changed: %q", b)
+		}
+	})
+	t.Run("a stop between the link and the removal of the staging name is recovered", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		root := t.TempDir()
+		t.Setenv("GH_CONFIG_DIR", filepath.Join(root, "new", "gh"))
+		stopAt(t, "after-link")
+		r := &Router{SavedPath: e.saved}
+		if !enableUntilStopped(r) {
+			t.Fatal("the write did not reach the stopping point")
+		}
+		saved, _ := r.load()
+		if _, err := os.Lstat(saved.GhFile.Scratch); err != nil {
+			t.Fatalf("the fixture did not leave both names: %v", err)
+		}
+		if _, err := os.Lstat(saved.GhFile.Path); err != nil {
+			t.Fatalf("the fixture did not leave the published name: %v", err)
+		}
+		ghInterrupt = func(string) {}
+		if err := r.Restore(); err != nil {
+			t.Fatal(err)
+		}
+		if ents, _ := os.ReadDir(root); len(ents) != 0 {
+			t.Errorf("left %v behind", ents)
+		}
+	})
+}
+
+// Intent (review: effective value of a double-quoted socket): an escape inside a quoted value can spell the
+// socket another way, so it is refused rather than compared by its literal spelling.
+func TestGhQuotedEscapeValueIsRefused(t *testing.T) {
+	e := newEnv(t)
+	e.services("Wi-Fi")
+	e.gh1("editor: vim\n")
+	r := &Router{SavedPath: e.saved}
+	if err := r.Enable(Options{Gh: true}, target); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(e.gh, []byte("editor: vim\nhttp_unix_socket: \""+strings.Replace(target.GhSocket, "/", "\\x2F", 1)+"\"\n"), 0o600)
+	if err := r.Restore(); err == nil || !r.Active() {
+		t.Errorf("restore reported success while the escaped value may still be the socket: %v", err)
+	}
+}
+
+// Intent (review: directory cleanup inspection): an entry that cannot be inspected is an error with the record
+// kept, not a verified absence.
+func TestRemoveNewDirsReportsAnUninspectableEntry(t *testing.T) {
+	base := t.TempDir()
+	top := filepath.Join(base, "cfg")
+	os.Mkdir(top, 0o755)
+	id, _ := dirID(top)
+	inner := filepath.Join(top, "gh")
+	os.Mkdir(inner, 0o755)
+	iid, _ := dirID(inner)
+	f := &ghFile{MadeDirs: []madeDir{{top, id}, {inner, iid}}}
+	os.Chmod(top, 0) // inner cannot be looked up
+	err := removeNewDirs(f)
+	os.Chmod(top, 0o755)
+	if err == nil {
+		t.Error("an entry that could not be inspected was taken for absent")
+	}
+	if _, serr := os.Lstat(inner); serr != nil {
+		t.Errorf("the entry was removed: %v", serr)
+	}
+}

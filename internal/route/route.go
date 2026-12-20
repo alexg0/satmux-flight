@@ -269,6 +269,9 @@ func ghAmbiguous(text string) bool {
 		if v != "" && strings.ContainsRune("|>&*![{", rune(v[0])) {
 			return true
 		}
+		if strings.HasPrefix(v, `"`) && strings.Contains(v, `\`) {
+			return true // a double-quoted escape can spell the socket another way
+		}
 		if i+1 < len(lines) && lines[i+1] != "" && (lines[i+1][0] == ' ' || lines[i+1][0] == '\t') && !strings.HasPrefix(strings.TrimSpace(lines[i+1]), "#") {
 			return true
 		}
@@ -767,19 +770,23 @@ func replaceFile(f *ghFile, data []byte, mode os.FileMode, store func() error, w
 	if fi, lerr := os.Lstat(f.Scratch); lerr != nil || !fi.Mode().IsRegular() || fileID(fi) != f.ScratchID {
 		return drop(fmt.Errorf("%s is no longer the temporary file this write created, so gh's config was not replaced", f.Scratch))
 	}
+	ghInterrupt("before-publish")
 	if was.missing {
 		// No file was expected: a hard link cannot replace one that appeared meanwhile, as a rename would.
 		if err := os.Link(f.Scratch, f.Path); err != nil {
 			return drop(fmt.Errorf("gh's config file %s appeared or cannot be created, so it was left as it is: %w", f.Path, err))
 		}
+		ghInterrupt("after-link")
 		if err := os.Remove(f.Scratch); err != nil {
 			return fmt.Errorf("gh's config was written but its temporary file %s could not be removed: %w", f.Scratch, err)
 		}
 	} else if err := os.Rename(f.Scratch, f.Path); err != nil {
 		return drop(err)
 	}
-	if fi, lerr := os.Lstat(f.Path); lerr != nil || fileID(fi) != f.ScratchID {
-		return fmt.Errorf("%s is not the file this write staged, so it was published over by something else; check it and run `satmux-flight off`", f.Path)
+	// What was published is read back: a staged file changed in place after it was verified cannot be stopped
+	// from here, but it is reported rather than taken for what was written.
+	if _, st, serr := readDest(f.Path); serr != nil || st.missing || st.id != f.ScratchID || st.sum != f.ScratchSum || st.mode != uint32(mode.Perm()) {
+		return fmt.Errorf("%s does not hold exactly what this write staged, so it was published over by something else; check it and run `satmux-flight off`", f.Path)
 	}
 	ghInterrupt("after-rename")
 	return nil
@@ -995,14 +1002,11 @@ func removeNewDirs(f *ghFile) error {
 		if err != nil {
 			return fmt.Errorf("cannot check the directory %s that was made for gh's config: %w", d.Path, err)
 		}
-		if !fi.IsDir() {
-			return nil
+		if !fi.IsDir() || fileID(fi) != d.ID {
+			return nil // not the directory this attempt made: left as it is
 		}
-		if id, err := dirID(d.Path); err != nil || id != d.ID {
-			return nil
-		}
-		if err := os.Remove(d.Path); err != nil {
-			if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) || errors.Is(err, os.ErrNotExist) {
+		if err := syscall.Rmdir(d.Path); err != nil {
+			if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) || errors.Is(err, syscall.ENOENT) {
 				return nil
 			}
 			return fmt.Errorf("cannot remove the directory %s that was made for gh's config: %w", d.Path, err)
