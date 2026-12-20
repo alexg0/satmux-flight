@@ -537,7 +537,7 @@ func (f *Fly) ForgetKept(app, id string) error {
 }
 
 // DropKept deletes the kept node the caller confirmed (name and recorded Fly id, from KeptID), only if it is
-// still the recorded one and Fly still shows the app with that id. A node that is already gone from Fly is just forgotten.
+// still the recorded one and Fly still shows the app with that id. An app the list does not show is never assumed gone: the record is kept, and only `node drop --forget` clears it.
 func (f *Fly) DropKept(ctx context.Context, app, id string) (string, error) {
 	unlock, err := f.lock()
 	if err != nil {
