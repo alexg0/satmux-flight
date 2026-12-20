@@ -1319,6 +1319,57 @@ func TestGhConcurrentEditIsKeptAndTheUnrecordedWindowIsRefusedPlainly(t *testing
 			}
 		}
 	})
+	t.Run("a permission change after the write was decided is not overwritten", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		e.gh1("editor: vim\n")
+		ghInterrupt = func(stage string) {
+			if stage == "before-rename" {
+				os.Chmod(e.gh, 0o400)
+			}
+		}
+		t.Cleanup(func() { ghInterrupt = func(string) {} })
+		r := &Router{SavedPath: e.saved}
+		if err := r.Enable(Options{Gh: true}, target); err == nil {
+			t.Fatal("enable replaced a file whose permissions changed meanwhile")
+		}
+		ghInterrupt = func(string) {}
+		if fi, _ := os.Stat(e.gh); fi.Mode().Perm() != 0o400 || e.ghBytes() != "editor: vim\n" {
+			t.Errorf("the file was replaced or its permission reverted: %v %q", fi.Mode().Perm(), e.ghBytes())
+		}
+	})
+	t.Run("a socket value that is a block scalar or continued on later lines is refused", func(t *testing.T) {
+		for name, text := range map[string]string{
+			"block scalar": "editor: vim\nhttp_unix_socket: |\n  /x.sock\n",
+			"folded":       "editor: vim\nhttp_unix_socket: >-\n  /x.sock\n",
+			"bare marker":  "editor: vim\nhttp_unix_socket: |\n",
+			"continued":    "editor: vim\nhttp_unix_socket:\n  /x.sock\n",
+		} {
+			e := newEnv(t)
+			e.services("Wi-Fi")
+			e.gh1(text)
+			r := &Router{SavedPath: e.saved}
+			if err := r.Enable(Options{Gh: true}, target); err == nil {
+				t.Errorf("%s: routing went on over a value it cannot read", name)
+			}
+			if e.ghBytes() != text {
+				t.Errorf("%s: the file changed: %q", name, e.ghBytes())
+			}
+		}
+	})
+	t.Run("a block-scalar socket put in after routing keeps the record", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		e.gh1("editor: vim\n")
+		r := &Router{SavedPath: e.saved}
+		if err := r.Enable(Options{Gh: true}, target); err != nil {
+			t.Fatal(err)
+		}
+		os.WriteFile(e.gh, []byte("editor: vim\nhttp_unix_socket: |\n  "+target.GhSocket+"\n"), 0o600)
+		if err := r.Restore(); err == nil || !r.Active() {
+			t.Errorf("restore reported success while the socket may still be set: %v", err)
+		}
+	})
 	t.Run("a permission change made during the session is kept on restore", func(t *testing.T) {
 		e := newEnv(t)
 		e.services("Wi-Fi")
@@ -1612,6 +1663,26 @@ func TestGhMadeDirsAreRemovedOnlyWhileTheyAreVerified(t *testing.T) {
 	if _, err := os.Lstat(leaf); err != nil {
 		t.Errorf("a file at a recorded path was removed: %v", err)
 	}
+	// An entry already gone is skipped, so a retry still removes the verified parent above it.
+	os.RemoveAll(top)
+	f = make2()
+	os.Remove(leaf)
+	if err := removeNewDirs(f); err != nil {
+		t.Errorf("an entry that was already removed was reported: %v", err)
+	}
+	if _, err := os.Lstat(top); err == nil {
+		t.Error("the verified parent was left behind because its child was already gone")
+	}
+	// A removal that fails for a real reason is returned, so the record is kept for a retry.
+	f = make2()
+	os.Chmod(top, 0o500)
+	err := removeNewDirs(f)
+	os.Chmod(top, 0o755)
+	if err == nil {
+		t.Error("a failed removal was reported as done")
+	}
+	os.RemoveAll(top)
+	os.Mkdir(top, 0o755)
 	removeNewDirs(&ghFile{Path: filepath.Join(top, "gh", "config.yml")}) // nothing recorded: nothing removed
 	if _, err := os.Lstat(top); err != nil {
 		t.Errorf("an unrecorded directory was removed: %v", err)
@@ -1632,5 +1703,21 @@ func TestReadDestRefusesAFileSwappedWhileItIsRead(t *testing.T) {
 	t.Cleanup(func() { ghInterrupt = func(string) {} })
 	if _, _, err := readDest(path); err == nil {
 		t.Error("a reading of one file with the identity of another was accepted")
+	}
+}
+
+// Intent (review: permission change during the read): a mode that changes while the file is being read is an
+// error, so the reading never pairs old permissions with the contents.
+func TestReadDestRefusesAPermissionChangedWhileItIsRead(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yml")
+	os.WriteFile(path, []byte("a: b\n"), 0o600)
+	ghInterrupt = func(stage string) {
+		if stage == "read-open" {
+			os.Chmod(path, 0o400)
+		}
+	}
+	t.Cleanup(func() { ghInterrupt = func(string) {} })
+	if _, _, err := readDest(path); err == nil {
+		t.Error("a reading with the permissions from before a change was accepted")
 	}
 }

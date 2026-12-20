@@ -257,7 +257,23 @@ func ghValue(line string) string {
 // ghAmbiguous is true when the key's name appears in the text in any form other than the plain top-level line
 // that ghKeyLines finds (a quoted key, flow style, a nested copy): such a file cannot be edited exactly.
 func ghAmbiguous(text string) bool {
-	return strings.Count(text, "http_unix_socket") != len(ghKeyLines(strings.Split(text, "\n")))
+	lines := strings.Split(text, "\n")
+	idx := ghKeyLines(lines)
+	if strings.Count(text, "http_unix_socket") != len(idx) {
+		return true
+	}
+	// A value that is not a single-line scalar (block scalar, anchor, tag, alias, flow collection, or a plain
+	// scalar continued on indented lines) has an effective value this file reader cannot establish.
+	for _, i := range idx {
+		v := strings.TrimSpace(strings.TrimPrefix(lines[i], "http_unix_socket:"))
+		if v != "" && strings.ContainsRune("|>&*![{", rune(v[0])) {
+			return true
+		}
+		if i+1 < len(lines) && lines[i+1] != "" && (lines[i+1][0] == ' ' || lines[i+1][0] == '\t') && !strings.HasPrefix(strings.TrimSpace(lines[i+1]), "#") {
+			return true
+		}
+	}
+	return false
 }
 
 // runGh runs gh against one named config directory, so the file that was saved is the file that is changed
@@ -512,8 +528,11 @@ func (r *Router) Enable(o Options, t Target) error {
 			// another program may have edited meanwhile, must not be rewritten by the rollback that follows.
 			var np notPublished
 			if fresh && errors.As(err, &np) {
-				removeNewDirs(saved.GhFile)
-				saved.Gh, saved.GhFile = nil, nil
+				if derr := removeNewDirs(saved.GhFile); derr != nil {
+					errs = append(errs, derr) // the record stays, so a later off retries the removal
+				} else {
+					saved.Gh, saved.GhFile = nil, nil
+				}
 				if serr := r.store(saved); serr != nil {
 					errs = append(errs, fmt.Errorf("cannot record that gh's config was not changed: %w", serr))
 				}
@@ -645,7 +664,7 @@ func readDest(path string) ([]byte, destState, error) {
 	if err != nil {
 		return nil, destState{}, fmt.Errorf("cannot read gh's config file %s: %w", path, err)
 	}
-	if now, lerr := os.Lstat(path); lerr != nil || fileID(now) != fileID(fi) {
+	if now, lerr := os.Lstat(path); lerr != nil || fileID(now) != fileID(fi) || now.Mode().Perm() != fi.Mode().Perm() {
 		return nil, destState{}, changed
 	}
 	return b, destState{id: fileID(fi), sum: fileSum(b), mode: uint32(fi.Mode().Perm())}, nil
@@ -735,20 +754,28 @@ func replaceFile(f *ghFile, data []byte, mode os.FileMode, store func() error, w
 		return drop(err)
 	}
 	ghInterrupt("before-rename")
+	// The staged file is verified first, then the destination, then the identity of the staging name once more,
+	// so the destination check is the last one before publication. Only the file this write created, still
+	// holding exactly what was written with the intended permissions, is published.
+	if _, st, serr := readDest(f.Scratch); serr != nil || st.missing || st.id != f.ScratchID || st.sum != f.ScratchSum || st.mode != uint32(mode.Perm()) {
+		return drop(fmt.Errorf("%s no longer holds what this write staged, so gh's config was not replaced", f.Scratch))
+	}
 	// A config edited since it was read is not replaced: that edit is not ours to lose.
 	if err := was.check(f.Path); err != nil {
 		return drop(err)
 	}
-	// The staged file is verified last, so the check and the rename are as close as the filesystem allows. Only
-	// the file this write created, still holding exactly what was written with the intended permissions, is
-	// published; anything else at the staging name is left alone.
-	if _, st, serr := readDest(f.Scratch); serr != nil || st.missing || st.id != f.ScratchID || st.sum != f.ScratchSum || st.mode != uint32(mode.Perm()) {
-		return drop(fmt.Errorf("%s no longer holds what this write staged, so gh's config was not replaced", f.Scratch))
-	}
 	if fi, lerr := os.Lstat(f.Scratch); lerr != nil || !fi.Mode().IsRegular() || fileID(fi) != f.ScratchID {
 		return drop(fmt.Errorf("%s is no longer the temporary file this write created, so gh's config was not replaced", f.Scratch))
 	}
-	if err := os.Rename(f.Scratch, f.Path); err != nil {
+	if was.missing {
+		// No file was expected: a hard link cannot replace one that appeared meanwhile, as a rename would.
+		if err := os.Link(f.Scratch, f.Path); err != nil {
+			return drop(fmt.Errorf("gh's config file %s appeared or cannot be created, so it was left as it is: %w", f.Path, err))
+		}
+		if err := os.Remove(f.Scratch); err != nil {
+			return fmt.Errorf("gh's config was written but its temporary file %s could not be removed: %w", f.Scratch, err)
+		}
+	} else if err := os.Rename(f.Scratch, f.Path); err != nil {
 		return drop(err)
 	}
 	if fi, lerr := os.Lstat(f.Path); lerr != nil || fileID(fi) != f.ScratchID {
@@ -952,25 +979,36 @@ func removeGhFile(f *ghFile, was destState) error {
 			return err
 		}
 	}
-	removeNewDirs(f)
-	return nil
+	return removeNewDirs(f)
 }
 
-// removeNewDirs takes away the directories this attempt recorded making, deepest first and only while each is
-// still a real directory with the identity it had when made and is empty. Anything else is left as it is.
-func removeNewDirs(f *ghFile) {
+// removeNewDirs takes away the directories this attempt recorded making, deepest first. One already gone is
+// skipped; one that is no longer a real directory with the recorded identity, or is not empty, is left as it is
+// and ends the walk without error. Any other failure to remove is returned so the record is kept for a retry.
+func removeNewDirs(f *ghFile) error {
 	for i := len(f.MadeDirs) - 1; i >= 0; i-- {
 		d := f.MadeDirs[i]
-		if fi, err := os.Lstat(d.Path); err != nil || !fi.IsDir() {
-			return
+		fi, err := os.Lstat(d.Path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("cannot check the directory %s that was made for gh's config: %w", d.Path, err)
+		}
+		if !fi.IsDir() {
+			return nil
 		}
 		if id, err := dirID(d.Path); err != nil || id != d.ID {
-			return
+			return nil
 		}
-		if os.Remove(d.Path) != nil {
-			return
+		if err := os.Remove(d.Path); err != nil {
+			if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) || errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("cannot remove the directory %s that was made for gh's config: %w", d.Path, err)
 		}
 	}
+	return nil
 }
 
 // writeGhFile puts the original bytes and mode back in one atomic replacement.
