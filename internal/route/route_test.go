@@ -1201,6 +1201,51 @@ func TestGhConcurrentEditIsKeptAndTheUnrecordedWindowIsRefusedPlainly(t *testing
 			t.Errorf("the rollback rewrote the setting the refused enable never changed: %q", got)
 		}
 	})
+	t.Run("a refused enable whose record cannot be updated is still rolled back without touching the setting", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		e.gh1("editor: vim\n")
+		dir := filepath.Dir(e.saved)
+		ghInterrupt = func(stage string) {
+			if stage == "before-rename" {
+				b, _ := os.ReadFile(e.gh)
+				os.WriteFile(e.gh, append(b, []byte("http_unix_socket: /elsewhere.sock\n")...), 0o600)
+				os.Chmod(dir, 0o500) // the record can be read but not rewritten
+			}
+		}
+		t.Cleanup(func() { ghInterrupt = func(string) {}; os.Chmod(dir, 0o700) })
+		r := &Router{SavedPath: e.saved}
+		if err := r.Enable(Options{Gh: true}, target); err == nil {
+			t.Fatal("enable replaced a config that was edited meanwhile")
+		}
+		ghInterrupt = func(string) {}
+		os.Chmod(dir, 0o700)
+		if err := r.Restore(); err != nil {
+			t.Fatalf("rollback: %v", err)
+		}
+		if got := e.ghBytes(); got != "editor: vim\nhttp_unix_socket: /elsewhere.sock\n" {
+			t.Errorf("the rollback rewrote a setting routing never wrote: %q", got)
+		}
+	})
+	t.Run("an edit between saving the original and the first write is refused, not lost on undo", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		e.gh1("editor: vim\n")
+		ghInterrupt = func(stage string) {
+			if stage == "before-read" {
+				edit(e.gh)
+			}
+		}
+		t.Cleanup(func() { ghInterrupt = func(string) {} })
+		r := &Router{SavedPath: e.saved}
+		if err := r.Enable(Options{Gh: true}, target); err == nil {
+			t.Fatal("enable wrote over a file that no longer matched the saved original")
+		}
+		ghInterrupt = func(string) {}
+		if err := r.Restore(); err != nil || e.ghBytes() != "editor: vim\npager: less\n" {
+			t.Errorf("restore: %v %q", err, e.ghBytes())
+		}
+	})
 	t.Run("a replacement holding the same bytes is not overwritten", func(t *testing.T) {
 		e := newEnv(t)
 		e.services("Wi-Fi")
@@ -1304,7 +1349,7 @@ func TestGhRemovalRechecksTheFileItIsAboutToDelete(t *testing.T) {
 	if b, err := os.ReadFile(f.Path); err != nil || string(b) != "created by someone else\n" {
 		t.Errorf("the file changed: %v", err)
 	}
-	if err := removeGhFile(f, destOf(f.Path, []byte("created by someone else\n"), false)); err != nil {
+	if err := removeGhFile(f, func() destState { _, d, _ := readDest(f.Path); return d }()); err != nil {
 		t.Errorf("the file that was decided on was not removed: %v", err)
 	}
 }
@@ -1320,5 +1365,50 @@ func TestGhRemovalNeverUnlinksADestinationKnownAbsent(t *testing.T) {
 	}
 	if _, err := os.Lstat(f.Path); err != nil {
 		t.Errorf("the link was removed: %v", err)
+	}
+}
+
+// Intent (review: unknown entries stay untouched): a directory this attempt never made is not removed, and a
+// plain file at the proposed directory path is not unlinked.
+func TestGhNewDirCleanupRemovesOnlyAVerifiedDirectory(t *testing.T) {
+	base := t.TempDir()
+	f := &ghFile{Path: filepath.Join(base, "cfg", "config.yml"), NewDir: filepath.Join(base, "cfg")}
+	os.WriteFile(f.NewDir, []byte("a file, not a directory"), 0o600)
+	removeNewDirs(f) // no identity was recorded: the make failed
+	if _, err := os.Lstat(f.NewDir); err != nil {
+		t.Fatalf("an entry that was never a directory made here was removed: %v", err)
+	}
+	os.Remove(f.NewDir)
+	os.Mkdir(f.NewDir, 0o755)
+	removeNewDirs(f) // an empty directory whose creation was never recorded is not ours to remove
+	if _, err := os.Lstat(f.NewDir); err != nil {
+		t.Fatalf("a directory with no recorded identity was removed: %v", err)
+	}
+	f.DirID, _ = dirID(f.NewDir)
+	removeNewDirs(f)
+	if _, err := os.Lstat(f.NewDir); err == nil {
+		t.Error("a verified empty directory this attempt made was left behind")
+	}
+	os.Mkdir(f.NewDir, 0o755)
+	removeNewDirs(f) // a different directory now sits at the path
+	if _, err := os.Lstat(f.NewDir); err != nil {
+		t.Errorf("a directory with another identity was removed: %v", err)
+	}
+}
+
+// Intent (review: bytes and identity from the same file): a file swapped for another between opening and
+// confirming it is an error, never a reading that mixes the two.
+func TestReadDestRefusesAFileSwappedWhileItIsRead(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yml")
+	os.WriteFile(path, []byte("a: b\n"), 0o600)
+	ghInterrupt = func(stage string) {
+		if stage == "read-open" {
+			os.Remove(path)
+			os.WriteFile(path, []byte("a: b\n"), 0o600)
+		}
+	}
+	t.Cleanup(func() { ghInterrupt = func(string) {} })
+	if _, _, err := readDest(path); err == nil {
+		t.Error("a reading of one file with the identity of another was accepted")
 	}
 }

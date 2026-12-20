@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -165,6 +166,9 @@ type ghFile struct {
 	// KeyLine is the http_unix_socket line exactly as it was ("" when the key was absent), so an edited file can
 	// still get that one line back, or lose it, without touching the rest.
 	KeyLine string `json:"key_line,omitempty"`
+	// OurLine is the line routing writes, recorded before the write: a restore puts the original line back only
+	// over this one, so a setting someone else wrote is left as it is, whether or not the write was recorded.
+	OurLine string `json:"our_line,omitempty"`
 	// PostSum is the checksum of the bytes routing writes, recorded before the write, so a file that matches it
 	// is known to be ours and a file that does not has been edited since.
 	PostSum string `json:"post_sum,omitempty"`
@@ -481,7 +485,7 @@ func (r *Router) Enable(o Options, t Target) error {
 		}
 	}
 	if saved.Gh != nil && t.GhSocket != "" {
-		if err := r.writeGhSocket(saved, t.GhSocket); err != nil {
+		if err := r.writeGhSocket(saved, t.GhSocket, fresh); err != nil {
 			errs = append(errs, err)
 			// A write refused before it changed anything leaves nothing of gh's to undo: the setting, which
 			// another program may have edited meanwhile, must not be rewritten by the rollback that follows.
@@ -594,37 +598,45 @@ type destState struct {
 	id, sum string
 }
 
-// destOf describes the file at path, which was just read as b (missing when it did not exist).
-func destOf(path string, b []byte, missing bool) destState {
-	if missing {
-		return destState{missing: true}
+// readDest reads the config file and describes it from one open file: the bytes and the identity come from the
+// same descriptor, and the path must still name that file afterwards. A link, a non-regular entry or a file that
+// changed under the read is an error; an absent file is a state, not an error.
+func readDest(path string) ([]byte, destState, error) {
+	changed := fmt.Errorf("gh's config file %s changed while it was being read, so it was left as it is; run `satmux-flight off` again", path)
+	fh, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, destState{missing: true}, nil
 	}
-	d := destState{sum: fileSum(b)}
-	if fi, err := os.Lstat(path); err == nil && fi.Mode().IsRegular() {
-		d.id = fileID(fi)
+	if err != nil {
+		return nil, destState{}, fmt.Errorf("cannot read gh's config file %s: %w", path, err)
 	}
-	return d
+	defer fh.Close()
+	fi, err := fh.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		return nil, destState{}, fmt.Errorf("gh's config file %s is not a regular file, so it was left as it is", path)
+	}
+	ghInterrupt("read-open")
+	b, err := io.ReadAll(fh)
+	if err != nil {
+		return nil, destState{}, fmt.Errorf("cannot read gh's config file %s: %w", path, err)
+	}
+	if now, lerr := os.Lstat(path); lerr != nil || fileID(now) != fileID(fi) {
+		return nil, destState{}, changed
+	}
+	return b, destState{id: fileID(fi), sum: fileSum(b)}, nil
 }
 
+// check reads the destination again, by the same single-descriptor rule, and refuses anything but the state
+// that was decided on.
 func (d destState) check(path string) error {
 	changed := fmt.Errorf("gh's config file %s changed while this was being done, so it was left as it is; run `satmux-flight off` again", path)
-	fi, err := os.Lstat(path)
+	_, now, err := readDest(path)
 	switch {
-	case errors.Is(err, os.ErrNotExist):
-		if d.missing {
-			return nil
-		}
-		return changed
 	case err != nil:
-		return fmt.Errorf("cannot re-read gh's config file %s before changing it: %w", path, err)
-	case d.missing || !fi.Mode().IsRegular() || d.id == "" || fileID(fi) != d.id:
-		return changed
-	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return fmt.Errorf("cannot re-read gh's config file %s before changing it: %w", path, err)
-	}
-	if fileSum(b) != d.sum {
+		return err
+	case d.missing && now.missing:
+		return nil
+	case d.missing || now.missing || d.id == "" || now.id != d.id || now.sum != d.sum:
 		return changed
 	}
 	return nil
@@ -710,6 +722,9 @@ func replaceFile(f *ghFile, data []byte, mode os.FileMode, store func() error, w
 	if err := os.Rename(f.Scratch, f.Path); err != nil {
 		return drop(err)
 	}
+	if fi, lerr := os.Lstat(f.Path); lerr != nil || fileID(fi) != f.ScratchID {
+		return fmt.Errorf("%s is not the file this write staged, so it was published over by something else; check it and run `satmux-flight off`", f.Path)
+	}
 	ghInterrupt("after-rename")
 	return nil
 }
@@ -757,16 +772,23 @@ func removeScratch(f *ghFile) error {
 // writeGhSocket sets gh's http_unix_socket in the saved config file. The file is written here, not by gh, so
 // the bytes are known before the write and their checksum is recorded first: whatever stops the process
 // afterwards, restore can tell the file is routing's own, or that the write never happened.
-func (r *Router) writeGhSocket(saved *Saved, sock string) error {
+func (r *Router) writeGhSocket(saved *Saved, sock string, fresh bool) error {
 	f := saved.GhFile
 	if err := ghTarget(f); err != nil {
 		return notPublished{err}
 	}
-	cur, err := os.ReadFile(f.Path)
-	missing := errors.Is(err, os.ErrNotExist)
-	if err != nil && !missing {
-		return notPublished{fmt.Errorf("cannot read gh's config file %s: %w", f.Path, err)}
+	ghInterrupt("before-read")
+	cur, was, err := readDest(f.Path)
+	if err != nil {
+		return notPublished{err}
 	}
+	missing := was.missing
+	// The first write is made only over the file that was saved: an edit since then would be replaced by the
+	// older snapshot when routing is undone.
+	if fresh && (missing == f.Existed || (!missing && !bytes.Equal(cur, f.Bytes))) {
+		return notPublished{fmt.Errorf("gh's config file %s changed after its original was saved, so it was not changed; run `satmux-flight up` again", f.Path)}
+	}
+	f.OurLine = socketLine(sock)
 	next, err := withKeyLine(string(cur), socketLine(sock))
 	if err != nil {
 		return notPublished{err}
@@ -806,7 +828,7 @@ func (r *Router) writeGhSocket(saved *Saved, sock string) error {
 	if f.Existed {
 		mode = os.FileMode(f.Mode)
 	}
-	if err := replaceFile(f, []byte(next), mode, func() error { return r.store(saved) }, destOf(f.Path, cur, missing)); err != nil {
+	if err := replaceFile(f, []byte(next), mode, func() error { return r.store(saved) }, was); err != nil {
 		return err
 	}
 	out, err := runGh(filepath.Dir(f.Path), "config", "get", "http_unix_socket")
@@ -831,23 +853,27 @@ func (r *Router) restoreGh(saved *Saved) error {
 	if err := removeScratch(f); err != nil {
 		return err
 	}
-	cur, err := os.ReadFile(f.Path)
-	missing := errors.Is(err, os.ErrNotExist)
-	if err != nil && !missing {
-		return fmt.Errorf("cannot read gh's config file %s: %w", f.Path, err)
+	cur, was, err := readDest(f.Path)
+	if err != nil {
+		return err
 	}
+	missing := was.missing
 	switch {
 	case missing && !f.Existed:
-		return removeGhFile(f, destOf(f.Path, cur, missing)) // the write never happened; take away any directory made for it
+		return removeGhFile(f, was) // the write never happened; take away any directory made for it
 	case !missing && f.Existed && bytes.Equal(cur, f.Bytes):
 		return nil // already as it was
 	case missing && f.Existed:
-		return writeGhFile(r, saved, destOf(f.Path, cur, missing))
+		return writeGhFile(r, saved, was)
 	case f.PostSum != "" && fileSum(cur) == f.PostSum:
 		if !f.Existed {
-			return removeGhFile(f, destOf(f.Path, cur, missing))
+			return removeGhFile(f, was)
 		}
-		return writeGhFile(r, saved, destOf(f.Path, cur, missing))
+		return writeGhFile(r, saved, was)
+	}
+	if idx := ghKeyLines(strings.Split(string(cur), "\n")); f.OurLine != "" && (len(idx) != 1 || strings.Split(string(cur), "\n")[idx[0]] != f.OurLine) {
+		r.logf("gh's http_unix_socket is not the line routing wrote, so it was left as it is")
+		return nil
 	}
 	r.logf("gh's config file changed during the session; only its http_unix_socket line was put back")
 	next, err := withKeyLine(string(cur), f.KeyLine)
@@ -858,7 +884,7 @@ func (r *Router) restoreGh(saved *Saved) error {
 	if f.Existed {
 		mode = os.FileMode(f.Mode)
 	}
-	return replaceFile(f, []byte(next), mode, func() error { return r.store(saved) }, destOf(f.Path, cur, missing))
+	return replaceFile(f, []byte(next), mode, func() error { return r.store(saved) }, was)
 }
 
 // removeGhFile deletes the file routing created and any directory it had to make, when they are empty.
@@ -876,9 +902,20 @@ func removeGhFile(f *ghFile, was destState) error {
 	return nil
 }
 
-// removeNewDirs takes away the directories routing made for gh's config, as far as they are empty.
+// removeNewDirs takes away the config directory routing made for gh, and the ones it made above it, as far as
+// they are empty. Nothing is removed unless the directory's identity was recorded when it was made, and only
+// real directories are removed, never a link or a file at that path.
 func removeNewDirs(f *ghFile) {
-	for d := filepath.Dir(f.Path); f.NewDir != "" && strings.HasPrefix(d, f.NewDir); d = filepath.Dir(d) {
+	if f.NewDir == "" || f.DirID == "" {
+		return
+	}
+	if id, err := dirID(filepath.Dir(f.Path)); err != nil || id != f.DirID {
+		return
+	}
+	for d := filepath.Dir(f.Path); strings.HasPrefix(d, f.NewDir); d = filepath.Dir(d) {
+		if fi, err := os.Lstat(d); err != nil || !fi.IsDir() {
+			break
+		}
 		if err := os.Remove(d); err != nil || d == f.NewDir {
 			break
 		}
