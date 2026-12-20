@@ -52,6 +52,7 @@ func (d *DoctorCmd) Run(a *App) error {
 	a.checkTools(cfg, add)
 	a.checkConfig(cfg, cfgErr, add, addRaw)
 	a.checkKeyFile(cfg, add)
+	a.checkGhConfig(cfg, add, addRaw)
 
 	be, berr := a.buildBackend(cfg)
 	var login error
@@ -200,6 +201,38 @@ func (a *App) checkKeyFile(cfg *config.Config, add adder) {
 		return
 	}
 	add(doctor.OK, "key file", fmt.Sprintf("%s mode %04o", cfg.Paths.Key, fi.Mode().Perm()), "")
+}
+
+func (a *App) checkGhConfig(cfg *config.Config, add, addRaw adder) {
+	if !cfg.Bool("route.gh") {
+		return
+	}
+	chk := route.CheckGh()
+	switch chk.Kind {
+	case route.GhNotInstalled, route.GhOK:
+		return
+	case route.GhSymlinkEditable:
+		add(doctor.Warn, "gh config",
+			fmt.Sprintf("%s is a symbolic link to %s; `up` will edit the target and restore it on `off` (leaving the link in place)", chk.Path, chk.TargetPath),
+			"run `satmux-flight config set route.gh false` if you do not want satmux-flight to touch the target")
+	case route.GhSymlinkSkipped:
+		detail := fmt.Sprintf("%s is a symbolic link (%s); `up` will skip gh routing", chk.Path, chk.Reason)
+		if chk.TargetPath != "" {
+			detail = fmt.Sprintf("%s is a symbolic link to %s (%s); `up` will skip gh routing", chk.Path, chk.TargetPath, chk.Reason)
+		}
+		add(doctor.Warn, "gh config", detail,
+			"run `satmux-flight config set route.gh false` to silence this, or replace the link with a regular file to route gh")
+	case route.GhError:
+		fix := "run `satmux-flight config set route.gh false`"
+		if chk.Path != "" {
+			fix += ", or fix " + chk.Path
+		}
+		if chk.Raw {
+			addRaw(doctor.Fail, "gh config", chk.Err.Error(), fix)
+		} else {
+			add(doctor.Fail, "gh config", chk.Err.Error(), fix)
+		}
+	}
 }
 
 // checkCaptive asks Apple's captive-portal test page directly (no proxy). Cabin Wi-Fi answers with its own

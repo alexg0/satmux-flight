@@ -113,6 +113,12 @@ func (r *Router) SavedServices() []string {
 	return out
 }
 
+// SavedGh reports whether the saved settings include gh routing.
+func (r *Router) SavedGh() bool {
+	saved, err := r.load()
+	return err == nil && saved.Gh != nil
+}
+
 // Active reports whether satmux-flight's saved originals exist, meaning routing is on.
 func (r *Router) Active() bool { _, err := os.Stat(r.SavedPath); return err == nil }
 
@@ -166,8 +172,16 @@ type madeDir struct {
 // empty, and writes a whole default file when none exists, so exact restoration works on the file: it keeps the
 // original bytes, and PostSum identifies the file as gh left it after routing wrote the socket.
 type ghFile struct {
-	Path    string `json:"path"`
-	Existed bool   `json:"existed"`
+	Path string `json:"path"`
+	// LinkPath, when non-empty, is the symbolic link at gh's config path (e.g. ~/.config/gh/config.yml) that
+	// resolved to Path when routing started. Path holds the resolved regular target so atomic replacements
+	// update the target without breaking the link, while gh commands still run against LinkPath's directory.
+	LinkPath    string `json:"link_path,omitempty"`
+	LinkID      string `json:"link_id,omitempty"`
+	LinkRealDir string `json:"link_real_dir,omitempty"`
+	LinkAncDir  string `json:"link_anc_dir,omitempty"`
+	LinkAncID   string `json:"link_anc_id,omitempty"`
+	Existed     bool   `json:"existed"`
 	Mode    uint32 `json:"mode,omitempty"`
 	Bytes   []byte `json:"bytes,omitempty"`
 	// KeyLine is the http_unix_socket line exactly as it was ("" when the key was absent), so an edited file can
@@ -293,7 +307,13 @@ var ghTimeout = 10 * time.Second
 func ghCommand(dir string, args ...string) (*exec.Cmd, context.Context, context.CancelFunc, *bytes.Buffer, *bytes.Buffer) {
 	ctx, cancel := context.WithTimeout(context.Background(), ghTimeout)
 	cmd := exec.CommandContext(ctx, "gh", args...)
-	cmd.Env = append(os.Environ(), "GH_CONFIG_DIR="+dir)
+	cmd.Env = append(os.Environ(),
+		"GH_CONFIG_DIR="+dir,
+		"GH_NO_UPDATE_NOTIFIER=1",
+		"GH_NO_EXTENSION_UPDATE_NOTIFIER=1",
+		"GH_PROMPT_DISABLED=1",
+		"GH_TELEMETRY=0",
+	)
 	cmd.WaitDelay = time.Second
 	var o, e bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &o, &e
@@ -323,54 +343,230 @@ func runGh(dir string, args ...string) (string, error) {
 	return o.String(), nil
 }
 
-// ghGet reads gh's http_unix_socket together with whether the key exists, and keeps the file for restoring it.
-// Routing is refused when the file and gh disagree, because the setting could then not be put back exactly.
-func ghGet() (Value, *ghFile, error) {
-	refuse := func(why string, err error) (Value, *ghFile, error) {
-		return Value{}, nil, fmt.Errorf("gh's http_unix_socket cannot be saved and restored exactly (%s); nothing was changed. Use --no-route or route.gh=false: %w", why, err)
+func (f *ghFile) configDir() string {
+	if f.LinkPath != "" {
+		return filepath.Dir(f.LinkPath)
+	}
+	return filepath.Dir(f.Path)
+}
+
+// GhKind describes the state of gh's config file before routing starts.
+type GhKind int
+
+const (
+	// GhOK means gh's config is absent or a regular file that routing can save and restore exactly.
+	GhOK GhKind = iota
+	// GhNotInstalled means `gh` is not on PATH, so gh routing does not apply.
+	GhNotInstalled
+	// GhSymlinkEditable means gh's config is a symbolic link to a user-owned, writable regular file in a
+	// user-owned, writable directory, and gh agrees with its contents; routing will update the target and
+	// restore it while leaving the symbolic link intact.
+	GhSymlinkEditable
+	// GhSymlinkSkipped means gh's config is a symbolic link whose target cannot be safely edited and restored
+	// (for example read-only, owned by another user, dangling, or not a regular file); routing skips gh with
+	// a warning instead of failing.
+	GhSymlinkSkipped
+	// GhError means gh's config cannot be saved and restored safely for a reason other than an uneditable
+	// symbolic link (for example ambiguous YAML, gh disagreeing with the file, or an unreadable regular file).
+	GhError
+)
+
+// GhCheck is the result of inspecting gh's config file before starting or diagnosing a session.
+type GhCheck struct {
+	Kind       GhKind
+	Path       string
+	TargetPath string
+	Reason     string
+	Err        error
+	// Raw marks an error whose text includes output from gh itself, which a shareable report leaves out.
+	Raw bool
+}
+
+// currentUID is a test seam for file ownership checks.
+var currentUID = os.Geteuid
+
+func ownedByMe(fi os.FileInfo) bool {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	return ok && int(st.Uid) == currentUID()
+}
+
+// writableByMe checks both owner write permission and kernel W_OK (2), catching read-only modes even under
+// root as well as read-only filesystems and immutable flags.
+func writableByMe(path string, fi os.FileInfo) bool {
+	return fi.Mode().Perm()&0o200 != 0 && syscall.Access(path, 0x2) == nil
+}
+
+var (
+	errSymlinkNotOwned = errors.New("symbolic link is not owned by you")
+	errSymlinkLoop     = errors.New("symbolic link loops")
+)
+
+// walkSymlink follows a symbolic link chain from linkPath, verifying that every symbolic link hop is owned
+// by the current user while resolving parent directories normally (so system links like /var -> /private/var
+// still work). When the final target does not exist, missing is true and targetPath names where it would be.
+func walkSymlink(linkPath string) (targetPath string, targetFI os.FileInfo, missing bool, err error) {
+	cur := linkPath
+	for hops := 0; hops < 40; hops++ {
+		realDir, rerr := realParent(cur)
+		if rerr != nil {
+			return "", nil, false, rerr
+		}
+		if cur != string(filepath.Separator) {
+			cur = filepath.Join(realDir, filepath.Base(cur))
+		}
+		fi, lerr := os.Lstat(cur)
+		if errors.Is(lerr, os.ErrNotExist) {
+			return cur, nil, true, nil
+		}
+		if lerr != nil {
+			return "", nil, false, lerr
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			return cur, fi, false, nil
+		}
+		if !ownedByMe(fi) {
+			return "", nil, false, errSymlinkNotOwned
+		}
+		raw, rerr := os.Readlink(cur)
+		if rerr != nil {
+			return "", nil, false, rerr
+		}
+		if filepath.IsAbs(raw) {
+			cur = filepath.Clean(raw)
+		} else {
+			cur = filepath.Join(filepath.Dir(cur), raw)
+		}
+	}
+	return "", nil, false, errSymlinkLoop
+}
+
+// CheckGh inspects gh's config file without changing anything, so `doctor` can warn and `up` can decide
+// whether to route gh, skip it, or refuse before acquiring a relay node.
+func CheckGh() GhCheck {
+	chk, _, _ := inspectGh()
+	return chk
+}
+
+// inspectGh reads gh's http_unix_socket together with whether the key exists, and keeps the file for restoring
+// it. A user-owned writable symbolic link resolves to its target regular file while keeping LinkPath so the
+// link itself is preserved; an uneditable symbolic link returns GhSymlinkSkipped so callers can skip gh routing
+// with a warning. Routing is refused when the file and gh disagree, because the setting could then not be put
+// back exactly.
+func inspectGh() (GhCheck, Value, *ghFile) {
+	if !haveTool("gh") {
+		return GhCheck{Kind: GhNotInstalled}, Value{}, nil
+	}
+	refuse := func(path, targetPath, why string, err error, raw bool) (GhCheck, Value, *ghFile) {
+		e := fmt.Errorf("gh's http_unix_socket cannot be saved and restored exactly (%s); nothing was changed. Use --no-route or route.gh=false: %w", why, err)
+		return GhCheck{Kind: GhError, Path: path, TargetPath: targetPath, Reason: why, Err: e, Raw: raw}, Value{}, nil
+	}
+	skip := func(path, targetPath, why string, err error) (GhCheck, Value, *ghFile) {
+		return GhCheck{Kind: GhSymlinkSkipped, Path: path, TargetPath: targetPath, Reason: why, Err: err}, Value{}, nil
 	}
 	path, err := ghConfigPath()
 	if err != nil {
-		return refuse("no config path", err)
+		return refuse("", "", "no config path", err, false)
 	}
-	if fi, lerr := os.Lstat(path); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
-		return refuse("config file is a symbolic link", errors.New(path))
+	var f *ghFile
+	var targetPath string
+	isLink := false
+	if lfi, lerr := os.Lstat(path); lerr == nil && lfi.Mode()&os.ModeSymlink != 0 {
+		isLink = true
+		linkRealDir, err := realParent(path)
+		if err != nil {
+			return skip(path, "", "config directory cannot be resolved", err)
+		}
+		linkAncDir, linkAncID, err := existingAncestor(linkRealDir)
+		if err != nil {
+			return skip(path, "", "config directory cannot be identified", err)
+		}
+		tp, tfi, missing, werr := walkSymlink(path)
+		targetPath = tp
+		switch {
+		case errors.Is(werr, errSymlinkNotOwned):
+			return skip(path, "", werr.Error(), werr)
+		case errors.Is(werr, errSymlinkLoop):
+			return skip(path, "", werr.Error(), werr)
+		case werr != nil:
+			return skip(path, "", "symbolic link target cannot be inspected", werr)
+		case missing:
+			return skip(path, targetPath, "symbolic link target does not exist", os.ErrNotExist)
+		case !tfi.Mode().IsRegular():
+			return skip(path, targetPath, "symbolic link target is not a regular file", nil)
+		case !ownedByMe(tfi):
+			return skip(path, targetPath, "symbolic link target is not owned by you", nil)
+		case !writableByMe(targetPath, tfi):
+			return skip(path, targetPath, "symbolic link target is read-only", nil)
+		}
+		targetDir := filepath.Dir(targetPath)
+		dfi, derr := os.Stat(targetDir)
+		switch {
+		case derr != nil || !dfi.IsDir():
+			return skip(path, targetPath, "symbolic link target directory cannot be checked", derr)
+		case !ownedByMe(dfi):
+			return skip(path, targetPath, "symbolic link target directory is not owned by you", nil)
+		case !writableByMe(targetDir, dfi):
+			return skip(path, targetPath, "symbolic link target directory is not writable", nil)
+		}
+		linkID := fileID(lfi)
+		if linkID == "" {
+			return skip(path, targetPath, "symbolic link cannot be identified", nil)
+		}
+		f = &ghFile{
+			Path:        targetPath,
+			LinkPath:    path,
+			LinkID:      linkID,
+			LinkRealDir: linkRealDir,
+			LinkAncDir:  linkAncDir,
+			LinkAncID:   linkAncID,
+		}
+	} else {
+		f = &ghFile{Path: path}
 	}
-	f := &ghFile{Path: path}
-	if f.RealDir, err = realParent(path); err != nil {
-		return refuse("config directory cannot be resolved", err)
+	if f.RealDir, err = realParent(f.Path); err != nil {
+		return refuse(path, targetPath, "config directory cannot be resolved", err, false)
 	}
 	if f.AncDir, f.AncID, err = existingAncestor(f.RealDir); err != nil {
-		return refuse("config directory cannot be identified", err)
+		return refuse(path, targetPath, "config directory cannot be identified", err, false)
 	}
 	var text string
-	b, was, rerr := readDest(path)
+	b, was, rerr := readDest(f.Path)
 	if rerr != nil {
-		return refuse("config file unreadable", rerr)
+		if isLink {
+			return skip(path, targetPath, "symbolic link target cannot be read", rerr)
+		}
+		return refuse(path, targetPath, "config file unreadable", rerr, false)
+	}
+	if isLink && was.missing {
+		return skip(path, targetPath, "symbolic link target does not exist", os.ErrNotExist)
 	}
 	if !was.missing {
 		f.Existed, f.Bytes, text, f.FileID, f.Mode = true, b, string(b), was.id, was.mode
 	}
 	if ghAmbiguous(text) {
-		return refuse("config file ambiguous", errors.New("http_unix_socket appears in a form other than one plain top-level line"))
+		return refuse(path, targetPath, "config file ambiguous", errors.New("http_unix_socket appears in a form other than one plain top-level line"), false)
 	}
 	lines := strings.Split(text, "\n")
 	idx := ghKeyLines(lines)
 	if len(idx) > 1 {
-		return refuse("config file ambiguous", errors.New("http_unix_socket appears more than once in gh's config file"))
+		return refuse(path, targetPath, "config file ambiguous", errors.New("http_unix_socket appears more than once in gh's config file"), false)
 	}
 	raw := ""
 	if len(idx) == 1 {
 		f.KeyLine, raw = lines[idx[0]], ghValue(lines[idx[0]])
 	}
-	out, err := runGh(filepath.Dir(path), "config", "get", "http_unix_socket")
+	out, err := runGh(f.configDir(), "config", "get", "http_unix_socket")
 	if err != nil {
-		return refuse("gh could not read it", err)
+		return refuse(path, targetPath, "gh could not read it", err, true)
 	}
 	if strings.TrimSpace(out) != raw {
-		return refuse("gh and its config file disagree", fmt.Errorf("gh reports %q, file holds %q", strings.TrimSpace(out), raw))
+		return refuse(path, targetPath, "gh and its config file disagree", fmt.Errorf("gh reports %q, file holds %q", strings.TrimSpace(out), raw), false)
 	}
-	return Value{Set: len(idx) == 1, Value: raw}, f, nil
+	kind := GhOK
+	if isLink {
+		kind = GhSymlinkEditable
+	}
+	return GhCheck{Kind: kind, Path: path, TargetPath: targetPath}, Value{Set: len(idx) == 1, Value: raw}, f
 }
 
 // realParent resolves every symbolic link in a file's directory, or in its deepest existing ancestor when the
@@ -397,6 +593,35 @@ func realParent(path string) (string, error) {
 func ghTarget(f *ghFile) error {
 	if f == nil || !filepath.IsAbs(f.Path) || f.RealDir == "" || f.AncID == "" {
 		return errors.New("gh's saved config file record is missing, relative or unverified, so its setting cannot be changed exactly")
+	}
+	if f.LinkPath != "" {
+		if !filepath.IsAbs(f.LinkPath) || f.LinkRealDir == "" || f.LinkAncID == "" || f.LinkID == "" {
+			return errors.New("gh's saved config symbolic link record is missing, relative or unverified, so its setting cannot be changed exactly")
+		}
+		linkReal, err := realParent(f.LinkPath)
+		if err != nil {
+			return fmt.Errorf("cannot resolve gh's config directory: %w", err)
+		}
+		if linkReal != f.LinkRealDir {
+			return fmt.Errorf("gh's config directory now resolves to %s, not %s where it was saved; nothing was changed", linkReal, f.LinkRealDir)
+		}
+		if id, err := dirID(f.LinkAncDir); err != nil || id != f.LinkAncID {
+			return fmt.Errorf("%s is no longer the directory it was when gh's setting was saved; nothing was changed", f.LinkAncDir)
+		}
+		lfi, err := os.Lstat(f.LinkPath)
+		if err != nil || lfi.Mode()&os.ModeSymlink == 0 || fileID(lfi) != f.LinkID || !ownedByMe(lfi) {
+			return fmt.Errorf("gh's config symbolic link %s is gone or changed; nothing was changed", f.LinkPath)
+		}
+		resolved, tfi, missing, werr := walkSymlink(f.LinkPath)
+		if werr != nil || resolved != f.Path {
+			return fmt.Errorf("gh's config symbolic link %s no longer points to %s; nothing was changed", f.LinkPath, f.Path)
+		}
+		if !missing && (!tfi.Mode().IsRegular() || !ownedByMe(tfi)) {
+			return fmt.Errorf("gh's config target %s is no longer a regular file owned by you; nothing was changed", f.Path)
+		}
+		if dfi, derr := os.Stat(f.RealDir); derr != nil || !dfi.IsDir() || !ownedByMe(dfi) {
+			return fmt.Errorf("gh's config target directory %s is no longer a directory owned by you; nothing was changed", f.RealDir)
+		}
 	}
 	if fi, err := os.Lstat(f.Path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("gh's config file %s is now a symbolic link, not the file that was saved; nothing was changed", f.Path)
@@ -515,11 +740,16 @@ func (r *Router) Enable(o Options, t Target) error {
 			saved.Git = &v
 		}
 		if o.Gh && haveTool("gh") {
-			v, f, err := ghGet()
-			if err != nil {
-				return err
+			chk, v, f := inspectGh()
+			switch chk.Kind {
+			case GhNotInstalled:
+			case GhSymlinkSkipped:
+				r.logf("warning: skipping gh routing: %s is a symbolic link (%s)", chk.Path, chk.Reason)
+			case GhError:
+				return chk.Err
+			default:
+				saved.Gh, saved.GhFile = &v, f
 			}
-			saved.Gh, saved.GhFile = &v, f
 		}
 		if o.Launchd {
 			saved.Launchd = map[string]Value{}
@@ -937,7 +1167,7 @@ func (r *Router) writeGhSocket(saved *Saved, sock string, fresh bool) error {
 	if err := replaceFile(f, []byte(next), mode, func() error { f.PostID = f.ScratchID; return r.store(saved) }, was); err != nil {
 		return err
 	}
-	out, err := runGh(filepath.Dir(f.Path), "config", "get", "http_unix_socket")
+	out, err := runGh(f.configDir(), "config", "get", "http_unix_socket")
 	if err != nil {
 		return fmt.Errorf("gh's config file was written, but gh could not confirm the socket it reads from %s: %w", f.Path, err)
 	}
@@ -996,7 +1226,7 @@ func (r *Router) restoreGh(saved *Saved) error {
 	idx := ghKeyLines(lines)
 	ours := ghValue(f.OurLine)
 	if ghAmbiguous(string(cur)) || len(idx) != 1 || ghValue(lines[idx[0]]) != ours {
-		eff, gerr := runGh(filepath.Dir(f.Path), "config", "get", "http_unix_socket")
+		eff, gerr := runGh(f.configDir(), "config", "get", "http_unix_socket")
 		if gerr != nil {
 			return fmt.Errorf("gh's config file cannot be checked for routing's socket (%v), so it was not restored; run `satmux-flight off` again", gerr)
 		}
