@@ -180,6 +180,9 @@ type ghFile struct {
 	// PostSum is the checksum of the bytes routing writes, recorded before the write, so a file that matches it
 	// is known to be ours and a file that does not has been edited since.
 	PostSum string `json:"post_sum,omitempty"`
+	// PostID is the device and inode of the file routing published, recorded with the staging file before it is
+	// published: a file with the same bytes and another identity is a copy someone else put there.
+	PostID string `json:"post_id,omitempty"`
 	// MadeDirs are the directories this attempt made for a file that did not exist, highest first, each with
 	// the identity it had right after it was made. Only these are ever removed.
 	MadeDirs []madeDir `json:"made_dirs,omitempty"`
@@ -254,9 +257,15 @@ func ghValue(line string) string {
 	return v
 }
 
+// ghEscaped finds double-quoted text with a numeric escape.
+var ghEscaped = regexp.MustCompile(`"[^"\n]*\\[xuU][^"\n]*"`)
+
 // ghAmbiguous is true when the key's name appears in the text in any form other than the plain top-level line
 // that ghKeyLines finds (a quoted key, flow style, a nested copy): such a file cannot be edited exactly.
 func ghAmbiguous(text string) bool {
+	if ghEscaped.MatchString(text) {
+		return true // a numeric escape in any double-quoted text can spell the key or its value another way
+	}
 	lines := strings.Split(text, "\n")
 	idx := ghKeyLines(lines)
 	if strings.Count(text, "http_unix_socket") != len(idx) {
@@ -777,6 +786,9 @@ func replaceFile(f *ghFile, data []byte, mode os.FileMode, store func() error, w
 			return drop(fmt.Errorf("gh's config file %s appeared or cannot be created, so it was left as it is: %w", f.Path, err))
 		}
 		ghInterrupt("after-link")
+		if fi, lerr := os.Lstat(f.Scratch); lerr != nil || !fi.Mode().IsRegular() || fileID(fi) != f.ScratchID {
+			return fmt.Errorf("gh's config was written but %s is no longer the temporary file this write created, so it was left alone; check it and run `satmux-flight off`", f.Scratch)
+		}
 		if err := os.Remove(f.Scratch); err != nil {
 			return fmt.Errorf("gh's config was written but its temporary file %s could not be removed: %w", f.Scratch, err)
 		}
@@ -900,7 +912,7 @@ func (r *Router) writeGhSocket(saved *Saved, sock string, fresh bool) error {
 	if !missing {
 		mode = os.FileMode(was.mode) // a permission change made meanwhile is kept
 	}
-	if err := replaceFile(f, []byte(next), mode, func() error { return r.store(saved) }, was); err != nil {
+	if err := replaceFile(f, []byte(next), mode, func() error { f.PostID = f.ScratchID; return r.store(saved) }, was); err != nil {
 		return err
 	}
 	out, err := runGh(filepath.Dir(f.Path), "config", "get", "http_unix_socket")
@@ -945,7 +957,7 @@ func (r *Router) restoreGh(saved *Saved) error {
 		// setting overwritten, not ours restored.
 		r.logf("gh's config file is gone, so it was left as it is")
 		return nil
-	case f.PostSum != "" && fileSum(cur) == f.PostSum:
+	case f.PostSum != "" && fileSum(cur) == f.PostSum && f.PostID != "" && was.id == f.PostID:
 		if !f.Existed {
 			return removeGhFile(f, was)
 		}

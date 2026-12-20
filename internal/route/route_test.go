@@ -1831,3 +1831,96 @@ func TestRemoveNewDirsReportsAnUninspectableEntry(t *testing.T) {
 		t.Errorf("the entry was removed: %v", serr)
 	}
 }
+
+// Intent (review: a checksum is not ownership): a file with the bytes routing wrote but another identity was
+// put there by someone else, so restore neither deletes it (first use) nor replaces it wholesale (existing).
+func TestGhRestoreNeedsTheRecordedIdentityForWholeFileActions(t *testing.T) {
+	t.Run("first use: a same-bytes copy is not deleted", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		root := t.TempDir()
+		t.Setenv("GH_CONFIG_DIR", filepath.Join(root, "gh"))
+		path := filepath.Join(root, "gh", "config.yml")
+		r := &Router{SavedPath: e.saved}
+		if err := r.Enable(Options{Gh: true}, target); err != nil {
+			t.Fatal(err)
+		}
+		b, _ := os.ReadFile(path)
+		os.Remove(path)
+		os.WriteFile(path, b, 0o600) // same bytes, another file
+		if err := r.Restore(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(path); err != nil {
+			t.Errorf("a file that routing did not publish was deleted: %v", err)
+		}
+	})
+	t.Run("existing file: a same-bytes copy is not replaced wholesale", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		e.gh1("editor: vim\n")
+		r := &Router{SavedPath: e.saved}
+		if err := r.Enable(Options{Gh: true}, target); err != nil {
+			t.Fatal(err)
+		}
+		b, _ := os.ReadFile(e.gh)
+		os.Remove(e.gh)
+		os.WriteFile(e.gh, b, 0o640)
+		if err := r.Restore(); err != nil || e.ghBytes() != "editor: vim\n" {
+			t.Fatalf("restore: %v %q", err, e.ghBytes())
+		}
+		if fi, _ := os.Stat(e.gh); fi.Mode().Perm() != 0o640 {
+			t.Errorf("the copy was replaced as a whole with the original's mode: %v", fi.Mode().Perm())
+		}
+	})
+}
+
+// Intent (review: staging name checked before it is unlinked after a first-use link): a different entry that
+// took the staging name between the link and its removal is left alone.
+func TestGhFirstUseLeavesAReplacedStagingNameAlone(t *testing.T) {
+	e := newEnv(t)
+	e.services("Wi-Fi")
+	root := t.TempDir()
+	t.Setenv("GH_CONFIG_DIR", filepath.Join(root, "gh"))
+	var staged string
+	ghInterrupt = func(stage string) {
+		if stage == "after-link" {
+			saved, _ := (&Router{SavedPath: e.saved}).load()
+			staged = saved.GhFile.Scratch
+			os.Remove(staged)
+			os.WriteFile(staged, []byte("someone else's\n"), 0o600)
+		}
+	}
+	t.Cleanup(func() { ghInterrupt = func(string) {} })
+	r := &Router{SavedPath: e.saved}
+	if err := r.Enable(Options{Gh: true}, target); err == nil {
+		t.Error("enable reported success over a replaced staging name")
+	}
+	if b, _ := os.ReadFile(staged); string(b) != "someone else's\n" {
+		t.Errorf("the entry that took the staging name was removed or changed: %q", b)
+	}
+}
+
+// Intent (review: an escape in the key itself): a numeric escape can spell http_unix_socket without that text
+// appearing, so such a file is refused and a restore over it keeps the record.
+func TestGhEscapedKeyIsRefused(t *testing.T) {
+	text := "editor: vim\n\"http_unix_\\x73ocket\": /x.sock\n"
+	e := newEnv(t)
+	e.services("Wi-Fi")
+	e.gh1(text)
+	r := &Router{SavedPath: e.saved}
+	if err := r.Enable(Options{Gh: true}, target); err == nil || e.ghBytes() != text {
+		t.Errorf("routing went on over an escaped key: %v %q", err, e.ghBytes())
+	}
+	e2 := newEnv(t)
+	e2.services("Wi-Fi")
+	e2.gh1("editor: vim\n")
+	r2 := &Router{SavedPath: e2.saved}
+	if err := r2.Enable(Options{Gh: true}, target); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(e2.gh, []byte("editor: vim\n\"http_unix_\\x73ocket\": "+target.GhSocket+"\n"), 0o600)
+	if err := r2.Restore(); err == nil || !r2.Active() {
+		t.Errorf("restore reported success while an escaped key may still select the socket: %v", err)
+	}
+}
