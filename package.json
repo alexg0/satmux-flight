@@ -1,0 +1,34 @@
+{
+  "name": "satmux-flight",
+  "version": "0.1.0",
+  "description": "One command to make airplane Wi-Fi usable: a throwaway satmux relay on Fly.io, routed from your Mac.",
+  "license": "MIT",
+  "author": "Alexander Goldstein",
+  "homepage": "https://github.com/alexg0/satmux-flight#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/alexg0/satmux-flight.git"
+  },
+  "bugs": {
+    "url": "https://github.com/alexg0/satmux-flight/issues"
+  },
+  "keywords": ["satmux", "airplane", "wifi", "proxy", "fly.io", "inflight"],
+  "bin": {
+    "satmux-flight": "npm/satmux-flight.js"
+  },
+  "files": [
+    "npm/satmux-flight.js",
+    "npm/vendor/",
+    "LICENSE",
+    "README.md",
+    "THIRD_PARTY.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "os": ["darwin", "linux"],
+  "cpu": ["x64", "arm64"],
+  "publishConfig": {
+    "access": "public"
+  }
+}

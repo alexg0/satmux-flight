@@ -1,0 +1,83 @@
+name: release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the GitHub release
+      packages: write # push ghcr.io/alexg0/satmux-flight
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Tag must match package.json
+        run: |
+          want="${GITHUB_REF_NAME#v}"
+          have="$(node -p "require('./package.json').version")"
+          if [ "$want" != "$have" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match package.json version $have"
+            exit 1
+          fi
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go test -race ./...
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: goreleaser/goreleaser-action@v6
+        with:
+          version: "~> v2"
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  npm:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # attach the npm tarball to the release
+      id-token: write # npm trusted publishing and provenance
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24 # trusted publishing needs Node 22.14+ and npm 11.5.1+
+          registry-url: https://registry.npmjs.org
+      - name: Build the npm tarball from the release's own binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          mkdir "$RUNNER_TEMP/release"
+          gh release download "$GITHUB_REF_NAME" --dir "$RUNNER_TEMP/release" --pattern '*.tar.gz' --pattern checksums.txt
+          (cd "$RUNNER_TEMP/release" && sha256sum --check --ignore-missing checksums.txt)
+          scripts/stage-npm.sh archives "$RUNNER_TEMP/release"
+          node scripts/check-npm-pack.js
+          npm pack --pack-destination "$RUNNER_TEMP/out"
+          (cd "$RUNNER_TEMP/out" && sha256sum "satmux-flight-$version.tgz" | tee "satmux-flight-$version.tgz.sha256")
+          gh release upload "$GITHUB_REF_NAME" "$RUNNER_TEMP/out/satmux-flight-$version.tgz" "$RUNNER_TEMP/out/satmux-flight-$version.tgz.sha256" --clobber
+      - name: Publish to npm (trusted publishing)
+        env:
+          TRUSTED: ${{ vars.NPM_TRUSTED_PUBLISHING }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if [ "$TRUSTED" != "true" ]; then
+            echo "::notice title=npm publish skipped::Trusted publishing is not on. Publish satmux-flight-$version.tgz by hand once, add this repository and release.yml as a trusted publisher on npmjs.com, then set the repository variable NPM_TRUSTED_PUBLISHING to true."
+            exit 0
+          fi
+          node_ok="$(node -p "const [a,b]=process.versions.node.split('.').map(Number);a>22||(a===22&&b>=14)")"
+          npm_ok="$(node -p "const [a,b,c]=process.argv[1].split('.').map(Number);a>11||(a===11&&(b>5||(b===5&&c>=1)))" "$(npm --version)")"
+          [ "$node_ok" = true ] && [ "$npm_ok" = true ] || { echo "::error::need Node 22.14+ and npm 11.5.1+ for trusted publishing"; exit 1; }
+          npm publish "$RUNNER_TEMP/out/satmux-flight-$version.tgz" --provenance --access public

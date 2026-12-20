@@ -1,0 +1,47 @@
+version: 2
+project_name: satmux-flight
+
+builds:
+  - id: satmux-flight
+    main: ./cmd/satmux-flight
+    binary: satmux-flight
+    env:
+      - CGO_ENABLED=0
+    goos: [darwin, linux]
+    goarch: [amd64, arm64]
+    flags: [-trimpath]
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
+
+archives:
+  - id: satmux-flight
+    formats: [tar.gz]
+    name_template: "satmux-flight_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files: [LICENSE, README.md, THIRD_PARTY.md]
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+dockers_v2:
+  - id: relay
+    images:
+      - ghcr.io/alexg0/satmux-flight
+    tags:
+      - "v{{ .Version }}"
+      - latest
+    platforms: [linux/amd64, linux/arm64]
+    dockerfile: Dockerfile
+    labels:
+      org.opencontainers.image.source: https://github.com/alexg0/satmux-flight
+      org.opencontainers.image.licenses: MIT
+
+changelog:
+  use: github
+  sort: asc
+
+release:
+  github:
+    owner: alexg0
+    name: satmux-flight
+  draft: false
