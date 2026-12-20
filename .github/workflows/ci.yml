@@ -47,13 +47,20 @@ jobs:
         with:
           node-version: 22
       - name: Build the four binaries into the package
-        run: scripts/stage-npm.sh build
+        run: VERSION="$(node -p "require('./package.json').version")" scripts/stage-npm.sh build
       - name: Check the package file list
         run: node scripts/check-npm-pack.js
       - name: Run the packed package the way npx does
         run: |
           npm pack --pack-destination "$RUNNER_TEMP"
-          npx --yes --package "$RUNNER_TEMP"/satmux-flight-*.tgz -- satmux-flight doctor --offline
+          tgz="$(ls "$RUNNER_TEMP"/satmux-flight-*.tgz)"
+          want="$(node -p "require('./package.json').version")"
+          got="$(npx --yes --package "$tgz" -- satmux-flight --version)"
+          [ "$got" = "$want" ] || { echo "::error::npx printed '$got', want '$want'"; exit 1; }
+          # doctor exits 1 on a failed check; the runner has no flyctl, so 1 is expected and anything else is a launcher fault.
+          rc=0
+          npx --yes --package "$tgz" -- satmux-flight doctor --offline || rc=$?
+          [ "$rc" -le 1 ] || { echo "::error::doctor exited $rc"; exit 1; }
 
   goreleaser:
     runs-on: ubuntu-latest
