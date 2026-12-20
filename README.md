@@ -181,6 +181,8 @@ When you have dealt with the node, `satmux-flight off --release` clears the hold
 | `node extend [--for d]` | Give the kept node a fresh period (needs your Fly login); only on the computer that made it. |
 | `node drop [--yes] [--forget]` | Delete the kept node, after asking; `--forget` only clears this computer's record. |
 | `node export [path]` / `node import <path>` | Write or read a 0600 bundle (no private key) so a router or a second Mac connects to the kept node. |
+| `router install\|up [duration]\|off\|status\|doctor\|uninstall` | Run satmux for a GL.iNet router's whole LAN (see [Router mode](#router-mode)). |
+| `run --bundle <file>` | The client in the foreground from a `node export` bundle: what the router's client service runs. |
 | `up --temp` | Make a throwaway node even when a kept node exists. |
 | `off --release` | Clear the hold on a node a failed start kept for review, without ending it. |
 | `bench` | Time a few URLs directly and through the client. |
@@ -279,6 +281,106 @@ and the expiry. It holds no private key, so it lets a client connect but not set
 Mac that already has a different kept node recorded; a failed import leaves the earlier records as they were. A client
 that is running keeps its key: importing a different one needs `off` first. Importing on the computer that made the node
 never changes its expiry.
+
+## Router mode
+
+Router mode puts a GL.iNet travel router between the plane's Wi-Fi and your devices, so a phone, a tablet and a second
+laptop get the same speed-up with nothing installed on them. It is for a router on OpenWrt with the kept node (it
+needs the node's fixed IPv4 address); it was built and tried on a Beryl AX (GL-MT3000, firmware 4.x on OpenWrt 21.02,
+`fw3` and `iptables`). The commands run on a Mac over ssh; the router keeps no copy of your Fly login.
+
+```sh
+satmux-flight node keep                 # once: the node the router will use
+satmux-flight router install            # on the ground, with the Mac on the router's Wi-Fi
+satmux-flight router up 5h              # in the air, after the router has joined the plane's Wi-Fi
+satmux-flight router status
+satmux-flight router off                # or let the timer do it
+satmux-flight router doctor             # checks a configured router
+satmux-flight router uninstall          # takes everything back off the router
+```
+
+`--host user@host` picks another router; the default is `router.host`, `root@192.168.8.1`. Use a key, not a password,
+because the commands never prompt.
+
+### What it puts on the router
+
+`install` detects the router's processor and copies:
+
+- the Linux `satmux-flight` that matches this one (the release asset of the same version, whose SHA-256 it checks
+  against the release's `checksums.txt`, or the file you pass with `--binary`), to `/usr/bin`;
+- sing-box 1.14.10 from SagerNet's own OpenWrt package for the router's architecture, downloaded on the Mac with its
+  SHA-256 checked against a digest compiled into this program. It takes only the `sing-box` program and its licence
+  out of the package: the package depends on `firewall4`, which `fw3` firmware such as the Beryl AX's does not have, so
+  `opkg install` would refuse it. sing-box is not bundled with satmux-flight: it is
+  [GPL-3.0 with added terms](https://github.com/SagerNet/sing-box/blob/dev-next/LICENSE), and its licence is copied to
+  `/etc/satmux-flight/sing-box-LICENSE`; it needs about 80 MB of the router's flash;
+- the kept node's bundle (what `node export` writes, mode 0600, no private key) to `/etc/satmux-flight/node.json`,
+  plus a small settings file;
+- three procd services, `satmux-flight-client`, `satmux-flight-singbox` and `satmux-flight-timer`, **disabled at
+  boot**.
+
+It refuses to start if router mode is on, if the flash is too small, or if any download's checksum differs; nothing
+is copied then. `--sing-box-ipk` uses a package you already downloaded (checked all the same), and `--bundle` uses a
+bundle from `node export` instead of this Mac's own kept node. After a `node extend`, run `install` again so the router
+gets the new expiry.
+
+### What `up` does
+
+On the router, `satmux-flight run` is the client in the foreground: SOCKS on `127.0.0.1:1080`, HTTP on `127.0.0.1:8118`,
+4 carriers to the kept node. sing-box takes the LAN's connections: a redirect inbound with sniffing, fake-IP DNS for
+the LAN, and a SOCKS outbound to that client. Private ranges and the airline sign-in names below go direct.
+
+`router up [duration]` runs these steps and stops at the first that fails; if one fails after the first service
+started, it turns everything off again:
+
+1. check the bundle is not expired, the router has an upstream DNS server (from the plane's Wi-Fi), and `dnsmasq` reads
+   extra files from `/tmp`;
+2. start the client, wait for a carrier, and fetch `example.com` through it, up to three times;
+3. start sing-box and check its DNS hands out fake IPs;
+4. only then add the firewall rules: LAN TCP is redirected to sing-box except to the relay's own address and private
+   space (`10/8`, `172.16/12`, `192.168/16`, `100.64/10`, link-local, loopback, multicast), and LAN UDP 443 is rejected
+   so QUIC falls back to TCP; `fw3` routers get `iptables` rules in a chain named `SATMUX_FLIGHT`, `fw4` routers
+   (OpenWrt 22.03 and later) get an `nftables` table named `satmux_flight`;
+5. point `dnsmasq` at sing-box's DNS with one file in `/tmp/dnsmasq.d`, and start the timer (default 5 h).
+
+`off`, and the timer when its time is up, do the opposite in the opposite order: **rules first** (firewall, then the
+DNS file and a `dnsmasq` restart), **then the services**. If a rule cannot be removed, the services are left running so
+the LAN keeps working, and `off` says what failed.
+
+**Nothing is saved.** The rules and the DNS file live in memory and in `/tmp`, no `uci commit` is run, and the services
+are never enabled. Restarting the router returns it to stock. (A firewall reload, which some Wi-Fi reconnects cause,
+also drops the rules; the router then simply works unproxied, `status` shows it, and `router up` puts them back.)
+Fake IPs are handed out with a five-second lifetime (sing-box's own is ten minutes), so a device's DNS cache clears within seconds after `off`.
+
+IPv6 is not redirected: names resolve to IPv4 only while router mode is on. The `nftables` rules are tested by
+generating them and applying them to a stand-in, not on a router.
+
+### Setting up for a flight
+
+1. **On the ground**, join the Mac to the router's Wi-Fi and run `router install` and `router doctor`. The router needs
+   normal internet for the downloads (the Mac does the downloading). Plug the router in to check `router up` at home
+   if you like: it works against any internet.
+2. **Repeater.** In the router's admin page (`http://192.168.8.1` on the Beryl AX), use its Repeater feature to join the
+   plane's Wi-Fi network. The router is then a client of the plane's network and your devices join the router's own Wi-Fi.
+   Menu names differ between firmware versions.
+3. **The sign-in page.** Airline Wi-Fi shows a page to sign in or pay. Open it from a device on the router's Wi-Fi, or
+   follow the router's own captive-portal prompt, and finish it before `router up`: `up` needs a working connection to
+   the node and the router's upstream DNS, which only exist after sign-in. Sign-in addresses stay direct while router
+   mode is on, so the portal keeps working. The built-in list covers a few common providers; add yours with
+   `router install --direct portal.example-air.com` (repeat the flag) or `router.direct_domains`, then `install` again.
+4. **MAC address.** Many airline portals tie a purchase or a free session to one device's MAC address. The router has
+   its own, so after you sign in on a laptop, the router would not be recognised. Either sign in from a device behind the
+   router (the portal then sees the router's address) or use the router's MAC clone setting to copy the laptop's MAC
+   before joining. Cloning one device's address while it is also on the network can disconnect one of them.
+5. **Power.** The Beryl AX is powered over USB-C. A seat's USB port may not supply enough current; use the plane's AC
+   outlet with the router's charger, or a power bank, and check the router's label for what it needs.
+6. **Then** run `satmux-flight router up`. Every device on the router's Wi-Fi now goes through the relay.
+
+### Airline terms
+
+Router mode makes every device on the router share one sign-in, and it sends all of their web traffic through a server
+you run. Some airlines' terms limit sharing a purchased connection among several devices, or running proxy or VPN
+software. Read your airline's terms first. This is not legal advice.
 
 ## Backends
 
