@@ -355,6 +355,12 @@ the LAN keeps working, and `off` says what failed.
 **Nothing is saved.** The rules and the DNS file live in memory and in `/tmp`, no `uci commit` is run, and the services
 are never enabled. Restarting the router returns it to stock. (A firewall reload, which some Wi-Fi reconnects cause,
 also drops the rules; the router then simply works unproxied, `status` shows it, and `router up` puts them back.)
+Measured on a Beryl AX (GL-MT3000, firmware 4.x, OpenWrt 21.02): both programs take about 44 MB of flash, and while on, the client
+holds about 45 MB of RAM and sing-box about 34 MB, with about 60 MB of the 512 MB left free. The services cap their own
+memory for that reason. sing-box's DNS listens on port 15353, because the firmware's own mDNS services hold 5353. The
+router's side switch only runs the firmware's own functions (VPN, Wi-Fi and a few more), and 4.x takes no custom action
+there, so use `router up` and `router off` from the Mac.
+
 Fake IPs are handed out with a five-second lifetime (sing-box's own is ten minutes), so a device's DNS cache clears within seconds after `off`.
 
 IPv6 is not redirected: names resolve to IPv4 only while router mode is on. The `nftables` rules are tested by

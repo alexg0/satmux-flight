@@ -347,3 +347,36 @@ func TestInitScripts(t *testing.T) {
 		t.Error("unknown service accepted")
 	}
 }
+
+// Failure: a reinstall onto a Beryl AX that already holds both programs (77 MB free after the first install, as
+// measured on one) must go through; the same free space is too little for a first install.
+func TestReinstallNeedsRoomOnlyForTheLargestFile(t *testing.T) {
+	p := goodPayload()
+	p.Satmux = make([]byte, 16<<20)
+	p.Singbox = make([]byte, 29<<20)
+	i := info()
+	i.FreeKB = 77 << 10
+	r := &recordRemote{}
+	if err := Install(context.Background(), r, i, p, func(string, ...any) {}); err == nil || len(r.scripts) != 0 {
+		t.Errorf("first install on 77 MB free: %v, %d scripts", err, len(r.scripts))
+	}
+	i.Installed = "dev"
+	if err := Install(context.Background(), r, i, p, func(string, ...any) {}); err != nil {
+		t.Errorf("reinstall on 77 MB free: %v", err)
+	}
+}
+
+// Failure: the client and sing-box share a router with about 140 MB free, so their init scripts must cap each
+// program's heap; the timer, which only sleeps, needs none.
+func TestInitScriptsCapGoMemory(t *testing.T) {
+	for svc, want := range map[string]string{"satmux-flight-client": "GOMEMLIMIT=40MiB", "satmux-flight-singbox": "GOMEMLIMIT=60MiB"} {
+		s, err := InitScript(svc, DefaultSettings())
+		if err != nil || !strings.Contains(s, "procd_set_param env GOGC=50 "+want) {
+			t.Errorf("%s: %v\n%s", svc, err, s)
+		}
+	}
+	s, _ := InitScript("satmux-flight-timer", DefaultSettings())
+	if strings.Contains(s, "GOMEMLIMIT") {
+		t.Errorf("timer capped:\n%s", s)
+	}
+}

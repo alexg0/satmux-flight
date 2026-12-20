@@ -258,7 +258,7 @@ func TestUpOrder(t *testing.T) {
 	}
 	dnsFile := filepath.Join(td.root, "/tmp/dnsmasq.d", DnsmasqName)
 	b, err := os.ReadFile(dnsFile)
-	if err != nil || !strings.Contains(string(b), "server=127.0.0.1#5353") {
+	if err != nil || !strings.Contains(string(b), "server=127.0.0.1#15353") {
 		t.Errorf("dnsmasq file: %q %v", b, err)
 	}
 	st := td.Status(context.Background(), "test")

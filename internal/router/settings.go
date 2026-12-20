@@ -43,8 +43,9 @@ type Settings struct {
 }
 
 // DefaultSettings are the GL.iNet defaults: the LAN bridge is br-lan and the client listens on its usual ports.
+// The DNS port is not 5353: GL.iNet firmware runs avahi and umdns on it, and sing-box then cannot bind.
 func DefaultSettings() Settings {
-	return Settings{Version: 1, LAN: "br-lan", RedirectPort: 7892, DNSPort: 5353, Socks: "127.0.0.1:1080",
+	return Settings{Version: 1, LAN: "br-lan", RedirectPort: 7892, DNSPort: 15353, Socks: "127.0.0.1:1080",
 		HTTP: "127.0.0.1:8118", Carriers: 4, Firewall: "auto"}
 }
 

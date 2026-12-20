@@ -138,6 +138,12 @@ func Install(ctx context.Context, r Remote, info Info, p Payload, log func(strin
 		return errors.New("router mode is on right now; run `satmux-flight router off` before installing")
 	}
 	need := int64(len(p.Satmux)+singboxInstalledBytes(p.Singbox))/1024 + installReserveKB
+	if info.Installed != "" {
+		// A reinstall replaces the files one at a time, so only the largest new file needs room beside its old copy.
+		// The router's flash compresses programs about as well as gzip, so the payload's size stands for the file's;
+		// both programs together took 44 MB of a Beryl AX's flash on a first install.
+		need = int64(max(len(p.Satmux), len(p.Singbox)))/1024 + installReserveKB
+	}
 	if info.FreeKB > 0 && info.FreeKB < need {
 		return fmt.Errorf("the router has %d MB free on its flash and this needs about %d MB", info.FreeKB>>10, need>>10)
 	}
