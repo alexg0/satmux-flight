@@ -270,7 +270,13 @@ func reapLocked(cfg *config.Config, f *fly.Fly) (bool, error) {
 		return true, err
 	}
 	defer unlock()
-	return f.Reap(context.Background())
+	pending, err := f.Reap(context.Background())
+	if !pending {
+		// The reaper retires itself under the lock a start takes before it checks for a running reaper, so a
+		// start that sees this process alive can never be left with no one to delete its node.
+		_ = os.Remove(stPath(cfg, "reaper.pid"))
+	}
+	return pending, err
 }
 
 // ReapCmd deletes a node whose delayed delete has come due, retrying until it is gone.
@@ -293,7 +299,6 @@ func (ReapCmd) Run(a *App) error {
 	if !ok {
 		return nil
 	}
-	defer os.Remove(stPath(cfg, "reaper.pid"))
 	for {
 		pending, err := reapLocked(cfg, f)
 		if err != nil && !errors.Is(err, context.Canceled) {

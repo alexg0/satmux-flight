@@ -76,6 +76,9 @@ type KeptInfo struct {
 	DeleteAt time.Time
 	// Maker is true on the computer that made the node. Only it deletes the node at expiry or extends it.
 	Maker bool
+	// Damaged is set when the lifecycle record exists but cannot be read: the deadlines and who may delete the
+	// node are then unknown, and nothing is changed or deleted until the person repairs or forgets the record.
+	Damaged error
 }
 
 // Expired reports whether the node is past its expiry at now.
@@ -99,18 +102,36 @@ type lifecycle struct {
 
 const lifecycleFile = "kept-lifecycle"
 
-// lifecycleOf reads the record for the recorded kept app, or false when there is none for the app and id now
-// recorded.
-func (f *Fly) lifecycleOf(app string) (lifecycle, bool) {
+// readLifecycle reads the stored record as it is. A missing file is os.ErrNotExist; a file that cannot be read
+// or parsed is any other error, which no caller may treat as "no record": the record may be the only thing
+// that schedules the deletion of a node that bills.
+func (f *Fly) readLifecycle() (lifecycle, error) {
+	b, err := os.ReadFile(filepath.Join(f.dir(), lifecycleFile))
+	if err != nil {
+		return lifecycle{}, err
+	}
 	var l lifecycle
-	if json.Unmarshal([]byte(f.readFile(lifecycleFile)), &l) != nil {
-		return lifecycle{}, false
+	if err := json.Unmarshal(b, &l); err != nil {
+		return lifecycle{}, fmt.Errorf("the lifecycle record %s is damaged: %w", lifecycleFile, err)
+	}
+	return l, nil
+}
+
+// lifecycleOf reads the record for the recorded kept app. It reports false, with no error, when there is no
+// record for the app and id now recorded, and an error when the record exists but cannot be read.
+func (f *Fly) lifecycleOf(app string) (lifecycle, bool, error) {
+	l, err := f.readLifecycle()
+	if errors.Is(err, os.ErrNotExist) {
+		return lifecycle{}, false, nil
+	}
+	if err != nil {
+		return lifecycle{}, false, err
 	}
 	id := f.readFile("id-" + app)
 	if l.App != app || l.ID != id || id == "" {
-		return lifecycle{}, false
+		return lifecycle{}, false, nil
 	}
-	return l, true
+	return l, true, nil
 }
 
 // saveLifecycle replaces the record in one rename.
@@ -153,7 +174,9 @@ func (f *Fly) Kept() *KeptInfo {
 		k.Host = fs[0]
 	}
 	k.Port = keptPort
-	if l, ok := f.lifecycleOf(app); ok {
+	l, ok, lerr := f.lifecycleOf(app)
+	k.Damaged = lerr
+	if ok {
 		k.Maker = l.Maker
 		if l.Serving > 0 {
 			k.Expires = time.Unix(l.Serving, 0)
@@ -169,7 +192,10 @@ func (f *Fly) Kept() *KeptInfo {
 // the node hears anything and is never lowered here, so however many updates fail or are interrupted, deletion
 // never comes before a deadline the node may hold.
 func (f *Fly) proposeDeadline(app string, at int64) error {
-	l, ok := f.lifecycleOf(app)
+	l, ok, err := f.lifecycleOf(app)
+	if err != nil {
+		return err
+	}
 	if !ok {
 		return errors.New("no lifecycle record for " + app)
 	}
@@ -182,8 +208,17 @@ func (f *Fly) proposeDeadline(app string, at int64) error {
 
 // commitDeadline records that the node was told its target: it is now the one deadline the node holds.
 func (f *Fly) commitDeadline(app string) error {
-	l, ok := f.lifecycleOf(app)
-	if !ok || l.Target == 0 {
+	l, ok, err := f.lifecycleOf(app)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		if f.readFile("id-"+app) == "" {
+			return nil
+		}
+		return errors.New("no lifecycle record for " + app)
+	}
+	if l.Target == 0 {
 		return nil
 	}
 	l.Serving, l.Cleanup, l.Target = l.Target, l.Target, 0
@@ -262,7 +297,9 @@ func (f *Fly) upKept(ctx context.Context, rows [][2]string, key string) (ep back
 		return ep, false, nil
 	}
 	f.logf("reusing the kept node %s", k.App)
-	f.watchExpiry(k)
+	if err := f.watchExpiry(k); err != nil {
+		f.logf("could not start the process that deletes the kept node at its expiry: %v", err)
+	}
 	// Reuse only reads: allocating an address or deploying a machine here could bill for a replacement and
 	// would invalidate exported bundles, so a missing resource is reported and `node keep` is the way to repair it.
 	missing := func(what string) (backend.Endpoint, bool, error) {
@@ -299,6 +336,9 @@ func (f *Fly) upKept(ctx context.Context, rows [][2]string, key string) (ep back
 }
 
 func expiryOf(k *KeptInfo) string {
+	if k.Damaged != nil {
+		return "unknown (the lifecycle record cannot be read; `satmux-flight node drop --forget` clears it)"
+	}
 	if k.Expires.IsZero() {
 		return "never (no expiry recorded)"
 	}
@@ -316,6 +356,9 @@ func expiredHint(k *KeptInfo) string {
 // It runs as soon as the create is confirmed, before any provisioning, so a later failure and retry still has
 // the deletion armed. Only a confirmed create reaches it: an imported node is never given this authority.
 func (f *Fly) armExpiry(app string) error {
+	if _, err := f.readLifecycle(); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err // an unreadable record is never replaced
+	}
 	d := f.now().Add(f.keptPeriod()).Unix()
 	return f.saveLifecycle(lifecycle{App: app, ID: f.readFile("id-" + app), Maker: true, Cleanup: d, Target: d})
 }
@@ -358,7 +401,11 @@ func (f *Fly) Keep(ctx context.Context, key string) (k KeptInfo, created bool, e
 				return k, false, err
 			}
 		}
-		if l, ok := f.lifecycleOf(p); !ok || !l.Maker {
+		l, ok, lerr := f.lifecycleOf(p)
+		if lerr != nil {
+			return k, false, lerr
+		}
+		if !ok || !l.Maker {
 			if err := f.armExpiry(p); err != nil {
 				return k, false, err
 			}
@@ -431,7 +478,12 @@ func (f *Fly) Keep(ctx context.Context, key string) (k KeptInfo, created bool, e
 	if err := f.setExpiry(app); err != nil {
 		return k, created, err
 	}
-	f.watchExpiry(f.Kept())
+	// The maker's deletion must be running before anything that bills starts: a process that could not be
+	// started stops the keep here, with nothing allocated.
+	if err := f.watchExpiry(f.Kept()); err != nil {
+		return k, created, backend.Errf(backend.ExitBackend, "run `satmux-flight node keep` again",
+			"the process that deletes the kept node at its expiry could not be started (%v); nothing was allocated or deployed", err)
+	}
 	ip, err := f.provision(ctx, app, regionOf(app), key)
 	if err != nil {
 		return k, created, err
@@ -453,14 +505,13 @@ func (f *Fly) Keep(ctx context.Context, key string) (k KeptInfo, created bool, e
 const DefaultKeptTTL = 7 * 24 * time.Hour
 
 // watchExpiry makes sure the process that deletes the kept node at its expiry is running. Only the computer
-// that made the node deletes it. A failure to start it is reported, never fatal: the next command starts it.
-func (f *Fly) watchExpiry(k *KeptInfo) {
+// that made the node deletes it. It returns the start failure: a caller about to bill must stop on it, and one
+// that only reads logs it.
+func (f *Fly) watchExpiry(k *KeptInfo) error {
 	if f.Spawn == nil || k == nil || !k.Maker || k.DeleteAt.IsZero() {
-		return
+		return nil
 	}
-	if err := f.Spawn(); err != nil {
-		f.logf("could not start the process that deletes the kept node at its expiry: %v", err)
-	}
+	return f.Spawn()
 }
 
 func (f *Fly) ttl() time.Duration {
@@ -474,7 +525,10 @@ func (f *Fly) ttl() time.Duration {
 // or an explicit KeptFor starts a fresh period from now; otherwise a deadline already recorded, confirmed or
 // waiting for confirmation, is kept and a retry finishes telling it to the node.
 func (f *Fly) setExpiry(app string) error {
-	l, ok := f.lifecycleOf(app)
+	l, ok, err := f.lifecycleOf(app)
+	if err != nil {
+		return err
+	}
 	if !ok {
 		l = lifecycle{App: app, ID: f.readFile("id-" + app)}
 		if l.ID == "" {
@@ -490,28 +544,26 @@ func (f *Fly) setExpiry(app string) error {
 	return f.proposeDeadline(app, f.now().Add(f.keptPeriod()).Unix())
 }
 
-// expirySecret is the secret line that tells a kept node's relay when to stop serving, or "" for any other app
-// and for a kept node with no expiry. The relay checks it itself, so the node ends its own service at the
-// expiry even while the computer that made it is off; the app and its address stay until they are deleted.
-func (f *Fly) expirySecret(app string) string {
+// expiryState gives the secret line that tells a kept node's relay when to stop serving, or "" for any other
+// app and for a kept node with no expiry, and whether a deadline is still waiting to be told to the node. The
+// relay checks the deadline itself, so the node ends its own service at the expiry even while the computer that
+// made it is off; the app and its address stay until they are deleted. An unreadable record is an error, never
+// "no expiry".
+func (f *Fly) expiryState(app string) (secret string, unsettled bool, err error) {
 	if !KeptNameRE.MatchString(app) {
-		return ""
+		return "", false, nil
 	}
-	if l, ok := f.lifecycleOf(app); ok {
-		if l.Target != 0 {
-			return fmt.Sprintf("SATMUX_FLIGHT_EXPIRES=%d", l.Target)
-		}
-		if l.Serving != 0 {
-			return fmt.Sprintf("SATMUX_FLIGHT_EXPIRES=%d", l.Serving)
-		}
+	l, ok, err := f.lifecycleOf(app)
+	if err != nil || !ok {
+		return "", false, err
 	}
-	return ""
-}
-
-// deadlineUnsettled reports whether a deadline is waiting to be told to the node.
-func (f *Fly) deadlineUnsettled(app string) bool {
-	l, ok := f.lifecycleOf(app)
-	return ok && l.Target != 0
+	switch {
+	case l.Target != 0:
+		return fmt.Sprintf("SATMUX_FLIGHT_EXPIRES=%d", l.Target), true, nil
+	case l.Serving != 0:
+		return fmt.Sprintf("SATMUX_FLIGHT_EXPIRES=%d", l.Serving), false, nil
+	}
+	return "", false, nil
 }
 
 // ExtendKept starts a fresh period of d (the default length when d is zero) from now, so the node is deleted
@@ -525,6 +577,10 @@ func (f *Fly) ExtendKept(ctx context.Context, d time.Duration) (time.Time, error
 	k := f.Kept()
 	if k == nil {
 		return time.Time{}, backend.Errf(backend.ExitUsage, "", "no kept node is recorded on this computer")
+	}
+	if k.Damaged != nil {
+		return time.Time{}, backend.Errf(backend.ExitBackend, "repair the file, or run `satmux-flight node drop --forget` to forget this computer's record",
+			"the lifecycle record of %s cannot be read, so its expiry cannot be moved: %v", k.App, k.Damaged)
 	}
 	if !k.Maker {
 		return time.Time{}, backend.Errf(backend.ExitUsage, "run `node extend` on the computer that made it, then export a fresh bundle and import it here",
@@ -684,12 +740,27 @@ func (f *Fly) ImportKept(ctx context.Context, b Bundle, ownKey string) (addr str
 		return "", backend.Errf(backend.ExitUsage, "run `satmux-flight node drop` first",
 			"this computer already has the kept node %s", rec.App)
 	}
-	if rec != nil {
-		if have := f.readFile("id-" + rec.App); have != "" && have != b.ID {
-			return "", backend.Errf(backend.ExitUsage, "if that earlier app is gone, run `satmux-flight node drop --forget`, then import again",
-				"this computer's record of %s is for a different app than the bundle's; nothing was changed", rec.App)
-		}
+	// What this computer already holds for the app is judged from its own files, never from the pointer alone:
+	// a lost pointer must not let an import replace the maker's surviving record.
+	if have := f.readFile("id-" + b.App); have != "" && have != b.ID {
+		return "", backend.Errf(backend.ExitUsage, "if that earlier app is gone, run `satmux-flight node drop --forget`, then import again",
+			"this computer's record of %s is for a different app than the bundle's; nothing was changed", b.App)
 	}
+	held, herr := f.readLifecycle()
+	if herr != nil && !errors.Is(herr, os.ErrNotExist) {
+		return "", backend.Errf(backend.ExitBackend, "repair the file, or run `satmux-flight node drop --forget` to forget this computer's record",
+			"this computer's lifecycle record cannot be read, so it was left as it is and nothing was changed: %v", herr)
+	}
+	hasHeld := herr == nil
+	if hasHeld && held.Maker && held.App != b.App {
+		return "", backend.Errf(backend.ExitUsage, "run `satmux-flight node drop` first",
+			"this computer made the kept node %s and still holds its record", held.App)
+	}
+	if hasHeld && held.App == b.App && held.ID != "" && held.ID != b.ID {
+		return "", backend.Errf(backend.ExitUsage, "if that earlier app is gone, run `satmux-flight node drop --forget`, then import again",
+			"this computer's lifecycle record of %s is for a different app than the bundle's; nothing was changed", b.App)
+	}
+	makerHere := hasHeld && held.Maker && held.App == b.App && held.ID == b.ID
 	rows, err := f.appRows(ctx)
 	if err != nil {
 		return "", err
@@ -752,7 +823,7 @@ func (f *Fly) ImportKept(ctx context.Context, b Bundle, ownKey string) (addr str
 	}
 	// The computer that made the node owns its expiry; a bundle, which may be older than an extension, never
 	// moves it. An importer follows the bundle.
-	if rec == nil || !rec.Maker || rec.App != b.App {
+	if !makerHere {
 		if err := f.saveLifecycle(lifecycle{App: b.App, ID: id, Serving: b.Expires, Cleanup: b.Expires}); err != nil {
 			return "", err
 		}

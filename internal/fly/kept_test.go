@@ -2,6 +2,7 @@ package fly
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"github.com/alexg0/satmux-flight/internal/keys"
 	"io"
@@ -1238,5 +1239,113 @@ func TestKeepPushesAChangedDeadlineToTheNode(t *testing.T) {
 	want := fmt.Sprintf("SATMUX_FLIGHT_EXPIRES=%d", k2.Expires.Unix())
 	if err != nil || k2.Expires.Equal(k.Expires) || !strings.Contains(r.secrets(k.App), want) {
 		t.Errorf("deadline %v -> %v err=%v\n%s", k.Expires, k2.Expires, err, r.secrets(k.App))
+	}
+}
+
+// Intent (reviewer finding): the process that deletes the node at its deadline must be running before anything
+// that bills starts; when it cannot be started, the keep stops with no address allocated, and a retry finishes.
+func TestKeepStopsBeforeBillingWhenTheDeletionCannotBeScheduled(t *testing.T) {
+	r := newRig(t)
+	r.f.Spawn = func() error { return errors.New("no process could be started") }
+	_, _, err := r.f.Keep(context.Background(), keptKey(t))
+	if err == nil || !strings.Contains(err.Error(), "nothing was allocated or deployed") {
+		t.Fatalf("keep went on without a deletion scheduled: %v", err)
+	}
+	if n := r.count("ips allocate-v4") + r.count("secrets import") + r.count("machine run") + r.count("deploy"); n != 0 {
+		t.Errorf("billed provisioning started with no deletion scheduled:\n%s", strings.Join(r.calls(), "\n"))
+	}
+	r.f.Spawn = func() error { r.spawn++; return nil }
+	k, created, err := r.f.Keep(context.Background(), keptKey(t))
+	if err != nil || created || !k.Maker || r.spawn == 0 || r.count("ips allocate-v4") != 1 {
+		t.Errorf("retry: %+v created=%v err=%v spawn=%d", k, created, err, r.spawn)
+	}
+}
+
+// Intent (reviewer finding): losing only the pointer must not let a same-app import replace the maker's
+// surviving record with the bundle's older, non-maker one.
+func TestImportAfterLosingOnlyThePointerKeepsTheMakersRecord(t *testing.T) {
+	r := newRig(t)
+	k := r.keep()
+	_, id := r.f.KeptID()
+	old := bundleFor(t, k, id, k.Host)
+	old.Expires = r.f.Kept().Expires.Unix()
+	if _, err := r.f.ExtendKept(context.Background(), 30*24*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	extended := r.f.Kept().Expires
+	if err := os.Remove(filepath.Join(r.f.dir(), "kept-app")); err != nil {
+		t.Fatal(err)
+	}
+	if err := importWith(r.f, old, keptKey(t)); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.f.Kept(); got == nil || !got.Maker || !got.Expires.Equal(extended) {
+		t.Errorf("the import replaced the maker's record: %+v want expiry %v", got, extended)
+	}
+	r.now = extended.Add(time.Minute)
+	if _, err := r.f.Reap(context.Background()); err != nil || r.count("apps destroy") != 1 {
+		t.Errorf("the maker no longer deletes at the extended expiry: err=%v destroys=%d", err, r.count("apps destroy"))
+	}
+}
+
+// Intent (reviewer finding): a record held for a different app than the bundle's is never overwritten by an
+// import while the pointer is missing.
+func TestImportRefusesAConflictingRecordWhenThePointerIsMissing(t *testing.T) {
+	r := newRig(t)
+	k := r.keep()
+	_, id := r.f.KeptID()
+	b := bundleFor(t, k, id, k.Host)
+	if err := os.Remove(filepath.Join(r.f.dir(), "kept-app")); err != nil {
+		t.Fatal(err)
+	}
+	before := r.f.readFile(lifecycleFile)
+	if err := os.WriteFile(filepath.Join(r.f.dir(), "id-"+k.App), []byte("another\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := importWith(r.f, b, keptKey(t)); err == nil || !strings.Contains(err.Error(), "different app") {
+		t.Errorf("an import replaced a record held for another Fly id: %v", err)
+	}
+	if r.f.readFile(lifecycleFile) != before {
+		t.Error("the lifecycle record changed")
+	}
+}
+
+// Intent (reviewer finding): a lifecycle record that exists but cannot be read is never taken for no record:
+// nothing replaces it, nothing is deleted or extended on its word, and the deletion stays owed.
+func TestAnUnreadableLifecycleIsNeverTreatedAsAbsent(t *testing.T) {
+	r := newRig(t)
+	k := r.keep()
+	path := filepath.Join(r.f.dir(), lifecycleFile)
+	good := r.f.readFile(lifecycleFile)
+	if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.f.Kept(); got == nil || got.Damaged == nil || got.Maker {
+		t.Fatalf("a damaged record was not reported: %+v", got)
+	}
+	r.now = r.now.Add(10 * DefaultKeptTTL)
+	if pending, err := r.f.Reap(context.Background()); !pending || err == nil || r.count("apps destroy") != 0 {
+		t.Errorf("reap with an unreadable record: pending=%v err=%v destroys=%d", pending, err, r.count("apps destroy"))
+	}
+	if _, _, err := r.f.Keep(context.Background(), keptKey(t)); err == nil {
+		t.Error("keep went on over an unreadable record")
+	}
+	if _, err := r.f.ExtendKept(context.Background(), time.Hour); err == nil || !strings.Contains(err.Error(), "cannot be read") {
+		t.Errorf("extend over an unreadable record: %v", err)
+	}
+	if err := r.f.commitDeadline(k.App); err == nil {
+		t.Error("a deadline was reported recorded though the record cannot be read")
+	}
+	if err := r.f.armExpiry(k.App); err == nil {
+		t.Error("a new maker record replaced an unreadable one")
+	}
+	if got := r.f.readFile(lifecycleFile); got != "{not json" {
+		t.Errorf("the unreadable record was replaced: %q", got)
+	}
+	if err := os.WriteFile(path, []byte(good), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := r.f.Reap(context.Background()); err != nil || pending || r.count("apps destroy") != 1 {
+		t.Errorf("once readable the deletion was not done: pending=%v err=%v destroys=%d", pending, err, r.count("apps destroy"))
 	}
 }

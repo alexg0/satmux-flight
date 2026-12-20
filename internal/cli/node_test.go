@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -378,15 +379,8 @@ func TestFirstUpOnAnImportingMacRecordsTheClientKeyIdentity(t *testing.T) {
 	}
 	endpoint := filepath.Join(stateDir(home2), "client.endpoint")
 	t.Cleanup(func() { // a start that failed may leave its client holding the ports the next run needs
-		for _, n := range []string{"client.pid", "client.child"} {
-			if b, err := os.ReadFile(filepath.Join(stateDir(home2), n)); err == nil {
-				if f := strings.Fields(string(b)); len(f) > 0 {
-					if pid, err := strconv.Atoi(f[0]); err == nil {
-						syscall.Kill(pid, syscall.SIGKILL)
-					}
-				}
-			}
-		}
+		endRecorded(filepath.Join(stateDir(home2), "client.pid"), "_daemon")
+		endRecorded(filepath.Join(stateDir(home2), "client.child"), "_client")
 		time.Sleep(500 * time.Millisecond)
 	})
 	seen := make(chan string, 1)
@@ -405,11 +399,7 @@ func TestFirstUpOnAnImportingMacRecordsTheClientKeyIdentity(t *testing.T) {
 					}
 					// Ending the client lets the start fail in seconds instead of waiting for carriers.
 					time.Sleep(200 * time.Millisecond)
-					if pb, err := os.ReadFile(filepath.Join(stateDir(home2), "client.pid")); err == nil {
-						if pid, err := strconv.Atoi(strings.Fields(string(pb))[0]); err == nil {
-							syscall.Kill(pid, syscall.SIGKILL)
-						}
-					}
+					endRecorded(filepath.Join(stateDir(home2), "client.pid"), "_daemon")
 					return
 				}
 			}
@@ -1184,5 +1174,66 @@ func TestRelayStopsServingAtItsDeadline(t *testing.T) {
 	t.Setenv("SATMUX_FLIGHT_EXPIRES", "soon")
 	if code, _, _ := run("relay", "--listen", "127.0.0.1:0"); code == 0 {
 		t.Error("a deadline that is not a time was accepted")
+	}
+}
+
+// endRecorded kills the process a pid file names, only while it is the live process that file recorded (same
+// start time) and its command line holds every marker, so a stale or reused pid is never signaled.
+func endRecorded(path string, markers ...string) {
+	if pid := procOwned(path, markers...); pid != 0 {
+		syscall.Kill(pid, syscall.SIGKILL)
+	}
+}
+
+// Intent (reviewer finding): `node keep` that cannot start the process that deletes the node at its expiry
+// stops before the paid address is requested.
+func TestNodeKeepStopsWhenTheExpiryWatcherCannotStart(t *testing.T) {
+	home := setup(t)
+	fakeFly(t, "ok")
+	t.Setenv("SATMUX_FLY_REGION", "")
+	saved := executable
+	executable = func() (string, error) { return filepath.Join(t.TempDir(), "missing", "satmux-flight"), nil }
+	defer func() { executable = saved }()
+	code, _, errOut := run("node", "keep", "--region", "lhr")
+	if code == 0 || !strings.Contains(errOut, "nothing was allocated or deployed") {
+		t.Fatalf("keep went on: exit %d\n%s", code, errOut)
+	}
+	calls, _ := os.ReadFile(filepath.Join(os.Getenv("FAKE_DIR"), "calls.log"))
+	if strings.Contains(string(calls), "ips allocate-v4") {
+		t.Errorf("an address was requested with no deletion scheduled:\n%s", calls)
+	}
+	_ = home
+}
+
+// Intent (reviewer finding): the reaper retires itself under the lock a start takes before it looks for a
+// running reaper, so a start that finds it alive is never left with no process to delete its node.
+func TestReaperRetiresItsPidRecordInsideTheLockedPass(t *testing.T) {
+	home, _ := keepNode(t)
+	a := &App{Globals: &Globals{}, Out: io.Discard, Err: io.Discard}
+	cfg, err := a.loadBare(map[string]string{"backend": "fly"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	be, err := a.buildBackend(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := be.(*fly.Fly)
+	pidFile := filepath.Join(stateDir(home), "reaper.pid")
+	os.WriteFile(pidFile, []byte("999999\tx\n"), 0o600)
+	if pending, err := reapLocked(cfg, f); err != nil || !pending {
+		t.Fatalf("the node is not due: pending=%v err=%v", pending, err)
+	}
+	if _, err := os.Stat(pidFile); err != nil {
+		t.Fatalf("a reaper with work pending dropped its pid record: %v", err)
+	}
+	if code, _, errOut := run("node", "drop", "--yes"); code != 0 {
+		t.Fatal(errOut)
+	}
+	if pending, err := reapLocked(cfg, f); err != nil || pending {
+		t.Fatalf("nothing is owed: pending=%v err=%v", pending, err)
+	}
+	if _, err := os.Stat(pidFile); !os.IsNotExist(err) {
+		t.Errorf("the reaper left its pid record after deciding to stop: %v", err)
 	}
 }

@@ -993,7 +993,15 @@ func (f *Fly) Reap(ctx context.Context) (pending bool, err error) {
 // still ahead. An app that cannot be confirmed as the one this tool made is left alone and its record kept.
 func (f *Fly) reapKept(ctx context.Context) (pending bool, err error) {
 	k := f.Kept()
-	if k == nil || !k.Maker || k.DeleteAt.IsZero() {
+	if k == nil {
+		return false, nil
+	}
+	if k.Damaged != nil {
+		// Who may delete the node and when are unknown, so the deletion stays owed and is reported on every
+		// pass until the record is repaired or forgotten (`node drop --forget`).
+		return true, fmt.Errorf("the kept node %s has a lifecycle record this computer cannot read, so its deletion is still owed: %w", k.App, k.Damaged)
+	}
+	if !k.Maker || k.DeleteAt.IsZero() {
 		return false, nil
 	}
 	if f.now().Before(k.DeleteAt) {
@@ -1205,8 +1213,11 @@ func (f *Fly) provision(ctx context.Context, app, region, key string) (string, e
 		e.Untouched = true
 		return "", e
 	}
-	expiry := f.expirySecret(app)
-	if f.readFile("key-"+app) != f.keyID(app, key) || expiry != "" && f.deadlineUnsettled(app) {
+	expiry, unsettled, err := f.expiryState(app)
+	if err != nil {
+		return "", err
+	}
+	if f.readFile("key-"+app) != f.keyID(app, key) || expiry != "" && unsettled {
 		// SATMUX_FLIGHT_KEY on stdin only; the value never reaches an argument list or a log.
 		if r := f.run(ctx, quick, "SATMUX_FLIGHT_KEY="+key+"\n"+expiry+"\n", "secrets", "import", "--stage", "-a", app); r.err != nil {
 			return "", f.fail("fly secrets import", redact(r, key))
