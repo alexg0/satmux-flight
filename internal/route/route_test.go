@@ -1,6 +1,7 @@
 package route
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -2185,11 +2186,10 @@ func TestGhWaitsAreBoundedAndTheWriterIsJoined(t *testing.T) {
 		}
 	})
 	for name, body := range map[string]string{
-		"gh hangs without opening the pipe":  "exec sleep 8",
-		"gh quits without opening the pipe":  "exit 0",
-		"gh opens the pipe and never reads":  "exec 3<\"$GH_CONFIG_DIR/config.yml\"\nexec sleep 8",
-		"a child keeps the pipe open unread": "sleep 8 <\"$GH_CONFIG_DIR/config.yml\" &\nexit 0",
-		"gh reads everything":                "cat \"$GH_CONFIG_DIR/config.yml\" >/dev/null",
+		"gh hangs without opening the pipe": "exec sleep 8",
+		"gh quits without opening the pipe": "exit 0",
+		"gh opens the pipe and never reads": "exec 3<\"$GH_CONFIG_DIR/config.yml\"\nexec sleep 8",
+		"gh reads everything":               "cat \"$GH_CONFIG_DIR/config.yml\" >/dev/null",
 	} {
 		t.Run("writer exits when "+name, func(t *testing.T) {
 			fakeGh(t, body)
@@ -2199,6 +2199,62 @@ func TestGhWaitsAreBoundedAndTheWriterIsJoined(t *testing.T) {
 				t.Errorf("a writer goroutine is still running: %d, was %d", runtime.NumGoroutine(), base)
 			}
 		})
+	}
+}
+
+// Intent (review: cancellation must be prompt, not a wait for the reader to exit): a child of gh keeps the read
+// end of the pipe open and never drains it. The child proves it has opened the pipe, and the call must return
+// while that child still holds it, so the return was caused by cancelling the writer.
+func TestGhVerifierCancelsWriterWhileAChildHoldsThePipe(t *testing.T) {
+	old := ghTimeout
+	ghTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { ghTimeout = old })
+	opened := filepath.Join(t.TempDir(), "opened")
+	fakeGh(t, "(exec 3<\"$GH_CONFIG_DIR/config.yml\"; : >"+opened+"; exec sleep 8) &\nexit 0")
+	base := runtime.NumGoroutine()
+	start := time.Now()
+	err := ghReadsOriginal("editor: vim\n", "")
+	took := time.Since(start)
+	if _, serr := os.Stat(opened); serr != nil {
+		t.Fatalf("the child never opened the pipe, so this proves nothing: %v", serr)
+	}
+	if err == nil || took > 3*time.Second {
+		t.Errorf("the check did not stop promptly with the reader still open: %v after %v", err, took)
+	}
+	if !goroutinesSettle(base) {
+		t.Errorf("a writer goroutine is still running")
+	}
+}
+
+// Intent (review: the restore message names what was left alone): when gh times out during a one-key restore,
+// Restore returns the timeout cause with a retry message, leaves gh's file and the record in place, and does
+// not tell the person to edit the file.
+func TestGhRestoreTimeoutKeepsTheRecordAndSaysRetry(t *testing.T) {
+	e := newEnv(t)
+	e.services("Wi-Fi")
+	e.gh1("editor: vim\n")
+	r := &Router{SavedPath: e.saved, Log: func(string, ...any) {}}
+	if err := r.Enable(Options{Gh: true}, target); err != nil {
+		t.Fatal(err)
+	}
+	edited := []byte("editor: vim\nhttp_unix_socket: " + target.GhSocket + "\npager: less\n")
+	os.WriteFile(e.gh, edited, 0o600)
+	old := ghTimeout
+	ghTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { ghTimeout = old })
+	fakeGh(t, "exec sleep 8")
+	err := r.Restore()
+	if !errors.Is(err, errGhTimeout) {
+		t.Fatalf("restore did not return the timeout cause: %v", err)
+	}
+	if strings.Contains(err.Error(), "by hand") || !strings.Contains(err.Error(), "off` again") {
+		t.Errorf("a timeout was reported as a config problem: %v", err)
+	}
+	if got, _ := os.ReadFile(e.gh); !bytes.Equal(got, edited) {
+		t.Errorf("gh's file was changed by a restore that timed out: %q", got)
+	}
+	if _, serr := os.Stat(e.saved); serr != nil {
+		t.Errorf("the record was dropped: %v", serr)
 	}
 }
 

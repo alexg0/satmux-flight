@@ -938,7 +938,10 @@ func (r *Router) writeGhSocket(saved *Saved, sock string, fresh bool) error {
 		return err
 	}
 	out, err := runGh(filepath.Dir(f.Path), "config", "get", "http_unix_socket")
-	if err != nil || strings.TrimSpace(out) != sock {
+	if err != nil {
+		return fmt.Errorf("gh's config file was written, but gh could not confirm the socket it reads from %s: %w", f.Path, err)
+	}
+	if strings.TrimSpace(out) != sock {
 		return fmt.Errorf("gh does not read the socket that was written to %s (it reports %q)", f.Path, strings.TrimSpace(out))
 	}
 	return nil
@@ -1011,7 +1014,7 @@ func (r *Router) restoreGh(saved *Saved) error {
 	// tried in a scratch directory first: gh must read back the original setting from it, or nothing is written.
 	if err := ghReadsOriginal(next, f.KeyLine); err != nil {
 		if errors.Is(err, errGhTimeout) {
-			return fmt.Errorf("gh did not answer in time, so its config file was not restored and nothing was changed (%v); run `satmux-flight off` again", err)
+			return fmt.Errorf("gh did not answer in time, so its config file was left as it is and the record is kept (other settings may already be restored); run `satmux-flight off` again: %w", err)
 		}
 		return fmt.Errorf("gh's config file would still not hold its original socket setting after the edit (%v), so it was not restored; fix it by hand and run `satmux-flight off` again", err)
 	}
