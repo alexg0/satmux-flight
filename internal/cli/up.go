@@ -113,8 +113,20 @@ func (u *UpCmd) Run(a *App) error {
 			ghSock = ghSockPath()
 		}
 	}
+	// A computer that imported the kept node connects to it with the client part of that node's key and keeps
+	// its own key for throwaway nodes; the client is started with whichever key the node it uses calls for.
+	connectKey := key
+	var keptClient *keys.Key
+	if f, ok := be.(*fly.Fly); ok {
+		if kc := f.KeptClientKey(); kc != "" {
+			keptClient, _ = keys.Decode(kc)
+		}
+	}
+	if keptClient != nil && working && keptFlySession(old) {
+		connectKey = keptClient
+	}
 	identFor := func(addr string) string {
-		return strings.Join([]string{addr, key.Fingerprint(), httpAddr(cfg), socksAddr(cfg), cfg.Get("carriers"), ghSock}, "|")
+		return strings.Join([]string{addr, connectKey.Fingerprint(), httpAddr(cfg), socksAddr(cfg), cfg.Get("carriers"), ghSock}, "|")
 	}
 	const changedClient = "a client is already running with other settings (relay, key, ports or carriers); run `satmux-flight off`, then `up` again"
 	// A working client is compared before the backend is touched: an SSH backend would otherwise replace the
@@ -165,6 +177,9 @@ func (u *UpCmd) Run(a *App) error {
 		return rollback(err)
 	}
 	undo.acquired = ep.Created
+	if keptClient != nil && fly.KeptNameRE.MatchString(ep.ID) {
+		connectKey = keptClient
+	}
 	addr := relayAddr(ep.Host, ep.Port)
 	a.say(cfg, "node %s at %s", ep.ID, addr)
 	_ = os.WriteFile(stPath(cfg, "endpoint"), []byte(fmt.Sprintf("%s %d %s\n", ep.Host, ep.Port, ep.ID)), 0o600)

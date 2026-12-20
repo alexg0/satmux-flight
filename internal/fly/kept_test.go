@@ -202,13 +202,19 @@ func TestDropKeptDeletesOnlyTheRecordedApp(t *testing.T) {
 	}
 }
 
-func TestDropKeptForgetsAnAppAlreadyGoneFromFly(t *testing.T) {
+// Intent (captain): a list that does not show the app is not proof it is gone, even for the same login name
+// (a narrower token sees fewer apps), so drop keeps the record; only an explicit forget clears it, and it
+// deletes nothing.
+func TestDropKeptRetainsARecordTheListDoesNotShowAndForgetClearsIt(t *testing.T) {
 	r := newRig(t)
 	k := r.keep()
 	os.WriteFile(filepath.Join(r.fake, "apps"), nil, 0o600)
-	msg, err := r.drop()
-	if err != nil || !strings.Contains(msg, "already gone") || r.f.Kept() != nil || r.count("apps destroy") != 0 {
+	if msg, err := r.drop(); err == nil || r.f.Kept() == nil || r.count("apps destroy") != 0 {
 		t.Errorf("%q %v kept=%v (app %s)", msg, err, r.f.Kept(), k.App)
+	}
+	app, id := r.f.KeptID()
+	if err := r.f.ForgetKept(app, id); err != nil || r.f.Kept() != nil || r.count("apps destroy") != 0 {
+		t.Errorf("forget: %v kept=%v", err, r.f.Kept())
 	}
 }
 
@@ -350,7 +356,11 @@ func sharedAccount(t *testing.T, a, b *rig) {
 	b.fake = a.fake
 }
 
-func noInstall() (func() error, error) { return func() error { return nil }, nil }
+// importWith imports bundle on f as a computer whose own relay key is ownKey ("" for none).
+func importWith(f *Fly, bundle Bundle, ownKey string) error {
+	_, err := f.ImportKept(context.Background(), bundle, ownKey)
+	return err
+}
 
 // Intent (captain): a second Mac shares the node. After import, up reuses it with the same key and creates
 // nothing; a node that is not in the account is refused.
@@ -361,7 +371,7 @@ func TestImportKeptLetsASecondMacReuseTheNode(t *testing.T) {
 	b := newRig(t)
 	sharedAccount(t, a, b)
 	bundle := bundleFor(t, k, id, k.Host)
-	if err := b.f.ImportKept(context.Background(), bundle, noInstall); err != nil {
+	if err := importWith(b.f, bundle, ""); err != nil {
 		t.Fatal(err)
 	}
 	before := len(b.calls())
@@ -377,7 +387,7 @@ func TestImportKeptLetsASecondMacReuseTheNode(t *testing.T) {
 
 	c := newRig(t)
 	os.WriteFile(filepath.Join(c.fake, "apps"), nil, 0o600)
-	if err := c.f.ImportKept(context.Background(), bundle, noInstall); err == nil || c.f.Kept() != nil {
+	if err := importWith(c.f, bundle, ""); err == nil || c.f.Kept() != nil {
 		t.Errorf("a node outside this account was imported: %v", err)
 	}
 }
@@ -392,10 +402,9 @@ func TestImportKeptRefusesAReplacementApp(t *testing.T) {
 	t.Setenv("FAKE_ID_SUFFIX", "-replaced")
 	b := newRig(t)
 	sharedAccount(t, a, b)
-	installed := false
-	err := b.f.ImportKept(context.Background(), bundle, func() (func() error, error) { installed = true; return nil, nil })
-	if err == nil || !strings.Contains(err.Error(), "id differs") || installed || b.f.Kept() != nil || b.f.readFile("id-"+k.App) != "" {
-		t.Errorf("err=%v installed=%v kept=%v", err, installed, b.f.Kept())
+	err := importWith(b.f, bundle, "")
+	if err == nil || !strings.Contains(err.Error(), "id differs") || b.f.Kept() != nil || b.f.readFile("id-"+k.App) != "" || b.f.KeptClientKey() != "" {
+		t.Errorf("err=%v kept=%v", err, b.f.Kept())
 	}
 }
 
@@ -414,9 +423,9 @@ func lockedPointer(t *testing.T, r *rig, app string) {
 	}
 }
 
-// Intent (review): import keeps the Mac's own key unless the whole import succeeds, says if it cannot put it
-// back, and leaves the Mac's earlier key, pointer and ownership record as they were.
-func TestImportKeptRestoresTheKeyWhenRecordingFails(t *testing.T) {
+// Intent (review): a failed import leaves the computer's earlier pointer, ownership record, Fly id and client
+// key as they were.
+func TestFailedImportKeepsEveryEarlierRecord(t *testing.T) {
 	a := newRig(t)
 	k := a.keep()
 	_, id := a.f.KeptID()
@@ -425,31 +434,39 @@ func TestImportKeptRestoresTheKeyWhenRecordingFails(t *testing.T) {
 	sharedAccount(t, a, b)
 	lockedPointer(t, b, k.App)
 	b.f.writeFile("owned-apps", "satmux-temp-lax-abcdef")
-	b.f.writeFile("id-"+k.App, "older-id")
-	restored := false
-	err := b.f.ImportKept(context.Background(), bundle, func() (func() error, error) {
-		return func() error { restored = true; return nil }, nil
-	})
-	if err == nil || !restored {
-		t.Fatalf("err=%v restored=%v", err, restored)
+	b.f.writeFile("id-"+k.App, id)
+	b.f.writeFile("kept-key", "earlier-client-key")
+	if err := importWith(b.f, bundle, ""); err == nil {
+		t.Fatal("the import succeeded although its last record could not be written")
 	}
-	if got := b.f.readFile("owned-apps"); got != "satmux-temp-lax-abcdef" {
-		t.Errorf("the ownership record changed: %q", got)
+	for name, want := range map[string]string{"owned-apps": "satmux-temp-lax-abcdef", "kept-app": k.App, "id-" + k.App: id, "kept-key": "earlier-client-key"} {
+		if got := b.f.readFile(name); got != want {
+			t.Errorf("%s = %q, want %q", name, got, want)
+		}
 	}
-	if got := b.f.readFile("kept-app"); got != k.App {
-		t.Errorf("the pointer changed: %q", got)
+}
+
+// Intent (captain): importing never replaces this computer's own relay key. The client part goes beside the
+// records, and a computer whose own key already is the node's keeps no copy.
+func TestImportKeepsTheClientKeyBesideTheOwnKey(t *testing.T) {
+	a := newRig(t)
+	k := a.keep()
+	_, id := a.f.KeptID()
+	bundle := bundleFor(t, k, id, k.Host)
+	b := newRig(t)
+	sharedAccount(t, a, b)
+	if err := importWith(b.f, bundle, ""); err != nil {
+		t.Fatal(err)
 	}
-	if got := b.f.readFile("id-" + k.App); got != "older-id" {
-		t.Errorf("the id changed: %q", got)
+	got, err := keys.Decode(b.f.KeptClientKey())
+	full, _ := keys.Decode(keptKey(t))
+	if err != nil || got.HasPrivate() || got.Identity() != full.Identity() {
+		t.Errorf("kept client key %+v err=%v", got, err)
 	}
-	b2 := newRig(t)
-	sharedAccount(t, a, b2)
-	lockedPointer(t, b2, k.App)
-	err = b2.f.ImportKept(context.Background(), bundle, func() (func() error, error) {
-		return func() error { return os.ErrPermission }, nil
-	})
-	if err == nil || !strings.Contains(err.Error(), "could not be put back") {
-		t.Errorf("a failed restore must be reported: %v", err)
+	c := newRig(t)
+	sharedAccount(t, a, c)
+	if err := importWith(c.f, bundle, keptKey(t)); err != nil || c.f.KeptClientKey() != "" {
+		t.Errorf("a computer with the node's own key kept a copy: %v %q", err, c.f.KeptClientKey())
 	}
 }
 
@@ -464,10 +481,8 @@ func TestImportKeptStopsOnAnUnreadableRecord(t *testing.T) {
 	sharedAccount(t, a, b)
 	os.MkdirAll(b.f.dir(), 0o700)
 	os.Mkdir(filepath.Join(b.f.dir(), "owned-apps"), 0o700)
-	installed := false
-	err := b.f.ImportKept(context.Background(), bundle, func() (func() error, error) { installed = true; return noInstall() })
-	if err == nil || installed {
-		t.Errorf("err=%v installed=%v", err, installed)
+	if err := importWith(b.f, bundle, ""); err == nil || b.f.KeptClientKey() != "" {
+		t.Errorf("an unreadable record did not stop the import: %v", err)
 	}
 }
 
@@ -479,7 +494,7 @@ func TestImportKeptRecordsTheAddressFlyShows(t *testing.T) {
 	bundle := bundleFor(t, k, id, "198.51.100.9")
 	b := newRig(t)
 	sharedAccount(t, a, b)
-	if err := b.f.ImportKept(context.Background(), bundle, noInstall); err != nil {
+	if err := importWith(b.f, bundle, ""); err != nil {
 		t.Fatal(err)
 	}
 	if got := b.f.Kept(); got == nil || got.Host != k.Host {
@@ -605,7 +620,7 @@ func TestFailedImportRestoresEveryOverwrittenRecord(t *testing.T) {
 	b.f.writeFile("id-"+k.App, "older-id")
 	b.f.writeFile("key-"+k.App, "older-key-hash")
 	b.f.writeFile("kept-endpoint", "198.51.100.7 8443")
-	if err := b.f.ImportKept(context.Background(), bundle, noInstall); err == nil {
+	if err := importWith(b.f, bundle, ""); err == nil {
 		t.Fatal("the import was expected to fail")
 	}
 	for n, want := range map[string]string{"id-" + k.App: "older-id", "key-" + k.App: "older-key-hash", "kept-endpoint": "198.51.100.7 8443"} {
@@ -772,7 +787,7 @@ func TestReapDeletesTheKeptNodeOnlyAtItsExpiryOnTheMaker(t *testing.T) {
 	sharedAccount(t, r, other)
 	b := bundleFor(t, k, "id-"+k.App, k.Host)
 	b.Expires = r.f.Kept().Expires.Unix()
-	if err := other.f.ImportKept(ctx, b, noInstall); err != nil {
+	if err := importWith(other.f, b, ""); err != nil {
 		t.Fatal(err)
 	}
 	other.now = r.now
@@ -855,7 +870,7 @@ func TestBundleHasNoPrivateKeyAndAClientOnlyKeyCannotSetUpTheNode(t *testing.T) 
 	b2 := newRig(t)
 	sharedAccount(t, a, b2)
 	clientKey := full.ClientOnly().Encode()
-	if err := b2.f.ImportKept(context.Background(), bundleFor(t, k, "id-"+k.App, k.Host), noInstall); err != nil {
+	if err := importWith(b2.f, bundleFor(t, k, "id-"+k.App, k.Host), ""); err != nil {
 		t.Fatal(err)
 	}
 	if ep, err := b2.f.Up(context.Background(), clientKey); err != nil || ep.ID != k.App {
@@ -867,22 +882,47 @@ func TestBundleHasNoPrivateKeyAndAClientOnlyKeyCannotSetUpTheNode(t *testing.T) 
 	}
 }
 
-// Intent (captain): a record is kept until removal is verified. With no recorded login to compare, an empty
-// list proves nothing; forgetting names the app and Fly id the person was shown, and refuses any other.
-func TestRetainedRecordNeedsARecordedLoginAndForgetNamesWhatWasShown(t *testing.T) {
+// Intent (captain): forgetting names the app and Fly id the person was shown, and refuses any other.
+func TestForgetNamesWhatWasShown(t *testing.T) {
 	r := newRig(t)
 	k := r.keep()
-	os.Remove(filepath.Join(r.f.dir(), "kept-account"))
-	os.WriteFile(filepath.Join(r.fake, "apps"), nil, 0o600)
-	if _, err := r.drop(); err == nil || r.f.Kept() == nil {
-		t.Errorf("a record with no recorded login was dropped as gone: %v", err)
-	}
 	if err := r.f.ForgetKept(k.App, "some-other-id"); err == nil || r.f.Kept() == nil {
 		t.Errorf("forget accepted an id that was not shown: %v", err)
 	}
 	if err := r.f.ForgetKept("satmux-kept-sjc-aaaaaa", "id-"+k.App); err == nil || r.f.Kept() == nil {
 		t.Errorf("forget accepted an app that was not shown: %v", err)
 	}
+}
+
+// Intent (review): a forget that cannot remove every local record says so and can be run again, and a delete
+// that succeeded on Fly is never asked for twice because the local cleanup failed.
+func TestIncompleteLocalCleanupIsReportedAndRetryable(t *testing.T) {
+	r := newRig(t)
+	k := r.keep()
+	app, id := r.f.KeptID()
+	// a directory where a record file should be makes its removal fail
+	marker := filepath.Join(r.f.dir(), "kept-maker")
+	os.Remove(marker)
+	os.MkdirAll(filepath.Join(marker, "x"), 0o700)
+	err := r.f.ForgetKept(app, id)
+	if err == nil || !strings.Contains(err.Error(), "could not clear") || r.f.Kept() == nil {
+		t.Fatalf("forget reported success over a record it could not remove: %v kept=%v", err, r.f.Kept())
+	}
+	os.RemoveAll(marker)
+	if err := r.f.ForgetKept(app, id); err != nil || r.f.Kept() != nil {
+		t.Fatalf("retry: %v kept=%v", err, r.f.Kept())
+	}
+
+	r2 := newRig(t)
+	k2 := r2.keep()
+	m2 := filepath.Join(r2.f.dir(), "kept-maker")
+	os.Remove(m2)
+	os.MkdirAll(filepath.Join(m2, "x"), 0o700)
+	msg, err := r2.drop()
+	if err == nil || !strings.Contains(err.Error(), "deleted "+k2.App) || r2.count("apps destroy") != 1 || msg != "" {
+		t.Fatalf("drop over a stuck record: %q %v destroys=%d", msg, err, r2.count("apps destroy"))
+	}
+	_ = k
 }
 
 // Intent (captain): a kept app whose owned-apps entry is missing was not made by this computer, so keep
@@ -894,5 +934,114 @@ func TestKeepDoesNotAdoptAKeptAppThisComputerDoesNotListAsOwned(t *testing.T) {
 	os.Remove(filepath.Join(r.f.dir(), "owned-apps"))
 	if _, created, err := r.f.Keep(context.Background(), keptKey(t)); err == nil || created {
 		t.Errorf("adopted %s without an owned record: created=%v err=%v", k.App, created, err)
+	}
+}
+
+// Intent (captain): the expiry belongs to the computer that made the node. Importing an older bundle there
+// never moves it, and a bundle for another app under the recorded name is refused until the record is forgotten.
+func TestImportNeverMovesTheMakersExpiryOrRebindsItsRecord(t *testing.T) {
+	r := newRig(t)
+	k := r.keep()
+	_, id := r.f.KeptID()
+	old := bundleFor(t, k, id, k.Host)
+	old.Expires = r.f.Kept().Expires.Unix()
+	if _, err := r.f.ExtendKept(30 * 24 * time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	extended := r.f.Kept().Expires
+	if err := importWith(r.f, old, keptKey(t)); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.f.Kept(); !got.Maker || !got.Expires.Equal(extended) {
+		t.Errorf("import moved the maker's expiry: %+v want %v", got, extended)
+	}
+	other := bundleFor(t, k, "a-different-id", k.Host)
+	if err := importWith(r.f, other, keptKey(t)); err == nil || !strings.Contains(err.Error(), "different app") {
+		t.Errorf("a bundle for another app under the recorded name was accepted: %v", err)
+	}
+	if !r.f.Kept().Maker {
+		t.Error("the maker lost its authority")
+	}
+}
+
+// Intent (captain): the maker authority is bound to the Fly id: a different app that takes the name is not ours
+// to delete at expiry.
+func TestMakerAuthorityIsBoundToTheFlyId(t *testing.T) {
+	r := newRig(t)
+	r.keep()
+	r.now = r.now.Add(DefaultKeptTTL + time.Minute)
+	t.Setenv("FAKE_ID_SUFFIX", "-replaced")
+	if pending, err := r.f.Reap(context.Background()); err != nil || r.count("apps destroy") != 0 {
+		t.Errorf("reap deleted an app it did not make: pending=%v err=%v", pending, err)
+	}
+	os.WriteFile(filepath.Join(r.f.dir(), "id-"+r.f.Kept().App), []byte("another\n"), 0o600)
+	if r.f.Kept().Maker {
+		t.Error("a changed Fly id left the maker authority in place")
+	}
+}
+
+// Intent (captain): a keep that fails after the create still has its expiry armed on the retry, which reports
+// the node as the one it made.
+func TestRetryAfterAnInterruptedKeepKeepsTheExpiryArmed(t *testing.T) {
+	r := newRig(t)
+	t.Setenv("FAKE_FAIL", "secrets import")
+	if _, created, err := r.f.Keep(context.Background(), keptKey(t)); err == nil || !created {
+		t.Fatalf("expected a failed provision after the create: created=%v err=%v", created, err)
+	}
+	if k := r.f.Kept(); k == nil || !k.Maker || k.Expires.IsZero() {
+		t.Fatalf("after the failed keep: %+v", k)
+	}
+	t.Setenv("FAKE_FAIL", "")
+	k, created, err := r.f.Keep(context.Background(), keptKey(t))
+	if err != nil || created || !k.Maker || k.Expires.IsZero() {
+		t.Errorf("retry: %+v created=%v err=%v", k, created, err)
+	}
+	r.now = r.now.Add(DefaultKeptTTL + time.Minute)
+	if pending, err := r.f.Reap(context.Background()); err != nil || pending || r.count("apps destroy") != 1 {
+		t.Errorf("the retried node was not deleted at expiry: pending=%v err=%v destroys=%d", pending, err, r.count("apps destroy"))
+	}
+}
+
+// Intent (captain): when the app cannot be seen at its expiry, the deletion stays owed and is tried again,
+// and it happens once the app is visible again.
+func TestReaperKeepsAnExpiredNodeOwedWhileItCannotBeSeen(t *testing.T) {
+	r := newRig(t)
+	k := r.keep()
+	r.now = r.now.Add(DefaultKeptTTL + time.Minute)
+	apps := filepath.Join(r.fake, "apps")
+	saved, _ := os.ReadFile(apps)
+	os.WriteFile(apps, nil, 0o600)
+	if pending, err := r.f.Reap(context.Background()); !pending || err != nil || r.count("apps destroy") != 0 || r.f.Kept() == nil {
+		t.Fatalf("hidden app: pending=%v err=%v kept=%v", pending, err, r.f.Kept())
+	}
+	os.WriteFile(apps, saved, 0o600)
+	if pending, err := r.f.Reap(context.Background()); pending || err != nil || r.count("apps destroy") != 1 || r.f.Kept() != nil {
+		t.Errorf("visible again (%s): pending=%v err=%v destroys=%d", k.App, pending, err, r.count("apps destroy"))
+	}
+	r2 := newRig(t)
+	r2.keep()
+	r2.now = r2.now.Add(DefaultKeptTTL + keptRetryFor + time.Hour)
+	os.WriteFile(filepath.Join(r2.fake, "apps"), nil, 0o600)
+	if pending, _ := r2.f.Reap(context.Background()); pending || r2.f.Kept() == nil {
+		t.Errorf("the retry never ends or the record was dropped: pending=%v kept=%v", pending, r2.f.Kept())
+	}
+}
+
+// Intent (captain): a key without its private part can connect but never starts a relay, so neither a
+// throwaway node nor a new kept node is made with it, and nothing is created or paid for before the refusal.
+func TestAClientOnlyKeyMakesNoNodeOfEitherKind(t *testing.T) {
+	full, _ := keys.Decode(keptKey(t))
+	clientOnly := full.ClientOnly().Encode()
+	for name, run := range map[string]func(r *rig) error{
+		"keep": func(r *rig) error { _, _, err := r.f.Keep(context.Background(), clientOnly); return err },
+		"temp": func(r *rig) error { r.f.Temp = true; _, err := r.f.Up(context.Background(), clientOnly); return err },
+	} {
+		r := newRig(t)
+		if err := run(r); err == nil {
+			t.Errorf("%s: accepted a key with no private part", name)
+		}
+		if n := r.count("apps create") + r.count("deploy") + r.count("ips allocate-v4"); n != 0 {
+			t.Errorf("%s: ran %d paid calls before refusing:\n%s", name, n, strings.Join(r.calls(), "\n"))
+		}
 	}
 }

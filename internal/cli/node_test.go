@@ -102,25 +102,28 @@ func TestNodeExportImportRoundTripAndModes(t *testing.T) {
 	if code, _, errOut := run("node", "import", bundle); code != 0 {
 		t.Fatalf("import: %s", errOut)
 	}
-	keyPath := filepath.Join(home2, ".config", "satmux-flight", "psk")
-	if fi, err := os.Stat(keyPath); err != nil || fi.Mode().Perm() != 0o600 {
-		t.Errorf("installed key: %v %v", fi, err)
+	keptKeyPath := fly.KeptClientKeyFile(stateDir(home2))
+	if fi, err := os.Stat(keptKeyPath); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("installed client key: %v %v", fi, err)
 	}
-	if k, _, err := keys.LoadOrCreate(keyPath); err != nil || k.Token != b.Token || k.HasPrivate() {
-		t.Errorf("installed key must carry the bundle's token and no private key: %v", err)
+	if k, err := keys.Decode(keptFile(home2, "kept-key")); err != nil || k.Token != b.Token || k.HasPrivate() {
+		t.Errorf("the kept client key must carry the bundle's token and no private key: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(home2, ".config", "satmux-flight", "psk")); err == nil {
+		t.Error("import touched the Mac's own relay key file")
 	}
 	if got, _ := os.ReadFile(filepath.Join(stateDir(home2), "fly", "kept-app")); strings.TrimSpace(string(got)) != app {
 		t.Errorf("second Mac's kept-app = %q", got)
 	}
 
-	// a third Mac that already has its own different key is not overwritten without --force
+	// a third Mac that already has its own different key keeps it: the node's client key goes beside it
 	home3 := setup(t)
 	os.MkdirAll(filepath.Join(home3, ".config", "satmux-flight"), 0o700)
 	own, _, _ := keys.LoadOrCreate(filepath.Join(home3, ".config", "satmux-flight", "psk"))
-	if code, _, errOut := run("node", "import", bundle); code == 0 || !strings.Contains(errOut, "--force") {
-		t.Errorf("a different key was replaced: %d %s", code, errOut)
+	if code, _, errOut := run("node", "import", bundle); code != 0 {
+		t.Errorf("import on a Mac with its own key: %d %s", code, errOut)
 	}
-	if again, _, _ := keys.LoadOrCreate(filepath.Join(home3, ".config", "satmux-flight", "psk")); again.Token != own.Token {
+	if again, _, _ := keys.LoadOrCreate(filepath.Join(home3, ".config", "satmux-flight", "psk")); again.Token != own.Token || !again.HasPrivate() {
 		t.Error("the Mac's own key changed")
 	}
 
@@ -601,7 +604,7 @@ func TestNodeImportKeepsTheOwnKeyWhenItFails(t *testing.T) {
 	cfgDir := filepath.Join(home, ".config", "satmux-flight")
 	os.MkdirAll(cfgDir, 0o700)
 	own, _, _ := keys.LoadOrCreate(filepath.Join(cfgDir, "psk"))
-	if code, _, errOut := run("node", "import", "--force", bundle); code == 0 || !strings.Contains(errOut, "id differs") {
+	if code, _, errOut := run("node", "import", bundle); code == 0 || !strings.Contains(errOut, "id differs") {
 		t.Errorf("a replaced app was imported: %d %s", code, errOut)
 	}
 	if again, _, err := keys.LoadOrCreate(filepath.Join(cfgDir, "psk")); err != nil || again.Token != own.Token {
@@ -610,7 +613,7 @@ func TestNodeImportKeepsTheOwnKeyWhenItFails(t *testing.T) {
 
 	t.Setenv("FAKE_ID_SUFFIX", "")
 	os.Chmod(filepath.Join(cfgDir, "psk"), 0) // unreadable, not absent
-	if code, _, errOut := run("node", "import", "--force", bundle); code == 0 || !strings.Contains(errOut, "cannot read") {
+	if code, _, errOut := run("node", "import", bundle); code == 0 || !strings.Contains(errOut, "cannot read") {
 		t.Errorf("an unreadable key was treated as absent: %d %s", code, errOut)
 	}
 	os.Chmod(filepath.Join(cfgDir, "psk"), 0o600)
@@ -666,22 +669,29 @@ func standInRelay(t *testing.T) net.Listener {
 	return ln
 }
 
-// Intent (review): a forced import never swaps the relay key under a running client, whose restarts would then
-// read a key the node it was started for does not accept; after `off` the same import succeeds.
-func TestForcedImportRefusesWhileAClientRuns(t *testing.T) {
-	_, _ = keepNode(t)
+// Intent (review): importing a different key for the kept node never swaps it under a running client, whose
+// restarts would then read a key the node it was started for does not accept; after `off` the import succeeds.
+func TestImportOfADifferentKeyRefusesWhileAClientRuns(t *testing.T) {
+	_, app := keepNode(t)
 	bundle := filepath.Join(t.TempDir(), "b.json")
 	if code, _, errOut := run("node", "export", bundle); code != 0 {
 		t.Fatal(errOut)
 	}
+	b, _ := fly.ReadBundle(bundle)
 	home := setup(t)
+	if code, _, errOut := run("node", "import", bundle); code != 0 {
+		t.Fatal(errOut)
+	}
 	cfg, _ := testApp().load(nil)
-	own, _, err := keys.LoadOrCreate(cfg.Paths.Key)
-	if err != nil {
+	other, _ := keys.Generate()
+	pin, _ := other.Pin()
+	b.Cert, b.Token, b.Pin = other.Cert, other.Token, pin
+	rotated := filepath.Join(t.TempDir(), "rotated.json")
+	if err := fly.WriteBundle(rotated, b, false); err != nil {
 		t.Fatal(err)
 	}
 	st := stateDir(home)
-	if err := writeSession(st, &session{Pins: pinsOf(cfg), Addr: "203.0.113.5:8443", ID: "satmux-temp-lax-abcdef"}); err != nil {
+	if err := writeSession(st, &session{Pins: pinsOf(cfg), Addr: "203.0.113.5:8443", ID: app}); err != nil {
 		t.Fatal(err)
 	}
 	c := exec.Command("bash", "-c", `exec -a "$0" sleep 60`, "satmux-flight _daemon --addr 203.0.113.5:8443 --http "+httpAddr(cfg))
@@ -694,15 +704,19 @@ func TestForcedImportRefusesWhileAClientRuns(t *testing.T) {
 	if err := writePIDFile(filepath.Join(st, "client.pid"), c.Process.Pid); err != nil {
 		t.Fatal(err)
 	}
-	if code, _, errOut := run("node", "import", "--force", bundle); code == 0 || !strings.Contains(errOut, "off") {
+	before := keptFile(home, "kept-key")
+	if code, _, errOut := run("node", "import", rotated); code == 0 || !strings.Contains(errOut, "off") {
 		t.Fatalf("a running client's key was replaced: %d %s", code, errOut)
 	}
-	if again, _, _ := keys.LoadOrCreate(cfg.Paths.Key); again.Token != own.Token {
+	if keptFile(home, "kept-key") != before {
 		t.Error("the key changed under a running client")
+	}
+	if code, _, errOut := run("node", "import", bundle); code != 0 {
+		t.Errorf("importing the same key while the client runs: %d %s", code, errOut)
 	}
 	c.Process.Kill()
 	time.Sleep(300 * time.Millisecond)
-	if code, _, errOut := run("node", "import", "--force", bundle); code != 0 {
+	if code, _, errOut := run("node", "import", rotated); code != 0 {
 		t.Errorf("import after the client stopped: %d %s", code, errOut)
 	}
 }
@@ -760,29 +774,36 @@ func TestNodeExtendIsRefusedOnAComputerThatImportedTheNode(t *testing.T) {
 	}
 }
 
-// Intent (captain): a bundle shares only what a client needs. A second Mac that imports it can reuse the node but
-// cannot set it up, and importing the Mac's own bundle never downgrades its full key.
-func TestImportedClientOnlyKeyCannotKeepAndOwnBundleKeepsTheFullKey(t *testing.T) {
+// Intent (captain): a bundle shares only what a client needs. A second Mac that imports it reuses the node but
+// cannot set it up, its own full key stays for throwaway nodes, and the maker importing its own bundle keeps
+// its key and stores no copy.
+func TestImportedClientKeyReusesButCannotKeepAndOwnBundleStoresNoCopy(t *testing.T) {
 	home1, _ := keepNode(t)
 	bundle := filepath.Join(t.TempDir(), "b.json")
 	if code, _, errOut := run("node", "export", bundle); code != 0 {
 		t.Fatal(errOut)
 	}
-	keyPath := filepath.Join(home1, ".config", "satmux-flight", "psk")
-	full, _, _ := keys.LoadOrCreate(keyPath)
-	if code, _, errOut := run("node", "import", bundle, "--force"); code != 0 {
+	if code, _, errOut := run("node", "import", bundle); code != 0 {
 		t.Fatalf("import of its own bundle: %s", errOut)
 	}
-	if after, _, _ := keys.LoadOrCreate(keyPath); !after.HasPrivate() || after.Token != full.Token {
-		t.Error("importing its own bundle replaced the full key")
+	if keptFile(home1, "kept-key") != "" {
+		t.Error("the maker stored a client copy of its own key")
 	}
 
-	setup(t)
+	home2 := setup(t)
 	if code, _, errOut := run("node", "import", bundle); code != 0 {
 		t.Fatal(errOut)
 	}
-	if code, _, errOut := run("node", "keep"); code == 0 || !strings.Contains(errOut, "client") {
-		t.Errorf("node keep with a client-only key: %d %s", code, errOut)
+	if code, _, errOut := run("node", "keep"); code == 0 || !strings.Contains(errOut, "different relay key") {
+		t.Errorf("node keep on a Mac that only has the client key: %d %s", code, errOut)
+	}
+	if strings.Contains(fakeApps(t), "satmux-kept-lhr-") && strings.Count(fakeApps(t), "satmux-kept") != 1 {
+		t.Error("a second kept app was made")
+	}
+	// The Mac's own key is still a full key, so a throwaway node can still be set up with it.
+	own, _, err := keys.LoadOrCreate(filepath.Join(home2, ".config", "satmux-flight", "psk"))
+	if err != nil || !own.HasPrivate() {
+		t.Errorf("the importing Mac's own key is not a full key: %v", err)
 	}
 }
 
@@ -817,5 +838,34 @@ func TestKeptNodeOfALoginThatCannotSeeItIsRetainedByDrop(t *testing.T) {
 	}
 	if keptFile(home, "kept-app") != app {
 		t.Error("the record was dropped although removal was not verified")
+	}
+}
+
+// Intent (review): an expired kept node is not asked on its port, which would wake a machine that is due to be
+// deleted, and the advice fits the computer: extend on the maker, a fresh bundle on an importer.
+func TestDoctorDoesNotProbeAnExpiredKeptNode(t *testing.T) {
+	home, app := keepNode(t)
+	probes := 0
+	old := probeKept
+	probeKept = func(ctx context.Context, k fly.KeptInfo, d time.Duration) error { probes++; return nil }
+	defer func() { probeKept = old }()
+	os.WriteFile(filepath.Join(stateDir(home), "fly", "kept-expires"), []byte("1\n"), 0o600)
+	cfg, _ := testApp().load(nil)
+	be, _ := testApp().buildBackend(cfg)
+	f := be.(*fly.Fly)
+	var got []doctor.Result
+	add := func(l doctor.Level, name, detail, fix string, _ ...string) {
+		got = append(got, doctor.Result{Level: l, Name: name, Detail: detail, Fix: fix})
+	}
+	_, st, err := f.Overview(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	testApp().checkKept(t.Context(), f, st, add, add)
+	if probes != 0 {
+		t.Errorf("doctor asked an expired node's port %d times", probes)
+	}
+	if len(got) != 1 || got[0].Level != doctor.Warn || !strings.Contains(got[0].Detail, app) || !strings.Contains(got[0].Detail, "EXPIRED") || got[0].Fix != "satmux-flight node extend" {
+		t.Errorf("results: %+v", got)
 	}
 }

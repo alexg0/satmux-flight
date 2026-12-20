@@ -133,7 +133,11 @@ func printKept(a *App, f *fly.Fly, ctx context.Context, k fly.KeptState) bool {
 		}
 		fmt.Fprintf(a.Out, "kept node:\n%s  %s\n", k.Recorded.App, state)
 		if k.OnFly {
-			fmt.Fprintf(a.Out, "  %s port %d, machine %s; %s; expires %s; `satmux-flight node drop` deletes it now\n", k.Recorded.Host, k.Recorded.Port, f.KeptMachine(ctx, k.Recorded.App), fly.KeptIdleCost, expiryText(k.Recorded.Expires))
+			end := "expires " + expiryText(k.Recorded.Expires)
+			if k.Recorded.Expired(time.Now()) {
+				end = "EXPIRED at " + expiryText(k.Recorded.Expires) + " and no longer used"
+			}
+			fmt.Fprintf(a.Out, "  %s port %d, machine %s; %s; %s; `satmux-flight node drop` deletes it now\n", k.Recorded.Host, k.Recorded.Port, f.KeptMachine(ctx, k.Recorded.App), fly.KeptIdleCost, end)
 		}
 	}
 	for _, o := range k.Others {

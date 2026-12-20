@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/alexg0/satmux-flight/internal/backend"
+	"github.com/alexg0/satmux-flight/internal/keys"
 	"github.com/alexg0/satmux-flight/internal/netinfo"
 )
 
@@ -229,7 +230,12 @@ func (f *Fly) owned(app string) bool {
 
 // disown removes app from the journal once it is deleted, so a name never stays "ours" after the resource it
 // named is gone.
-func (f *Fly) disown(app string) {
+func (f *Fly) disown(app string) { _ = f.disownErr(app) }
+
+func (f *Fly) disownErr(app string) error {
+	if !f.owned(app) {
+		return nil
+	}
 	var keep []string
 	for _, l := range strings.Split(f.readFile("owned-apps"), "\n") {
 		if l = strings.TrimSpace(l); l != "" && l != app {
@@ -240,7 +246,7 @@ func (f *Fly) disown(app string) {
 	if data != "" {
 		data += "\n"
 	}
-	_ = os.WriteFile(filepath.Join(f.dir(), "owned-apps"), []byte(data), 0o600)
+	return os.WriteFile(filepath.Join(f.dir(), "owned-apps"), []byte(data), 0o600)
 }
 
 func (f *Fly) addOwned(app string) error {
@@ -710,6 +716,13 @@ func (f *Fly) up(ctx context.Context, key string, created *bool) (backend.Endpoi
 			return ep, err
 		}
 	}
+	if kk, derr := keys.Decode(key); derr == nil && !kk.HasPrivate() {
+		// A throwaway node's relay needs the private key; refuse before anything is created or paid for.
+		e := backend.Errf(backend.ExitUsage, "delete the relay key file to make a new one, or restore the key it was made with",
+			"this computer's relay key has no private part, so a relay cannot start with it; nothing was changed")
+		e.Untouched = true
+		return backend.Endpoint{}, e
+	}
 	if open, appeared := f.reconcile(rows); open != "" {
 		return backend.Endpoint{}, unverified(open, appeared)
 	}
@@ -991,16 +1004,28 @@ func (f *Fly) reapKept(ctx context.Context) (pending bool, err error) {
 		return true, err
 	}
 	if f.idUnreadable(rows, k.App) || !f.sameApp(rows, k.App) {
-		f.logf("the kept node %s expired but Fly does not show the app this tool made; it was not deleted", k.App)
+		// A list that does not show the app is not proof it is gone: this login or token may be unable to see
+		// it, and a hidden app still bills. The deletion stays owed and is tried again for a day after the
+		// expiry; after that the record stays for `node drop --forget` and the person is told.
+		if f.now().Before(k.Expires.Add(keptRetryFor)) {
+			return true, nil
+		}
+		f.logf("the kept node %s expired but Fly did not show the app this tool made for a day; it was not deleted and its record was kept (`satmux-flight node drop` or `node drop --forget`)", k.App)
 		return false, nil
 	}
 	if r := f.run(ctx, quick, "", "apps", "destroy", k.App, "--yes"); r.err != nil {
 		return true, f.fail("fly apps destroy", r)
 	}
-	f.forgetKept(k.App)
+	if err := f.forgetKept(k.App); err != nil {
+		f.logf("the kept node %s was deleted at its expiry, but this computer could not clear its record: %v (`satmux-flight node drop --forget` clears it)", k.App, err)
+		return false, nil
+	}
 	f.logf("the kept node %s reached its expiry and was deleted", k.App)
 	return false, nil
 }
+
+// keptRetryFor is how long past its expiry the reaper keeps looking for a kept app it cannot see.
+const keptRetryFor = 24 * time.Hour
 
 func (f *Fly) reapTemp(ctx context.Context) (pending bool, err error) {
 	at, app, ok := f.pending()

@@ -221,9 +221,15 @@ func (n *NodeExportCmd) Run(a *App) error {
 		return usageErr("%v", err)
 	}
 	k := &snap
-	key, _, err := keys.LoadOrCreate(cfg.Paths.Key)
+	own, _, err := keys.LoadOrCreate(cfg.Paths.Key)
 	if err != nil {
 		return fmt.Errorf("key file %s: %w", cfg.Paths.Key, err)
+	}
+	key := own
+	if kc := f.KeptClientKey(); kc != "" {
+		if key, err = keys.Decode(kc); err != nil {
+			return fmt.Errorf("the kept node's client key is damaged: %w", err)
+		}
 	}
 	if !f.KeyMatches(k.App, key.Encode()) {
 		return usageErr("this Mac's relay key is not the one %s was set up with, so its bundle would not connect", k.App)
@@ -253,11 +259,11 @@ func (n *NodeExportCmd) Run(a *App) error {
 
 // NodeImportCmd shares a kept node.
 type NodeImportCmd struct {
-	Path  string `arg:"" help:"A bundle written by node export."`
-	Force bool   `help:"Replace this Mac's relay key when it differs; a node made with the old key becomes a leftover."`
+	Path string `arg:"" help:"A bundle written by node export."`
 }
 
-// Run installs the bundle's key as this Mac's key and records the kept node.
+// Run records the kept node and keeps the bundle's client key beside it. This Mac's own relay key is never
+// replaced, so a throwaway node still starts with a full key.
 func (n *NodeImportCmd) Run(a *App) error {
 	cfg, f, err := a.flyFor(map[string]string{"backend": "fly"})
 	if err != nil {
@@ -281,50 +287,28 @@ func (n *NodeImportCmd) Run(a *App) error {
 		return err
 	}
 	defer unlock()
-	// install runs under the kept node's lock once Fly has confirmed the app and its id. A key file that cannot
-	// be read is never taken for an absent one.
-	install := func() (func() error, error) {
-		old, rerr := os.ReadFile(cfg.Paths.Key)
-		if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-			return nil, fmt.Errorf("cannot read this Mac's relay key %s, so it was not replaced: %w", cfg.Paths.Key, rerr)
-		}
-		had := rerr == nil
-		if had {
-			if cur, derr := keys.Decode(strings.TrimSpace(string(old))); derr == nil && cur.Identity() == key.Identity() {
-				// The same relay identity, possibly the whole key: it already connects, and a client-only
-				// copy must never replace it.
-				return func() error { return nil }, nil
-			}
-			if !n.Force {
-				return nil, usageErr("this Mac already has a different relay key at %s; add --force to replace it (a node made with it becomes a leftover)", cfg.Paths.Key)
-			}
-			// A running client rereads the key file whenever its supervisor restarts it, so changing the key
-			// under it would stop it connecting to the address it was started for.
+	// A running client rereads the kept node's key whenever its supervisor restarts it, so a different one is
+	// not put under it. A key file that cannot be read is never taken for an absent one.
+	own, rerr := os.ReadFile(cfg.Paths.Key)
+	if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+		return fmt.Errorf("cannot read this Mac's relay key %s, so nothing was imported: %w", cfg.Paths.Key, rerr)
+	}
+	if held := f.KeptClientKey(); held != "" {
+		if cur, derr := keys.Decode(held); derr != nil || cur.Identity() != key.Identity() {
 			sess, serr := readSessionStrict(cfg.Paths.State)
 			if serr != nil {
-				return nil, usageErr("the session record cannot be read, so it is not known whether a client is running; the key was not replaced: %v", serr)
+				return usageErr("the session record cannot be read, so it is not known whether a client is running; nothing was imported: %v", serr)
 			}
 			if sess != nil && daemonPIDAt(cfg, "127.0.0.1:"+sess.Pins["http_port"]) != 0 {
-				return nil, usageErr("a client is running with this Mac's current relay key; run `satmux-flight off` before replacing the key")
+				return usageErr("a client is running with the kept node's current key; run `satmux-flight off` before importing a different one")
 			}
 		}
-		if err := os.MkdirAll(filepath.Dir(cfg.Paths.Key), 0o700); err != nil {
-			return nil, err
-		}
-		if err := writeFileAtomic(cfg.Paths.Key, []byte(key.Encode()+"\n")); err != nil {
-			return nil, fmt.Errorf("could not install the key: %w", err)
-		}
-		return func() error {
-			if had {
-				return writeFileAtomic(cfg.Paths.Key, old)
-			}
-			return os.Remove(cfg.Paths.Key)
-		}, nil
 	}
-	if err := f.ImportKept(ctx, b, install); err != nil {
+	addr, err := f.ImportKept(ctx, b, strings.TrimSpace(string(own)))
+	if err != nil {
 		return err
 	}
-	a.say(cfg, "imported the kept node %s at %s; `satmux-flight up` now uses it.", b.App, relayAddr(b.Address, b.Port))
+	a.say(cfg, "imported the kept node %s at %s (expires %s); `satmux-flight up` now uses it.", b.App, relayAddr(addr, b.Port), expiryText(time.Unix(b.Expires, 0)))
 	return nil
 }
 

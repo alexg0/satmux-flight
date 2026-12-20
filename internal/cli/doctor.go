@@ -458,11 +458,16 @@ func (a *App) checkKept(ctx context.Context, f *fly.Fly, st fly.KeptState, add, 
 		addRaw(doctor.Warn, "kept node", k.App+" is recorded here but not in this login's list; a different login can hide an app that still bills", "satmux-flight node drop --forget")
 		return
 	}
-	level, left, fix := doctor.OK, "expires "+expiryText(k.Expires), ""
 	if k.Expired(time.Now()) {
-		level, left, fix = doctor.Warn, "EXPIRED at "+expiryText(k.Expires)+"; it is no longer used", "satmux-flight node extend"
+		// An expired node is not used, and asking its port would wake a machine that is about to be deleted.
+		fix := "satmux-flight node import <fresh bundle>"
+		if k.Maker {
+			fix = "satmux-flight node extend"
+		}
+		addRaw(doctor.Warn, "kept node", fmt.Sprintf("%s EXPIRED at %s and is no longer used; its machine is %s; %s", k.App, expiryText(k.Expires), f.KeptMachine(ctx, k.App), fly.KeptIdleCost), fix)
+		return
 	}
-	addRaw(level, "kept node", fmt.Sprintf("%s %s port %d, machine %s; %s; %s", k.App, k.Host, k.Port, f.KeptMachine(ctx, k.App), fly.KeptIdleCost, left), fix)
+	addRaw(doctor.OK, "kept node", fmt.Sprintf("%s %s port %d, machine %s; %s; expires %s", k.App, k.Host, k.Port, f.KeptMachine(ctx, k.App), fly.KeptIdleCost, expiryText(k.Expires)), "")
 	pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if err := probeKept(pctx, *k, 25*time.Second); err != nil {
