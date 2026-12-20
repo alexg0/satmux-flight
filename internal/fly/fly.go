@@ -1185,7 +1185,11 @@ func (f *Fly) createApp(ctx context.Context, existing []string, prefix, region, 
 	if err := f.writeFile(pointer, app); err != nil {
 		return "", err
 	}
-	_ = os.Remove(filepath.Join(f.dir(), proposal))
+	if prefix != "satmux-kept" {
+		// A kept proposal stays open until Keep has armed the maker's deletion for this id: a stop between the
+		// two would otherwise leave a matching app that no retry could ever grant that authority.
+		_ = os.Remove(filepath.Join(f.dir(), proposal))
+	}
 	return app, nil
 }
 

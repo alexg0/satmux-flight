@@ -8,7 +8,6 @@ import (
 	"github.com/alexg0/satmux-flight/internal/duration"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -98,7 +97,7 @@ func (n *NodeKeepCmd) Run(a *App) error {
 	if created {
 		verb = "created"
 	}
-	a.say(cfg, "kept node %s %s at %s: %s. It is deleted at %s unless you run `satmux-flight node extend`; `satmux-flight node drop` deletes it now.",
+	a.say(cfg, "kept node %s %s at %s: %s. Its relay stops serving by itself at %s unless you run `satmux-flight node extend`; the app and its address then stay, and bill, until this computer deletes them (it must be on and running satmux-flight then) or you run `satmux-flight node drop`.",
 		k.App, verb, relayAddr(k.Host, k.Port), fly.KeptIdleCost, expiryText(k.Expires))
 	return nil
 }
@@ -298,15 +297,20 @@ func (n *NodeImportCmd) Run(a *App) error {
 	if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
 		return fmt.Errorf("cannot read this Mac's relay key %s, so nothing was imported: %w", cfg.Paths.Key, rerr)
 	}
+	// The credential an active kept session connects with is the client key kept for the node, or this Mac's
+	// own key when none is kept. A different one is not put under a running client; a throwaway session
+	// elsewhere is not affected.
+	current := strings.TrimSpace(string(own))
 	if held := f.KeptClientKey(); held != "" {
-		if cur, derr := keys.Decode(held); derr != nil || cur.Identity() != key.Identity() {
-			sess, serr := readSessionStrict(cfg.Paths.State)
-			if serr != nil {
-				return usageErr("the session record cannot be read, so it is not known whether a client is running; nothing was imported: %v", serr)
-			}
-			if sess != nil && daemonPIDAt(cfg, "127.0.0.1:"+sess.Pins["http_port"]) != 0 {
-				return usageErr("a client is running with the kept node's current key; run `satmux-flight off` before importing a different one")
-			}
+		current = held
+	}
+	if cur, derr := keys.Decode(current); derr != nil || cur.Identity() != key.Identity() {
+		sess, serr := readSessionStrict(cfg.Paths.State)
+		if serr != nil {
+			return usageErr("the session record cannot be read, so it is not known whether a client is running; nothing was imported: %v", serr)
+		}
+		if keptFlySession(sess) && daemonPIDAt(cfg, "127.0.0.1:"+sess.Pins["http_port"]) != 0 {
+			return usageErr("a client is running with the kept node's current key; run `satmux-flight off` before importing a different one")
 		}
 	}
 	addr, err := f.ImportKept(ctx, b, strings.TrimSpace(string(own)))
@@ -315,25 +319,4 @@ func (n *NodeImportCmd) Run(a *App) error {
 	}
 	a.say(cfg, "imported the kept node %s at %s (expires %s); `satmux-flight up` now uses it.", b.App, relayAddr(addr, b.Port), expiryText(time.Unix(b.Expires, 0)))
 	return nil
-}
-
-// writeFileAtomic replaces path with data (mode 0600) in one rename, so the key file is never half-written.
-func writeFileAtomic(path string, data []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".key-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), path)
 }

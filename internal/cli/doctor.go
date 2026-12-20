@@ -110,7 +110,7 @@ func (d *DoctorCmd) Run(a *App) error {
 	a.checkProxies(cfg, cs, add)
 	checkTailscale(add)
 	if d.Fetch {
-		checkFetch(ctx, cfg, cs, d.Offline, add, addRaw)
+		checkFetch(ctx, cfg, cs, d.Offline, keptSessionExpired(cfg, be), add, addRaw)
 	}
 
 	if d.Fix && d.Offline {
@@ -233,11 +233,25 @@ func shortErr(err error) string {
 	return err.Error()
 }
 
+// keptSessionExpired is true when the active session runs on the recorded kept node and that node is past its
+// expiry. Nothing then dials its address: a connection would wake a machine that is no longer used.
+func keptSessionExpired(cfg *config.Config, be backend.Backend) bool {
+	f, ok := be.(*fly.Fly)
+	if !ok {
+		return false
+	}
+	sess := readSession(cfg.Paths.State)
+	k := f.Kept()
+	return keptFlySession(sess) && k != nil && sess.ID == k.App && k.Expired(time.Now())
+}
+
 // checkFetch fetches a page through the relay only where the client is confirmed as this session's.
-func checkFetch(ctx context.Context, cfg *config.Config, cs clientState, offline bool, add, addRaw adder) {
+func checkFetch(ctx context.Context, cfg *config.Config, cs clientState, offline, expiredKept bool, add, addRaw adder) {
 	switch {
 	case offline:
 		add(doctor.Skip, "test fetch", "skipped (--offline)", "")
+	case expiredKept:
+		add(doctor.Skip, "test fetch", "skipped: the kept node this session uses has expired, and a request would wake its machine", "")
 	case cs == clientUnverified:
 		add(doctor.Skip, "test fetch", "skipped: "+unverifiedNote, "install lsof")
 	case cs != clientUp:
@@ -326,7 +340,7 @@ func (a *App) checkNode(cfg *config.Config, be backend.Backend, berr, login erro
 	// Dialing the relay port wakes a stopped Fly machine, so it runs only when asked for (--fetch) and only
 	// for the session whose client is running against that very address; a failed attempt leaves an address
 	// behind that nothing uses.
-	if sess := readSession(cfg.Paths.State); probe && sess != nil && sess.Addr != "" && daemonPID(cfg) != 0 &&
+	if sess := readSession(cfg.Paths.State); probe && !keptSessionExpired(cfg, be) && sess != nil && sess.Addr != "" && daemonPID(cfg) != 0 &&
 		strings.HasPrefix(strings.TrimSpace(readFile(stPath(cfg, "client.endpoint"))), sess.Addr+"|") {
 		c, err := net.DialTimeout("tcp", sess.Addr, 6*time.Second)
 		if err != nil {

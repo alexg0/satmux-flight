@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -324,6 +325,36 @@ func TestUpTempCommandMakesAThrowawayNodeNotTheKeptOne(t *testing.T) {
 	}
 }
 
+// Intent (captain, reviewer finding): on a Mac that imported the node and has a different own key, the real
+// `up` compares a running kept client against the client key it was started with, so renewing it is not
+// mistaken for a changed key.
+func TestUpRenewsAKeptClientStartedWithTheImportedClientKey(t *testing.T) {
+	_, app := keepNode(t)
+	bundle := filepath.Join(t.TempDir(), "b.json")
+	if code, _, errOut := run("node", "export", bundle); code != 0 {
+		t.Fatal(errOut)
+	}
+	b, _ := fly.ReadBundle(bundle)
+	home2 := setup(t)
+	if code, _, errOut := run("node", "import", bundle); code != 0 {
+		t.Fatal(errOut)
+	}
+	client, err := keys.Decode(keptFile(home2, "kept-key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	own, _, _ := keys.LoadOrCreate(filepath.Join(home2, ".config", "satmux-flight", "psk"))
+	if own.Fingerprint() == client.Fingerprint() || b.App != app {
+		t.Fatal("the importing Mac must have a different own key")
+	}
+	runningKeptClientWith(t, home2, app, client)
+	t.Setenv("FAKE_APPS_FAIL", "1") // ends the renewal as soon as it has passed the comparison under test
+	_, _, errOut := run("up", "--no-route")
+	if strings.Contains(errOut, "other settings") {
+		t.Errorf("the kept client was taken for a changed one:\n%s", errOut)
+	}
+}
+
 // Intent (captain): a client running against the kept node refuses `up --temp` before any Fly call.
 func TestUpTempCommandRefusedWhileTheKeptNodeIsInUse(t *testing.T) {
 	home, app := keepNode(t)
@@ -417,6 +448,14 @@ func TestNodeDropDeletesNothingWhenTheConfirmedTargetChanges(t *testing.T) {
 func runningKeptClient(t *testing.T, home, app string) (endpointFile string) {
 	t.Helper()
 	cfg, _ := testApp().load(nil)
+	key, _, _ := keys.LoadOrCreate(cfg.Paths.Key)
+	return runningKeptClientWith(t, home, app, key)
+}
+
+// runningKeptClientWith is runningKeptClient for a client started with the given connecting key.
+func runningKeptClientWith(t *testing.T, home, app string, key *keys.Key) (endpointFile string) {
+	t.Helper()
+	cfg, _ := testApp().load(nil)
 	st := stateDir(home)
 	addr := strings.TrimSpace(strings.Join(strings.Fields(readTestFile(t, filepath.Join(st, "fly", "kept-endpoint"))), ":"))
 	if err := writeSession(st, &session{Pins: pinsOf(cfg), Addr: addr, ID: app}); err != nil {
@@ -432,7 +471,6 @@ func runningKeptClient(t *testing.T, home, app string) (endpointFile string) {
 	if err := writePIDFile(filepath.Join(st, "client.pid"), c.Process.Pid); err != nil {
 		t.Fatal(err)
 	}
-	key, _, _ := keys.LoadOrCreate(cfg.Paths.Key)
 	ident := strings.Join([]string{addr, key.Fingerprint(), httpAddr(cfg), socksAddr(cfg), cfg.Get("carriers"), ""}, "|")
 	endpointFile = filepath.Join(st, "client.endpoint")
 	os.WriteFile(endpointFile, []byte(ident+"\n"), 0o600)
@@ -721,6 +759,45 @@ func TestImportOfADifferentKeyRefusesWhileAClientRuns(t *testing.T) {
 	}
 }
 
+// Intent (reviewer finding): the maker, whose client runs on its own full key, is refused a bundle of a
+// different identity while that client runs, though no client key was ever kept beside it.
+func TestMakerWithARunningClientRefusesADifferentIdentity(t *testing.T) {
+	home, app := keepNode(t)
+	bundle := filepath.Join(t.TempDir(), "b.json")
+	if code, _, errOut := run("node", "export", bundle); code != 0 {
+		t.Fatal(errOut)
+	}
+	b, _ := fly.ReadBundle(bundle)
+	other, _ := keys.Generate()
+	pin, _ := other.Pin()
+	b.Cert, b.Token, b.Pin = other.Cert, other.Token, pin
+	rotated := filepath.Join(t.TempDir(), "rotated.json")
+	if err := fly.WriteBundle(rotated, b, false); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _ := testApp().load(nil)
+	st := stateDir(home)
+	if err := writeSession(st, &session{Pins: pinsOf(cfg), Addr: "203.0.113.5:8443", ID: app}); err != nil {
+		t.Fatal(err)
+	}
+	c := exec.Command("bash", "-c", `exec -a "$0" sleep 60`, "satmux-flight _daemon --addr 203.0.113.5:8443 --http "+httpAddr(cfg))
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go c.Wait()
+	t.Cleanup(func() { c.Process.Kill() })
+	time.Sleep(300 * time.Millisecond)
+	if err := writePIDFile(filepath.Join(st, "client.pid"), c.Process.Pid); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errOut := run("node", "import", rotated); code == 0 || !strings.Contains(errOut, "off") {
+		t.Fatalf("the maker's running client was given a different identity: %d %s", code, errOut)
+	}
+	if keptFile(home, "kept-key") != "" {
+		t.Error("a client key was written under the running client")
+	}
+}
+
 func keptFile(home, name string) string {
 	b, _ := os.ReadFile(filepath.Join(stateDir(home), "fly", name))
 	return strings.TrimSpace(string(b))
@@ -870,6 +947,53 @@ func TestDoctorDoesNotProbeAnExpiredKeptNode(t *testing.T) {
 	}
 }
 
+// Intent (reviewer finding, captain's expiry): `doctor --fetch` never connects to the relay of an expired
+// kept session, by its port check or by its fetch, because that would wake a machine no longer used.
+func TestDoctorFetchLeavesAnExpiredKeptSessionAlone(t *testing.T) {
+	home, app := keepNode(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var dials atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			dials.Add(1)
+			c.Close()
+		}
+	}()
+	os.WriteFile(filepath.Join(stateDir(home), "fly", "kept-expires"), []byte("1\n"), 0o600)
+	cfg, _ := testApp().load(nil)
+	st := stateDir(home)
+	addr := ln.Addr().String()
+	if err := writeSession(st, &session{Pins: pinsOf(cfg), Addr: addr, ID: app}); err != nil {
+		t.Fatal(err)
+	}
+	c := exec.Command("bash", "-c", `exec -a "$0" sleep 60`, "satmux-flight _daemon --addr "+addr+" --http "+httpAddr(cfg))
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go c.Wait()
+	t.Cleanup(func() { c.Process.Kill() })
+	time.Sleep(300 * time.Millisecond)
+	if err := writePIDFile(filepath.Join(st, "client.pid"), c.Process.Pid); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(st, "client.endpoint"), []byte(addr+"|x\n"), 0o600)
+	_, out, errOut := run("doctor", "--fetch")
+	if n := dials.Load(); n != 0 {
+		t.Errorf("doctor --fetch connected to an expired kept node %d times\n%s%s", n, out, errOut)
+	}
+	if !strings.Contains(out+errOut, "EXPIRED") {
+		t.Errorf("doctor did not say the node expired:\n%s%s", out, errOut)
+	}
+}
+
 // Intent (captain): the node expires itself. A relay whose deadline has passed does not serve and exits
 // cleanly, and one with a deadline ahead serves until it and then exits cleanly.
 func TestRelayStopsServingAtItsDeadline(t *testing.T) {
@@ -884,11 +1008,45 @@ func TestRelayStopsServingAtItsDeadline(t *testing.T) {
 	if code, _, errOut := run("relay", "--listen", "127.0.0.1:0"); code != 0 || time.Since(start) > 5*time.Second {
 		t.Errorf("an expired relay: exit %d after %v\n%s", code, time.Since(start), errOut)
 	}
-	t.Setenv("SATMUX_FLIGHT_EXPIRES", strconv.FormatInt(time.Now().Add(2*time.Second).Unix()+1, 10))
-	start = time.Now()
-	code, _, errOut := run("relay", "--listen", "127.0.0.1:0")
-	if took := time.Since(start); code != 0 || took < time.Second || took > 15*time.Second {
-		t.Errorf("a relay with a deadline ahead: exit %d after %v\n%s", code, took, errOut)
+	// A relay with a deadline ahead listens until it and not after: the port is dialed before and after.
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := probe.Addr().String()
+	probe.Close()
+	deadline := time.Now().Add(8 * time.Second)
+	t.Setenv("SATMUX_FLIGHT_EXPIRES", strconv.FormatInt(deadline.Unix()+1, 10))
+	type result struct {
+		code int
+		err  string
+	}
+	done := make(chan result, 1)
+	go func() {
+		code, _, errOut := run("relay", "--listen", addr)
+		done <- result{code, errOut}
+	}()
+	served := false
+	for end := time.Now().Add(6 * time.Second); time.Now().Before(end) && !served; time.Sleep(50 * time.Millisecond) {
+		if c, err := net.DialTimeout("tcp", addr, 200*time.Millisecond); err == nil {
+			c.Close()
+			served = true
+		}
+	}
+	if !served {
+		t.Error("the relay did not listen before its deadline")
+	}
+	select {
+	case r := <-done:
+		if r.code != 0 || time.Now().Before(deadline) {
+			t.Errorf("relay ended with %d at %v, deadline %v\n%s", r.code, time.Now(), deadline, r.err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("the relay kept serving past its deadline")
+	}
+	if c, err := net.DialTimeout("tcp", addr, 300*time.Millisecond); err == nil {
+		c.Close()
+		t.Error("the port still answers after the deadline")
 	}
 	t.Setenv("SATMUX_FLIGHT_EXPIRES", "soon")
 	if code, _, _ := run("relay", "--listen", "127.0.0.1:0"); code == 0 {

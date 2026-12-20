@@ -930,6 +930,45 @@ func TestIncompleteLocalCleanupIsReportedAndRetryable(t *testing.T) {
 	_ = k
 }
 
+// Intent (reviewer finding): forget never removes the pointer while the Fly id is still recorded, so the same
+// command can finish.
+func TestForgetKeepsThePointerWhileTheIdCannotBeRemoved(t *testing.T) {
+	r := newRig(t)
+	r.keep()
+	app, id := r.f.KeptID()
+	idf := filepath.Join(r.f.dir(), "id-"+app)
+	os.Remove(idf)
+	os.MkdirAll(filepath.Join(idf, "x"), 0o700)
+	if err := r.f.ForgetKept(app, id); err == nil {
+		t.Fatal("forget reported success over an id it could not remove")
+	}
+	if a := r.f.readFile("kept-app"); a != app {
+		t.Errorf("the pointer was removed (%q) while the id record stayed", a)
+	}
+}
+
+// Intent (reviewer finding): an interrupted create stays open until the maker's deletion is armed for the id,
+// so a retry grants that authority instead of provisioning an app nothing will delete.
+func TestInterruptedCreateKeepsItsProposalUntilTheMakerIsArmed(t *testing.T) {
+	r := newRig(t)
+	maker := filepath.Join(r.f.dir(), "kept-maker")
+	os.MkdirAll(filepath.Join(maker, "x"), 0o700)
+	if _, _, err := r.f.Keep(context.Background(), keptKey(t)); err == nil {
+		t.Fatal("keep succeeded though the maker record could not be written")
+	}
+	if p, _ := r.f.stamped(keptProposal); p == "" {
+		t.Fatal("the proposal was cleared before the maker record was written")
+	}
+	os.RemoveAll(maker)
+	k, _, err := r.f.Keep(context.Background(), keptKey(t))
+	if err != nil || !k.Maker || k.Expires.IsZero() {
+		t.Fatalf("retry: %+v %v", k, err)
+	}
+	if n := r.count("apps create"); n != 1 {
+		t.Errorf("created %d apps", n)
+	}
+}
+
 // Intent (captain): a kept app whose owned-apps entry is missing was not made by this computer, so keep
 // refuses it rather than adopting it.
 func TestKeepDoesNotAdoptAKeptAppThisComputerDoesNotListAsOwned(t *testing.T) {
@@ -1073,13 +1112,65 @@ func TestTheNodeIsToldItsDeadlineAndExtendMovesIt(t *testing.T) {
 	}
 	before := r.f.Kept().Expires
 	t.Setenv("FAKE_FAIL", "secrets import")
-	if _, err := r.f.ExtendKept(context.Background(), 96*time.Hour); err == nil || !r.f.Kept().Expires.Equal(before) {
-		t.Errorf("an extension Fly was not told of changed the record: %v %v", err, r.f.Kept().Expires)
+	if _, err := r.f.ExtendKept(context.Background(), 96*time.Hour); err == nil || r.f.Kept().Expires.Before(before) {
+		t.Errorf("an extension Fly was not told of moved the deletion earlier: %v %v", err, r.f.Kept().Expires)
 	}
 	t.Setenv("FAKE_FAIL", "")
+	if _, err := r.f.ExtendKept(context.Background(), 96*time.Hour); err != nil {
+		t.Fatal(err)
+	}
 	os.WriteFile(filepath.Join(r.fake, "apps"), nil, 0o600)
-	if _, err := r.f.ExtendKept(context.Background(), 96*time.Hour); err == nil || !r.f.Kept().Expires.Equal(before) {
+	before = r.f.Kept().Expires
+	if _, err := r.f.ExtendKept(context.Background(), 200*time.Hour); err == nil || !r.f.Kept().Expires.Equal(before) {
 		t.Errorf("an extension of an app that cannot be seen changed the record: %v", err)
+	}
+}
+
+// Intent (reviewer finding, captain's approved expiry): this computer never deletes at a deadline earlier than
+// one the node may hold. A shortened deadline Fly did not accept, or an extension Fly accepted that this
+// computer could not record, both leave the later deadline in force, and a retry settles it.
+func TestAnUnsettledDeadlineNeverLetsTheReaperDeleteEarly(t *testing.T) {
+	ctx := context.Background()
+	r := newRig(t)
+	k := r.keep()
+	old := k.Expires
+	// Shorter deadline that Fly refuses.
+	r.f.KeptFor = time.Hour
+	t.Setenv("FAKE_FAIL", "secrets import")
+	if _, _, err := r.f.Keep(ctx, keptKey(t)); err == nil {
+		t.Fatal("keep reported success though the node was not told")
+	}
+	t.Setenv("FAKE_FAIL", "")
+	if got := r.f.Kept().Expires; !got.Equal(old) {
+		t.Errorf("a refused shorter deadline moved the deletion to %v, want it left at %v", got, old)
+	}
+	// The retry tells the node and settles the shorter deadline.
+	k2, _, err := r.f.Keep(ctx, keptKey(t))
+	if err != nil || !k2.Expires.Before(old) || !strings.Contains(r.secrets(k.App), fmt.Sprintf("SATMUX_FLIGHT_EXPIRES=%d", k2.Expires.Unix())) {
+		t.Fatalf("retry: %v %v\n%s", k2.Expires, err, r.secrets(k.App))
+	}
+	if _, err := os.Stat(filepath.Join(r.f.dir(), "kept-next")); err == nil {
+		t.Error("the unsettled marker was left after the node was told")
+	}
+	// Extension that Fly accepted but this computer could not record.
+	r.now = r.now.Add(time.Minute)
+	long := r.now.Add(300 * time.Hour)
+	os.Remove(filepath.Join(r.f.dir(), "kept-pushed"))
+	if err := os.MkdirAll(filepath.Join(r.f.dir(), "kept-pushed", "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.f.ExtendKept(ctx, 300*time.Hour); err == nil {
+		t.Fatal("extend reported success though it could not record the push")
+	}
+	if got := r.f.Kept().Expires; !got.Equal(long) {
+		t.Errorf("deletion at %v after Fly accepted %v: the old deadline would end a node that now serves", got, long)
+	}
+	os.RemoveAll(filepath.Join(r.f.dir(), "kept-pushed"))
+	if _, err := r.f.ExtendKept(ctx, 300*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(r.f.dir(), "kept-next")); err == nil {
+		t.Error("the unsettled marker survived a successful extend")
 	}
 }
 

@@ -89,7 +89,12 @@ func (f *Fly) Kept() *KeptInfo {
 		k.Host = fs[0]
 	}
 	k.Port = keptPort
-	if n, err := strconv.ParseInt(strings.TrimSpace(f.readFile("kept-expires")), 10, 64); err == nil && n > 0 {
+	if n := f.expiryFile("kept-expires"); n > 0 {
+		k.Expires = time.Unix(n, 0)
+	}
+	// While an update to the node's deadline is unsettled the node may hold either deadline, so this
+	// computer never acts on the earlier one: deleting on it could end a node that still serves.
+	if n := f.expiryFile("kept-next"); n > 0 && time.Unix(n, 0).After(k.Expires) {
 		k.Expires = time.Unix(n, 0)
 	}
 	k.Maker = f.makerRecord(app, f.readFile("id-"+app)) == f.readFile("kept-maker")
@@ -97,6 +102,39 @@ func (f *Fly) Kept() *KeptInfo {
 		k.Maker = false
 	}
 	return k
+}
+
+func (f *Fly) expiryFile(name string) int64 {
+	n, err := strconv.ParseInt(strings.TrimSpace(f.readFile(name)), 10, 64)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+// targetExpiry is the deadline the node is meant to hold: the unsettled update when there is one, else the
+// recorded one. It is what the node is told.
+func (f *Fly) targetExpiry() int64 {
+	if n := f.expiryFile("kept-next"); n > 0 {
+		return n
+	}
+	return f.expiryFile("kept-expires")
+}
+
+// commitExpiry settles an update after the node was told: the target becomes the recorded deadline and the
+// unsettled marker goes. Until it succeeds the later of the two deadlines stays in force.
+func (f *Fly) commitExpiry() error {
+	n := f.expiryFile("kept-next")
+	if n == 0 {
+		return nil
+	}
+	if err := f.writeFile("kept-expires", strconv.FormatInt(n, 10)); err != nil {
+		return err
+	}
+	if err := os.Remove(filepath.Join(f.dir(), "kept-next")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 func (f *Fly) writeKeptEndpoint(host string, port int) error {
@@ -126,7 +164,7 @@ func (f *Fly) forgetKept(app string) error {
 	}
 	// The pointer and the Fly id go last: while either remains, the same command finds the record and can run
 	// again, and no record about a removed node is left behind a missing pointer.
-	for _, n := range []string{"kept-expires", "kept-pushed", "kept-maker", "kept-key", "kept-endpoint", "key-" + app, f.allocFile(app)} {
+	for _, n := range []string{"kept-expires", "kept-next", "kept-pushed", "kept-maker", "kept-key", "kept-endpoint", "key-" + app, f.allocFile(app)} {
 		rm(n)
 	}
 	if _, pend, ok := f.pending(); ok && pend == app {
@@ -139,7 +177,9 @@ func (f *Fly) forgetKept(app string) error {
 		return errors.Join(errs...)
 	}
 	rm("id-" + app)
-	rm("kept-app")
+	if len(errs) == 0 {
+		rm("kept-app")
+	}
 	return errors.Join(errs...)
 }
 
@@ -162,7 +202,7 @@ func (f *Fly) upKept(ctx context.Context, rows [][2]string, key string) (ep back
 			"the kept node %s is listed on Fly but its id is missing here or on Fly, so it cannot be checked; nothing was changed", k.App)
 	}
 	if !f.sameApp(rows, k.App) {
-		f.logf("the kept node %s is gone from Fly or is a different app now; making a temporary node (`satmux-flight node drop` forgets it)", k.App)
+		f.logf("the kept node %s is gone from Fly or is a different app now; making a temporary node (`satmux-flight node drop --forget` forgets this computer's record)", k.App)
 		return ep, false, nil
 	}
 	if kc := f.KeptClientKey(); kc != "" {
@@ -263,7 +303,7 @@ func (f *Fly) Keep(ctx context.Context, key string) (k KeptInfo, created bool, e
 				return k, false, err
 			}
 		}
-		if f.readFile("kept-maker") == "" {
+		if cur := f.Kept(); f.readFile("kept-maker") == "" || cur == nil || cur.Expires.IsZero() {
 			if err := f.armExpiry(p); err != nil {
 				return k, false, err
 			}
@@ -320,6 +360,7 @@ func (f *Fly) Keep(ctx context.Context, key string) (k KeptInfo, created bool, e
 		if err := f.armExpiry(app); err != nil {
 			return k, created, err
 		}
+		_ = os.Remove(filepath.Join(f.dir(), keptProposal))
 	} else {
 		f.logf("using the kept node %s", app)
 	}
@@ -335,6 +376,9 @@ func (f *Fly) Keep(ctx context.Context, key string) (k KeptInfo, created bool, e
 	}
 	ip, err := f.provision(ctx, app, regionOf(app), key)
 	if err != nil {
+		return k, created, err
+	}
+	if err := f.commitExpiry(); err != nil {
 		return k, created, err
 	}
 	if err := f.writeKeptEndpoint(ip, keptPort); err != nil {
@@ -370,7 +414,9 @@ func (f *Fly) ttl() time.Duration {
 }
 
 // setExpiry sets the expiry of the node just made or adopted. A new node, a node with no expiry yet, or an
-// explicit KeptFor starts a fresh period from now; an adopted node otherwise keeps the expiry it has.
+// explicit KeptFor starts a fresh period from now; an adopted node otherwise keeps the expiry it has. A first
+// deadline is recorded directly; a change to a recorded one is only proposed (kept-next) until the node has
+// been told, so no failure leaves this computer deleting at a deadline the node does not hold.
 func (f *Fly) setExpiry(created bool) error {
 	k := f.Kept()
 	if k == nil {
@@ -383,7 +429,11 @@ func (f *Fly) setExpiry(created bool) error {
 	if f.KeptFor > 0 {
 		d = f.KeptFor
 	}
-	return f.writeFile("kept-expires", strconv.FormatInt(f.now().Add(d).Unix(), 10))
+	at := strconv.FormatInt(f.now().Add(d).Unix(), 10)
+	if f.expiryFile("kept-expires") == 0 {
+		return f.writeFile("kept-expires", at)
+	}
+	return f.writeFile("kept-next", at)
 }
 
 // expirySecret is the secret line that tells a kept node's relay when to stop serving, or "" for any other app
@@ -394,7 +444,7 @@ func (f *Fly) expirySecret(app string) string {
 		return ""
 	}
 	if k := f.Kept(); k != nil && k.App == app && !k.Expires.IsZero() {
-		return fmt.Sprintf("SATMUX_FLIGHT_EXPIRES=%d", k.Expires.Unix())
+		return fmt.Sprintf("SATMUX_FLIGHT_EXPIRES=%d", f.targetExpiry())
 	}
 	return ""
 }
@@ -428,14 +478,20 @@ func (f *Fly) ExtendKept(ctx context.Context, d time.Duration) (time.Time, error
 	if f.idUnreadable(rows, k.App) || !f.sameApp(rows, k.App) {
 		return time.Time{}, keptRetained(k.App, rows)
 	}
+	// Recorded as an unsettled update first: if the node is told and this computer then fails, the later of the
+	// two deadlines stays in force instead of the old one deleting a node that now serves longer.
+	if err := f.writeFile("kept-next", strconv.FormatInt(at.Unix(), 10)); err != nil {
+		return time.Time{}, err
+	}
 	secret := fmt.Sprintf("SATMUX_FLIGHT_EXPIRES=%d", at.Unix())
 	if r := f.run(ctx, quick, secret+"\n", "secrets", "import", "-a", k.App); r.err != nil {
 		return time.Time{}, f.fail("fly secrets import", r)
 	}
 	if err := f.writeFile("kept-pushed", secret); err != nil {
-		return time.Time{}, err
+		return time.Time{}, backend.Errf(backend.ExitBackend, "run `satmux-flight node extend` again",
+			"the node was told its new expiry, but this computer could not record it: %v", err)
 	}
-	if err := f.writeFile("kept-expires", strconv.FormatInt(at.Unix(), 10)); err != nil {
+	if err := f.commitExpiry(); err != nil {
 		return time.Time{}, backend.Errf(backend.ExitBackend, "run `satmux-flight node extend` again",
 			"the node was told its new expiry, but this computer could not record it: %v", err)
 	}

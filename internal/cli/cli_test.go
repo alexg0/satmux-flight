@@ -1114,7 +1114,7 @@ func TestDoctorWithAnUnverifiedAnswerIsNeitherDownNorReady(t *testing.T) {
 	a := testApp()
 	cs := a.checkClient(cfg, add)
 	a.checkProxies(cfg, cs, add)
-	checkFetch(context.Background(), cfg, cs, false, add, add)
+	checkFetch(context.Background(), cfg, cs, false, false, add, add)
 	var sb strings.Builder
 	for _, r := range rep.Results {
 		fmt.Fprintf(&sb, "%s | %s | %s | %s %v\n", r.Level, r.Name, r.Detail, r.Fix, r.FixCmd)
