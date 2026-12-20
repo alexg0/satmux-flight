@@ -980,11 +980,37 @@ func (r *Router) restoreGh(saved *Saved) error {
 	if err != nil {
 		return fmt.Errorf("gh's config file cannot be restored exactly (%v); fix it by hand and run `satmux-flight off` again", err)
 	}
+	// A spelling of the key that no text scan sees (an escaped key) can sit beside the plain line, so the edit is
+	// tried in a scratch directory first: gh must read back the original setting from it, or nothing is written.
+	if err := ghReadsOriginal(next, f.KeyLine); err != nil {
+		return fmt.Errorf("gh's config file would still not hold its original socket setting after the edit (%v), so it was not restored; fix it by hand and run `satmux-flight off` again", err)
+	}
 	mode := os.FileMode(0o600)
 	if !missing {
 		mode = os.FileMode(was.mode)
 	}
 	return replaceFile(f, []byte(next), mode, func() error { return r.store(saved) }, was)
+}
+
+// ghReadsOriginal reports an error unless gh, reading text from a scratch config directory, sees the setting
+// that keyLine held (an empty keyLine means the key was absent).
+func ghReadsOriginal(text, keyLine string) error {
+	dir, err := os.MkdirTemp("", "satmux-gh-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	if err := os.WriteFile(filepath.Join(dir, "config.yml"), []byte(text), 0o600); err != nil {
+		return err
+	}
+	eff, err := runGh(dir, "config", "get", "http_unix_socket")
+	if err != nil {
+		return err
+	}
+	if want := ghValue(keyLine); strings.TrimSpace(eff) != want {
+		return fmt.Errorf("gh reads %q, expected %q", strings.TrimSpace(eff), want)
+	}
+	return nil
 }
 
 // removeGhFile deletes the file routing created and any directory it had to make, when they are empty.

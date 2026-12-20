@@ -2008,3 +2008,47 @@ func TestGhEffectiveValueDecidesWhetherTheSocketIsStillSelected(t *testing.T) {
 		}
 	})
 }
+
+// Intent (review: staging name checked before it is unlinked after a first-use link): a different entry that
+// took the staging name between the link and its removal is left alone.
+func TestGhFirstUseLeavesAReplacedStagingNameAlone(t *testing.T) {
+	e := newEnv(t)
+	e.services("Wi-Fi")
+	root := t.TempDir()
+	t.Setenv("GH_CONFIG_DIR", filepath.Join(root, "gh"))
+	var staged string
+	ghInterrupt = func(stage string) {
+		if stage == "after-link" {
+			saved, _ := (&Router{SavedPath: e.saved}).load()
+			staged = saved.GhFile.Scratch
+			os.Remove(staged)
+			os.WriteFile(staged, []byte("someone else's\n"), 0o600)
+		}
+	}
+	t.Cleanup(func() { ghInterrupt = func(string) {} })
+	r := &Router{SavedPath: e.saved}
+	if err := r.Enable(Options{Gh: true}, target); err == nil {
+		t.Error("enable reported success over a replaced staging name")
+	}
+	if b, _ := os.ReadFile(staged); string(b) != "someone else's\n" {
+		t.Errorf("the entry that took the staging name was removed or changed: %q", b)
+	}
+}
+
+// Intent (review: a plain socket line beside an escaped spelling of the key): the one-key restore is made only
+// when gh reads the original setting from the edited text; otherwise nothing is written and the record is kept.
+func TestGhRestoreChecksWhatGhWouldReadBeforeTheOneKeyEdit(t *testing.T) {
+	e := newEnv(t)
+	e.services("Wi-Fi")
+	e.gh1("editor: vim\n")
+	r := &Router{SavedPath: e.saved}
+	if err := r.Enable(Options{Gh: true}, target); err != nil {
+		t.Fatal(err)
+	}
+	both := "editor: vim\nhttp_unix_socket: " + target.GhSocket + "\n\"http_unix_\\x73ocket\": " + target.GhSocket + "\n"
+	realGh(t)
+	os.WriteFile(e.gh, []byte(both), 0o600)
+	if err := r.Restore(); err == nil || !r.Active() || e.ghBytes() != both {
+		t.Errorf("restore edited a file whose effective setting it could not put back: %v active=%v %q", err, r.Active(), e.ghBytes())
+	}
+}
