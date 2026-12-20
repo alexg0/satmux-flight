@@ -81,7 +81,8 @@ func TestNftScript(t *testing.T) {
 	s := testOptions().NftScript()
 	for _, want := range []string{
 		"table inet satmux_flight {",
-		`iifname "br-lan" ip daddr { 66.241.124.9/32, 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } return`,
+		`iifname "br-lan" ip daddr 66.241.124.9/32 return`,
+		`iifname "br-lan" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } return`,
 		`iifname "br-lan" ip protocol tcp redirect to :7892`,
 		`iifname "br-lan" udp dport 443 reject`,
 	} {
@@ -121,5 +122,16 @@ func TestDnsmasqFile(t *testing.T) {
 	got := testOptions().DnsmasqFile()
 	if !strings.Contains(got, "\nno-resolv\n") || !strings.Contains(got, "\nserver=127.0.0.1#5353\n") {
 		t.Errorf("dnsmasq file:\n%s", got)
+	}
+}
+
+// Failure: a relay inside a private range (a laptop on the LAN as a test relay) must not share a set with that
+// range, where nft rejects the overlap.
+func TestNftScriptPrivateRelayIsASeparateRule(t *testing.T) {
+	o := testOptions()
+	o.RelayIP = "192.168.8.50"
+	s := o.NftScript()
+	if !strings.Contains(s, `ip daddr 192.168.8.50/32 return`) || strings.Contains(s, "192.168.8.50/32,") || strings.Contains(s, ", 192.168.8.50/32") {
+		t.Errorf("the relay is in the set:\n%s", s)
 	}
 }

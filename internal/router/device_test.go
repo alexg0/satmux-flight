@@ -313,7 +313,8 @@ func TestUpWithoutCarriers(t *testing.T) {
 	}
 }
 
-// Intent: "off and the auto-off timer remove rules first, then stop services".
+// Intent: "off and the auto-off timer remove rules first, then stop services". The DNS file goes before the
+// firewall rules, so no device keeps a fake IP that nothing redirects.
 func TestOffRemovesRulesBeforeStoppingServices(t *testing.T) {
 	td := newTestDevice(t)
 	if err := td.Up(context.Background(), time.Hour); err != nil {
@@ -330,6 +331,9 @@ func TestOffRemovesRulesBeforeStoppingServices(t *testing.T) {
 	stopClient := td.index("stop satmux-flight-client")
 	if del < 0 || restart < 0 || stopTimer < 0 || stopBox < 0 || stopClient < 0 {
 		t.Fatalf("calls: %v", td.fake.calls)
+	}
+	if !(restart < del) {
+		t.Errorf("dnsmasq restart must come before the firewall rules go: %v", td.fake.calls)
 	}
 	if !(del < stopTimer && restart < stopTimer && stopTimer < stopBox && stopBox < stopClient) {
 		t.Errorf("order wrong: %v", td.fake.calls)
@@ -456,24 +460,32 @@ func TestTimerTurnsOffAtDeadline(t *testing.T) {
 
 // Failure: an expired bundle or a router with no upstream DNS is refused before any service starts.
 func TestUpRefusals(t *testing.T) {
-	td := newTestDevice(t)
-	td.advance(100 * time.Hour)
-	if err := td.Up(context.Background(), time.Hour); err == nil || !strings.Contains(err.Error(), "expired") {
-		t.Errorf("expired bundle: %v", err)
+	cases := []struct {
+		name, want string
+		setup      func(*testDevice)
+	}{
+		{"expired bundle", "expired", func(td *testDevice) { td.advance(100 * time.Hour) }},
+		{"no upstream", "upstream DNS", func(td *testDevice) {
+			_ = os.Remove(filepath.Join(td.root, "/tmp/resolv.conf.d/resolv.conf.auto"))
+		}},
+		{"no conf-dir", "conf-dir", func(td *testDevice) {
+			_ = os.Remove(filepath.Join(td.root, "/var/etc/dnsmasq.conf.cfg01411c"))
+		}},
+		{"conf-dir that survives a restart", "survives a restart", func(td *testDevice) {
+			conf := filepath.Join(td.root, "/var/etc/dnsmasq.conf.cfg01411c")
+			if err := os.WriteFile(conf, []byte("conf-dir=/etc/dnsmasq.d,*.conf\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}},
 	}
-	td = newTestDevice(t)
-	_ = os.Remove(filepath.Join(td.root, "/tmp/resolv.conf.d/resolv.conf.auto"))
-	if err := td.Up(context.Background(), time.Hour); err == nil || !strings.Contains(err.Error(), "upstream DNS") {
-		t.Errorf("no upstream: %v", err)
-	}
-	td = newTestDevice(t)
-	_ = os.Remove(filepath.Join(td.root, "/var/etc/dnsmasq.conf.cfg01411c"))
-	if err := td.Up(context.Background(), time.Hour); err == nil || !strings.Contains(err.Error(), "conf-dir") {
-		t.Errorf("no conf-dir: %v", err)
-	}
-	for _, td := range []*testDevice{td} {
+	for _, c := range cases {
+		td := newTestDevice(t)
+		c.setup(td)
+		if err := td.Up(context.Background(), time.Hour); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v", c.name, err)
+		}
 		if len(td.fake.calls) != 0 {
-			t.Errorf("something ran: %v", td.fake.calls)
+			t.Errorf("%s: something ran: %v", c.name, td.fake.calls)
 		}
 	}
 }
@@ -509,5 +521,23 @@ func TestDeviceDoctor(t *testing.T) {
 		if got[name] != "fail" {
 			t.Errorf("%s is %q, want fail (all: %v)", name, got[name], got)
 		}
+	}
+}
+
+// Failure: uninstall after a partial install (rules and services but no settings file) must still take the
+// rules off rather than refuse.
+func TestOffWorksWithoutSettingsFile(t *testing.T) {
+	td := newTestDevice(t)
+	if err := td.Up(context.Background(), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(td.root, SettingsPath)); err != nil {
+		t.Fatal(err)
+	}
+	if err := td.Off(context.Background(), false); err != nil {
+		t.Fatalf("off: %v", err)
+	}
+	if st := td.Status(context.Background(), "x"); st.Rules {
+		t.Errorf("rules remain: %+v", st)
 	}
 }

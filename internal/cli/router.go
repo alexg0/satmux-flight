@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/netip"
 	"os"
 	"os/signal"
 	"runtime"
@@ -12,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/alexg0/satmux-flight/internal/backend"
 	"github.com/alexg0/satmux-flight/internal/config"
 	"github.com/alexg0/satmux-flight/internal/doctor"
 	"github.com/alexg0/satmux-flight/internal/duration"
@@ -36,7 +39,7 @@ type RouterTarget struct {
 	Host string `help:"The router as ssh reaches it (default router.host, root@192.168.8.1)." name:"host"`
 }
 
-func (a *App) routerRemote(t RouterTarget, cfg *config.Config, out *os.File) rt.SSH {
+func (a *App) routerRemote(t RouterTarget, cfg *config.Config, out io.Writer) rt.SSH {
 	host := t.Host
 	if host == "" {
 		host = cfg.Get("router.host")
@@ -147,6 +150,9 @@ func (a *App) routerBundle(cfg *config.Config, path string) ([]byte, error) {
 		if err != nil {
 			return nil, usageErr("%v", err)
 		}
+		if err := checkBundle(b, path); err != nil {
+			return nil, err
+		}
 		return b.Marshal()
 	}
 	cfg, f, err := a.flyFor(map[string]string{"backend": "fly"})
@@ -165,7 +171,25 @@ func (a *App) routerBundle(cfg *config.Config, path string) ([]byte, error) {
 	if b.Expires <= 0 {
 		return nil, usageErr("the kept node has no confirmed expiry, so its bundle would be refused; run `satmux-flight node keep` first")
 	}
+	if err := checkBundle(b, "the kept node's bundle"); err != nil {
+		return nil, err
+	}
 	return b.Marshal()
+}
+
+// checkBundle refuses a bundle the router could not use, before install writes anything to it.
+func checkBundle(b fly.Bundle, label string) error {
+	if exp := time.Unix(b.Expires, 0); !time.Now().Before(exp) {
+		return usageErr("the node in %s expired at %s and no longer serves; extend it with `node extend` and export a new bundle", label, exp.Format(time.RFC3339))
+	}
+	key := &keys.Key{Cert: b.Cert, Token: b.Token}
+	if pin, perr := key.Pin(); perr != nil || pin != b.Pin {
+		return usageErr("the pin in %s does not match its certificate", label)
+	}
+	if a, err := netip.ParseAddr(b.Address); err != nil || !a.Is4() {
+		return usageErr("the address in %s is %q; router mode needs an IPv4 address for the node", label, b.Address)
+	}
+	return nil
 }
 
 // RouterUpCmd turns router mode on.
@@ -190,9 +214,9 @@ func (c *RouterUpCmd) Run(a *App) error {
 	}
 	ctx, cancel := ctxWithSignals()
 	defer cancel()
-	r := a.routerRemote(c.RouterTarget, cfg, os.Stderr)
+	r := a.routerRemote(c.RouterTarget, cfg, a.Err)
 	if _, err := r.Run(ctx, nil, fmt.Sprintf("%s _router up --for %s", rt.SatmuxBin, quoteArg(d.String()))); err != nil {
-		return &exitError{3, fmt.Errorf("router up failed; the router was left as it was: %w", err)}
+		return &exitError{backend.ExitBackend, fmt.Errorf("router up failed; the router was left as it was: %w", err)}
 	}
 	a.eventLog(cfg, "router up for "+d.String())
 	a.printf("router mode is on for %s. Run `satmux-flight router off` to stop it earlier.", d)
@@ -212,9 +236,9 @@ func (c *RouterOffCmd) Run(a *App) error {
 	}
 	ctx, cancel := ctxWithSignals()
 	defer cancel()
-	r := a.routerRemote(c.RouterTarget, cfg, os.Stderr)
+	r := a.routerRemote(c.RouterTarget, cfg, a.Err)
 	if _, err := r.Run(ctx, nil, rt.SatmuxBin+" _router off"); err != nil {
-		return &exitError{3, fmt.Errorf("router off failed: %w", err)}
+		return &exitError{backend.ExitBackend, fmt.Errorf("router off failed: %w", err)}
 	}
 	a.eventLog(cfg, "router off")
 	a.printf("router mode is off.")
@@ -236,9 +260,9 @@ func (c *RouterStatusCmd) Run(a *App) error {
 	ctx, cancel := ctxWithSignals()
 	defer cancel()
 	r := a.routerRemote(c.RouterTarget, cfg, nil)
-	out, err := r.Run(ctx, nil, "[ -x "+rt.SatmuxBin+" ] && "+rt.SatmuxBin+" _router status || echo '{\"installed\":false}'")
+	out, err := r.Run(ctx, nil, "if [ -x "+rt.SatmuxBin+" ]; then "+rt.SatmuxBin+" _router status; else echo '{\"installed\":false}'; fi")
 	if err != nil {
-		return &exitError{3, err}
+		return &exitError{backend.ExitBackend, err}
 	}
 	var st rt.Status
 	if err := json.Unmarshal([]byte(out), &st); err != nil {
@@ -330,7 +354,7 @@ func (c *RouterDoctorCmd) Run(a *App) error {
 		if info.Installed == "" {
 			add(doctor.Fail, "router mode", "not installed on the router", "satmux-flight router install")
 		} else {
-			if got := strings.TrimPrefix(info.Installed, "v"); !strings.Contains(got, strings.TrimPrefix(a.Version, "v")) {
+			if strings.TrimPrefix(info.Installed, "v") != strings.TrimPrefix(a.Version, "v") {
 				add(doctor.Warn, "version", "the router has "+info.Installed+" and this computer "+a.Version, "satmux-flight router install")
 			}
 			out, derr := r.Run(ctx, nil, rt.SatmuxBin+" _router doctor")
@@ -370,7 +394,7 @@ func (c *RouterUninstallCmd) Run(a *App) error {
 	defer cancel()
 	r := a.routerRemote(c.RouterTarget, cfg, nil)
 	if err := rt.Uninstall(ctx, r, func(f string, v ...any) { a.say(cfg, f, v...) }); err != nil {
-		return &exitError{3, err}
+		return &exitError{backend.ExitBackend, err}
 	}
 	a.say(cfg, "router mode is removed from %s.", r.Host)
 	return nil
@@ -454,6 +478,9 @@ func (c *RunCmd) Run(a *App) error {
 	b, err := fly.ReadBundle(c.Bundle)
 	if err != nil {
 		return usageErr("%v", err)
+	}
+	if c.Carriers < 1 || c.Carriers > 64 {
+		return usageErr("--carriers is %d; use a number from 1 to 64", c.Carriers)
 	}
 	if exp := time.Unix(b.Expires, 0); !time.Now().Before(exp) {
 		return usageErr("the node in %s expired at %s and no longer serves; extend it with `node extend` and export a new bundle", c.Bundle, exp.Format(time.RFC3339))

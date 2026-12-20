@@ -3,7 +3,7 @@ package router
 import (
 	"encoding/json"
 	"errors"
-	"strings"
+	"net/netip"
 )
 
 // SingboxVersion is the only sing-box this code is written and tested against.
@@ -39,7 +39,7 @@ func (o Options) SingboxConfig() ([]byte, error) {
 		return nil, errors.New("no upstream DNS server: names that go direct (airline sign-in pages) could not be resolved")
 	}
 	direct := dedupe(append(append([]string{}, DefaultDirect...), o.Direct...))
-	host, port := splitHostPort(o.Socks)
+	socks := netip.MustParseAddrPort(o.Socks) // Validate has accepted it
 	dnsServers := []any{
 		map[string]any{"type": "fakeip", "tag": "fakeip", "inet4_range": FakeIPRange},
 		map[string]any{"type": "udp", "tag": "upstream", "server": o.Upstream, "server_port": 53},
@@ -74,21 +74,12 @@ func (o Options) SingboxConfig() ([]byte, error) {
 			map[string]any{"type": "direct", "tag": "dns-in", "listen": "127.0.0.1", "listen_port": o.DNSPort},
 		},
 		"outbounds": []any{
-			map[string]any{"type": "socks", "tag": "satmux", "server": host, "server_port": port, "version": "5"},
+			map[string]any{"type": "socks", "tag": "satmux", "server": socks.Addr().String(), "server_port": int(socks.Port()), "version": "5"},
 			map[string]any{"type": "direct", "tag": "direct"},
 		},
 		"route": route,
 	}
 	return json.MarshalIndent(cfg, "", "  ")
-}
-
-func splitHostPort(s string) (string, int) {
-	i := strings.LastIndex(s, ":")
-	var p int
-	for _, c := range s[i+1:] {
-		p = p*10 + int(c-'0')
-	}
-	return s[:i], p
 }
 
 func dedupe(in []string) []string {

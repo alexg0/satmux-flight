@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -34,13 +35,16 @@ func (r *recordRemote) Run(ctx context.Context, stdin io.Reader, script string) 
 		}
 	}
 	switch {
+	case strings.Contains(script, "sing-box version"):
+		if r.corrupt {
+			return "", fmt.Errorf("the package arrived damaged")
+		}
+		return "ok\n", nil
 	case strings.Contains(script, "sha256sum"):
 		if r.corrupt {
 			return strings.Repeat("0", 64) + "\n", nil
 		}
 		return SHA256(in) + "\n", nil
-	case strings.Contains(script, "sing-box version"):
-		return "ok\n", nil
 	}
 	return "", nil
 }
@@ -91,9 +95,6 @@ func TestInstallStopsOnCorruptCopy(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "SHA-256") {
 		t.Fatalf("err = %v", err)
 	}
-	if last := r.scripts[len(r.scripts)-1]; !strings.Contains(last, "rm -f '/usr/bin/satmux-flight'.new") {
-		t.Errorf("the bad copy was not removed: %s", last)
-	}
 	if len(r.scripts) > 2 {
 		t.Errorf("went on after the failure: %d scripts", len(r.scripts))
 	}
@@ -109,6 +110,32 @@ func TestInstallFailsIfEnabledAtBoot(t *testing.T) {
 	}}
 	if err := Install(context.Background(), r, info(), goodPayload(), func(string, ...any) {}); err == nil || !strings.Contains(err.Error(), "enabled at boot") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// Failure: the router replaces a file only after its own digest check, so a damaged transfer cannot overwrite the
+// live program, bundle or init script, and the staging folder for sing-box is removed on any exit.
+func TestInstallMovesIntoPlaceOnlyAfterTheDigestCheck(t *testing.T) {
+	r := &recordRemote{}
+	if err := Install(context.Background(), r, info(), goodPayload(), func(string, ...any) {}); err != nil {
+		t.Fatal(err)
+	}
+	checked := 0
+	for _, s := range r.scripts {
+		if !strings.Contains(s, "mv -f") {
+			continue
+		}
+		cmp := strings.Index(s, `[ "$got" = `)
+		if cmp < 0 || cmp > strings.Index(s, "mv -f") {
+			t.Errorf("a move comes before the digest comparison:\n%s", s)
+		}
+		if strings.Contains(s, "/tmp/satmux-flight-stage") && !strings.Contains(s, "trap 'rm -rf /tmp/satmux-flight-stage' EXIT") {
+			t.Errorf("sing-box staging is not cleaned on exit:\n%s", s)
+		}
+		checked++
+	}
+	if checked < 6 {
+		t.Errorf("only %d scripts move a file into place", checked)
 	}
 }
 

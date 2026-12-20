@@ -234,6 +234,11 @@ system  = true         # macOS proxies on every service except Tailscale
 git     = true         # git http.proxy while on
 gh      = true         # gh through a local socket while on
 launchd = false        # launchd proxy variables, for GUI apps
+
+[router]
+host = "root@192.168.8.1"   # where `router` commands ssh
+lan = "br-lan"              # the LAN interface on the router
+direct_domains = ["example.com"]  # extra names that skip the relay
 ```
 
 The relay key is `~/.config/satmux-flight/psk`, mode 0600, made on first `up`. State, pids and logs are in
@@ -343,8 +348,8 @@ started, it turns everything off again:
    (OpenWrt 22.03 and later) get an `nftables` table named `satmux_flight`;
 5. point `dnsmasq` at sing-box's DNS with one file in `/tmp/dnsmasq.d`, and start the timer (default 5 h).
 
-`off`, and the timer when its time is up, do the opposite in the opposite order: **rules first** (firewall, then the
-DNS file and a `dnsmasq` restart), **then the services**. If a rule cannot be removed, the services are left running so
+`off`, and the timer when its time is up, do the opposite in the opposite order: **rules first** (the DNS file and a
+`dnsmasq` restart, then the firewall), **then the services**. If a rule cannot be removed, the services are left running so
 the LAN keeps working, and `off` says what failed.
 
 **Nothing is saved.** The rules and the DNS file live in memory and in `/tmp`, no `uci commit` is run, and the services

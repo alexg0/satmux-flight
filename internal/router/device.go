@@ -1,6 +1,7 @@
 package router
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -163,6 +165,11 @@ func (d *Device) dnsmasqDir() (string, error) {
 		for _, line := range strings.Split(string(b), "\n") {
 			if rest, ok := strings.CutPrefix(strings.TrimSpace(line), "conf-dir="); ok {
 				dir, _, _ := strings.Cut(rest, ",")
+				// Only a folder that a restart empties is safe: a file in a saved folder would outlive router mode.
+				dir = path.Clean(dir)
+				if !strings.HasPrefix(dir, "/tmp/") && !strings.HasPrefix(dir, "/var/") {
+					return "", fmt.Errorf("dnsmasq reads extra files from %q, which survives a restart, so router mode will not put its file there", dir)
+				}
 				return dir, nil
 			}
 		}
@@ -227,6 +234,7 @@ func (d *Device) Up(ctx context.Context, length time.Duration) (err error) {
 	if err != nil {
 		return err
 	}
+	oldConf, _ := os.ReadFile(d.p(SingboxConf))
 	if err := d.writeFile(SingboxConf, conf, 0o600); err != nil {
 		return err
 	}
@@ -258,7 +266,12 @@ func (d *Device) Up(ctx context.Context, length time.Duration) (err error) {
 	if err = d.testFetch(ctx, s); err != nil {
 		return fmt.Errorf("the relay answered but a test fetch through it failed: %w", err)
 	}
-	if err = d.ensureRunning(ctx, "satmux-flight-singbox"); err != nil {
+	// A renewal that changed the configuration (a new relay address, say) must not keep serving the old one.
+	if !bytes.Equal(oldConf, conf) && d.running(ctx, "satmux-flight-singbox") {
+		if err = d.service(ctx, "satmux-flight-singbox", "restart"); err != nil {
+			return fmt.Errorf("restarting satmux-flight-singbox: %w", err)
+		}
+	} else if err = d.ensureRunning(ctx, "satmux-flight-singbox"); err != nil {
 		return err
 	}
 	if err = d.waitFakeDNS(ctx, s); err != nil {
@@ -413,9 +426,28 @@ func (d *Device) pointDNS(ctx context.Context, file string, o Options) error {
 	return nil
 }
 
-// removeRules takes out every rule router mode may have added, in either dialect, and the dnsmasq file. Each is
-// found by its own name, so a rule left by an earlier run is removed whatever the state file says.
+// removeRules takes out everything router mode may have added: first the dnsmasq file (so the LAN stops being
+// handed fake IPs that nothing redirects), then the firewall rules in either dialect. Each is found by its own
+// name, so a rule left by an earlier run is removed whatever the state file says.
 func (d *Device) removeRules(ctx context.Context, s Settings) error {
+	dir, derr := d.dnsmasqDir()
+	if derr != nil {
+		dir = ""
+	}
+	if st, _ := d.readState(); st != nil && st.Dnsmasq != "" {
+		dir = filepath.Dir(st.Dnsmasq)
+	}
+	if dir != "" {
+		file := d.p(filepath.Join(dir, DnsmasqName))
+		if _, err := os.Stat(file); err == nil {
+			if err := os.Remove(file); err != nil {
+				return fmt.Errorf("removing %s: %w", file, err)
+			}
+			if _, err := d.Exec(ctx, "", InitPath("dnsmasq"), "restart"); err != nil {
+				return fmt.Errorf("restarting dnsmasq after removing its file: %w", err)
+			}
+		}
+	}
 	o := s.Options("192.0.2.1", "")
 	if d.Have("iptables") {
 		for _, r := range o.IptablesRemove() {
@@ -442,35 +474,18 @@ func (d *Device) removeRules(ctx context.Context, s Settings) error {
 			}
 		}
 	}
-	dir, derr := d.dnsmasqDir()
-	if derr != nil {
-		dir = ""
-	}
-	if st, _ := d.readState(); st != nil && st.Dnsmasq != "" {
-		dir = filepath.Dir(st.Dnsmasq)
-	}
-	if dir != "" {
-		file := d.p(filepath.Join(dir, DnsmasqName))
-		if _, err := os.Stat(file); err == nil {
-			if err := os.Remove(file); err != nil {
-				return fmt.Errorf("removing %s: %w", file, err)
-			}
-			if _, err := d.Exec(ctx, "", InitPath("dnsmasq"), "restart"); err != nil {
-				return fmt.Errorf("restarting dnsmasq after removing its file: %w", err)
-			}
-		}
-	}
 	return nil
 }
 
-// Off turns router mode off: the rules go first, so the LAN is back on the router's own path before anything it
-// was redirected to stops. If the rules cannot be removed the services keep running, because stopping them would
+// Off turns router mode off: the DNS file and the firewall rules go first, so the LAN is back on the router's own
+// path before anything it was redirected to stops. If the rules cannot be removed the services keep running, because stopping them would
 // leave a LAN whose connections go nowhere. fromTimer is set when the timer is the caller, which must not stop
 // itself in the middle of this.
 func (d *Device) Off(ctx context.Context, fromTimer bool) error {
 	s, err := d.loadSettings()
 	if err != nil {
-		return err
+		// A partial install may have left rules and services but no settings; removal needs only the defaults.
+		s = DefaultSettings()
 	}
 	if err := d.removeRules(ctx, s); err != nil {
 		return fmt.Errorf("%w; the services were left running so the LAN keeps working, fix the cause and run off again", err)
@@ -589,7 +604,10 @@ func (d *Device) Status(ctx context.Context, version string) Status {
 func (d *Device) rulesPresent(ctx context.Context, s Settings) bool {
 	o := s.Options("192.0.2.1", "")
 	if d.Have("iptables") {
-		if _, err := d.Exec(ctx, "", "iptables", append([]string{"-w"}, o.IptablesRemove()[0].Check...)...); err == nil {
+		rm := o.IptablesRemove()
+		_, nat := d.Exec(ctx, "", "iptables", append([]string{"-w"}, rm[0].Check...)...)
+		_, filter := d.Exec(ctx, "", "iptables", append([]string{"-w"}, rm[1].Check...)...)
+		if nat == nil || filter == nil {
 			return true
 		}
 	}

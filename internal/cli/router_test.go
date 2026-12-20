@@ -186,11 +186,11 @@ func TestRouterUpAndOffReportFailures(t *testing.T) {
 	routerSSH(t, beryl)
 	t.Setenv("FAKE_ROUTER_FAIL", "_router up")
 	code, _, e := run("router", "up")
-	if code != 3 || !strings.Contains(e, "left as it was") {
+	if code != 5 || !strings.Contains(e, "left as it was") {
 		t.Errorf("up: %d %s", code, e)
 	}
 	t.Setenv("FAKE_ROUTER_FAIL", "_router off")
-	if code, _, e := run("router", "off"); code != 3 || !strings.Contains(e, "router off failed") {
+	if code, _, e := run("router", "off"); code != 5 || !strings.Contains(e, "router off failed") {
 		t.Errorf("off: %d %s", code, e)
 	}
 }

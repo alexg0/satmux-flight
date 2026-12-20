@@ -137,7 +137,10 @@ func (o Options) NftScript() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "table inet %s {\n", NftTable)
 	fmt.Fprintf(&b, "\tchain prerouting {\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n")
-	fmt.Fprintf(&b, "\t\tiifname \"%s\" ip daddr { %s } return\n", o.LAN, strings.Join(o.exempt(), ", "))
+	// The relay has a rule of its own: inside the one set it would conflict with the private range that holds it
+	// (a relay on the LAN, as in a ground test), and nft rejects overlapping intervals in a set.
+	fmt.Fprintf(&b, "\t\tiifname \"%s\" ip daddr %s/32 return\n", o.LAN, o.RelayIP)
+	fmt.Fprintf(&b, "\t\tiifname \"%s\" ip daddr { %s } return\n", o.LAN, strings.Join(PrivateRanges, ", "))
 	fmt.Fprintf(&b, "\t\tiifname \"%s\" ip protocol tcp redirect to :%d\n\t}\n", o.LAN, o.RedirectPort)
 	fmt.Fprintf(&b, "\tchain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n")
 	fmt.Fprintf(&b, "\t\tiifname \"%s\" udp dport 443 reject\n\t}\n}\n", o.LAN)

@@ -143,15 +143,17 @@ func Install(ctx context.Context, r Remote, info Info, p Payload, log func(strin
 	}
 	put := func(what, path string, data []byte, mode string) error {
 		log("copying %s (%d KB)", what, len(data)/1024)
-		script := fmt.Sprintf("umask 077; mkdir -p %s && cat > %s.new && chmod %s %s.new && sha256sum %s.new | cut -d' ' -f1 && mv -f %s.new %s",
-			quote(dir(path)), quote(path), mode, quote(path), quote(path), quote(path), quote(path))
+		want := SHA256(data)
+		// The file replaces the live one only after the router's own sha256sum matches, so a damaged transfer
+		// never overwrites a working program, bundle or init script.
+		script := fmt.Sprintf(`umask 077; mkdir -p %[1]s && cat > %[2]s.new && chmod %[3]s %[2]s.new && got=$(sha256sum %[2]s.new | cut -d' ' -f1) && echo "$got" && [ "$got" = %[4]s ] && mv -f %[2]s.new %[2]s || { rm -f %[2]s.new; exit 1; }`,
+			quote(dir(path)), quote(path), mode, quote(want))
 		out, err := r.Run(ctx, bytes.NewReader(data), script)
+		if got := strings.TrimSpace(out); got != "" && got != want {
+			return fmt.Errorf("%s arrived with SHA-256 %s, not %s; the router's copy was left as it was", what, got, want)
+		}
 		if err != nil {
 			return fmt.Errorf("copying %s: %w", what, err)
-		}
-		if got := strings.TrimSpace(out); got != SHA256(data) {
-			_, _ = r.Run(ctx, nil, "rm -f "+quote(path)+".new")
-			return fmt.Errorf("%s arrived with SHA-256 %s, not %s", what, got, SHA256(data))
 		}
 		return nil
 	}
@@ -198,16 +200,18 @@ func singboxInstalledBytes(payload []byte) int { return len(payload) * 3 }
 
 func installSingbox(ctx context.Context, r Remote, payload []byte, log func(string, ...any)) error {
 	log("copying sing-box %s (%d KB, SHA-256 checked)", SingboxVersion, len(payload)/1024)
-	stage := "/tmp/satmux-flight-stage"
-	script := fmt.Sprintf(`set -e; rm -rf %[1]s; mkdir -p %[1]s; tar xzf - -C %[1]s
-chmod 755 %[1]s/usr/bin/sing-box
-v=$(%[1]s/usr/bin/sing-box version | head -1)
-case "$v" in *%[2]s) ;; *) echo "unexpected: $v" >&2; rm -rf %[1]s; exit 1;; esac
+	stage := "/tmp/satmux-flight-stage" // tmpfs: it is gone after a restart, and the trap removes it sooner
+	script := fmt.Sprintf(`set -e; trap 'rm -rf %[1]s' EXIT; rm -rf %[1]s; mkdir -p %[1]s/x; cat > %[1]s/payload.tgz
+got=$(sha256sum %[1]s/payload.tgz | cut -d' ' -f1)
+[ "$got" = %[6]s ] || { echo "the package arrived damaged: $got" >&2; exit 1; }
+tar xzf %[1]s/payload.tgz -C %[1]s/x; rm -f %[1]s/payload.tgz
+chmod 755 %[1]s/x/usr/bin/sing-box
+v=$(%[1]s/x/usr/bin/sing-box version | head -1)
+case "$v" in *%[2]s) ;; *) echo "unexpected: $v" >&2; exit 1;; esac
 mkdir -p %[3]s
-mv -f %[1]s/usr/share/licenses/sing-box/LICENSE %[4]s
-mv -f %[1]s/usr/bin/sing-box %[5]s.new && mv -f %[5]s.new %[5]s
-rm -rf %[1]s
-echo ok`, stage, SingboxVersion, ConfDir, LicensePath, SingboxBin)
+mv -f %[1]s/x/usr/share/licenses/sing-box/LICENSE %[4]s
+mv -f %[1]s/x/usr/bin/sing-box %[5]s.new && mv -f %[5]s.new %[5]s
+echo ok`, stage, SingboxVersion, ConfDir, LicensePath, SingboxBin, quote(SHA256(payload)))
 	out, err := r.Run(ctx, bytes.NewReader(payload), script)
 	if err != nil {
 		return fmt.Errorf("unpacking sing-box on the router: %w", err)

@@ -46,7 +46,7 @@ func (d *Device) Doctor(ctx context.Context, version string) []doctor.Result {
 			add(doctor.Fail, "node bundle", err.Error(), reinstall)
 		case !d.Now().Before(time.Unix(b.Expires, 0)):
 			add(doctor.Fail, "node bundle", "the kept node expired at "+time.Unix(b.Expires, 0).Format(time.RFC3339), "satmux-flight node extend, then satmux-flight router install")
-		case time.Until(time.Unix(b.Expires, 0)) < 48*time.Hour:
+		case time.Unix(b.Expires, 0).Sub(d.Now()) < 48*time.Hour:
 			add(doctor.Warn, "node bundle", "the kept node expires at "+time.Unix(b.Expires, 0).Format(time.RFC3339), "satmux-flight node extend, then satmux-flight router install")
 		default:
 			add(doctor.OK, "node bundle", b.App+", mode 0600", "")
