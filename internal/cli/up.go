@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -73,7 +72,7 @@ func (u *UpCmd) Run(a *App) error {
 	}
 	defer unlock()
 
-	routing := !u.Env && !u.NoRoute && runtime.GOOS == "darwin"
+	routing := !u.Env && !u.NoRoute && macProxySettings
 	pins := pinsOf(cfg)
 	old, oldErr := readSessionStrict(cfg.Paths.State)
 	if oldErr != nil {
@@ -102,12 +101,39 @@ func (u *UpCmd) Run(a *App) error {
 		}
 	}
 
-	// gh's socket is served only when routing will point gh at it. The client is reused only when it was
-	// started for this exact relay, key and listener settings.
+	// gh's socket is served only when routing will point gh at it. Check gh's config before acquiring a node
+	// so a symlinked or unusable config never deploys a node only to tear it down.
+	routeGh := false
 	ghSock := ""
+	var ghNote string
 	if routing && cfg.Bool("route.gh") {
-		if _, err := exec.LookPath("gh"); err == nil {
-			ghSock = ghSockPath()
+		if working && old.Routed {
+			r := router(cfg, a)
+			if r.Active() {
+				if r.SavedGh() {
+					routeGh = true
+					ghSock = ghSockPath()
+				}
+			} else if _, err := exec.LookPath("gh"); err == nil {
+				routeGh = true
+				ghSock = ghSockPath()
+			}
+		} else {
+			chk := route.CheckGh()
+			switch chk.Kind {
+			case route.GhNotInstalled:
+			case route.GhOK:
+				routeGh = true
+				ghSock = ghSockPath()
+			case route.GhSymlinkCopy:
+				routeGh = true
+				ghSock = ghSockPath()
+				ghNote = fmt.Sprintf("note: %s is a symbolic link to %s; replacing the link with a temporary copy and restoring it on off", chk.Path, chk.TargetPath)
+			case route.GhSymlinkSkipped:
+				ghNote = fmt.Sprintf("warning: skipping gh routing: %s is a symbolic link (%s); set route.gh = false to silence this", chk.Path, chk.Reason)
+			case route.GhError:
+				return backend.Errf(backend.ExitBackend, "use --no-route or run `satmux-flight config set route.gh false`", "%v", chk.Err)
+			}
 		}
 	}
 	identFor := func(addr string) string {
@@ -143,6 +169,9 @@ func (u *UpCmd) Run(a *App) error {
 	if f, ok := be.(*fly.Fly); ok {
 		// After a hold, an overdue scheduled delete is not run: the app is reused or left for review.
 		f.KeepOverdue = old != nil && old.Keep
+	}
+	if ghNote != "" {
+		a.say(cfg, "%s", ghNote)
 	}
 	a.say(cfg, "getting a relay node (%s)...", be.Name())
 	ep, err := be.Up(ctx, key.Encode())
@@ -215,7 +244,7 @@ func (u *UpCmd) Run(a *App) error {
 			a.say(cfg, "renewed; this Mac keeps going through the relay (%d/%d carriers)", st.CarriersUp, len(st.Carriers))
 		}
 		routedNow, services = true, old.Services
-	case u.Env || runtime.GOOS != "darwin":
+	case u.Env || !macProxySettings:
 		announce = func() {
 			a.say(cfg, "client up (%d/%d carriers). Export lines on stdout; satmux-flight off stops it.", st.CarriersUp, len(st.Carriers))
 			printEnv(a, cfg)
@@ -226,7 +255,7 @@ func (u *UpCmd) Run(a *App) error {
 		}
 	default:
 		opts := route.Options{
-			System: cfg.Bool("route.system"), Git: cfg.Bool("route.git"), Gh: cfg.Bool("route.gh"), Launchd: cfg.Bool("route.launchd"),
+			System: cfg.Bool("route.system"), Git: cfg.Bool("route.git"), Gh: routeGh, Launchd: cfg.Bool("route.launchd"),
 		}
 		t := route.Target{HTTPAddr: httpAddr(cfg), SOCKSAddr: socksAddr(cfg), GhSocket: ghSock, RelayHost: ep.Host}
 		if err := router(cfg, a).Enable(opts, t); err != nil {

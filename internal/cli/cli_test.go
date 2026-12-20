@@ -32,7 +32,7 @@ func setup(t *testing.T) (home string) {
 	home = filepath.Join(t.TempDir(), "Users", "alice")
 	os.MkdirAll(home, 0o700)
 	for k, v := range map[string]string{
-		"HOME": home, "XDG_CONFIG_HOME": "", "XDG_STATE_HOME": "", "SATMUX_FLIGHT_CONFIG": "", "SATMUX_FLIGHT_STATE": "",
+		"HOME": home, "XDG_CONFIG_HOME": "", "XDG_STATE_HOME": "", "GH_CONFIG_DIR": "", "SATMUX_FLIGHT_CONFIG": "", "SATMUX_FLIGHT_STATE": "",
 		"SATMUX_BACKEND": "", "SATMUX_DURATION": "", "SATMUX_FLY_REGION": "", "FLY_API_TOKEN": "",
 	} {
 		t.Setenv(k, v)
@@ -1830,4 +1830,187 @@ func TestUpRefusesAnUnreadableDeadlineAndStatusShowsUnknownOwnership(t *testing.
 	if hits.Load() != 0 {
 		t.Errorf("status asked the listener %d times without pins", hits.Load())
 	}
+}
+
+// Intent (SAF-19, captain's reply): doctor warns when ~/.config/gh/config.yml is a symbolic link (both when
+// `up` will replace it with a temporary copy and restore the link on `off`, and when `up` will skip gh routing),
+// redacts user paths under --report, stays silent when route.gh is false, and fails on an unusable config.
+func TestDoctorWarnsAboutSymlinkedGhConfig(t *testing.T) {
+	putGh := func(t *testing.T) {
+		t.Helper()
+		bin, err := filepath.Abs("../route/testdata/bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ns := t.TempDir()
+		os.WriteFile(filepath.Join(ns, "services"), []byte("Wi-Fi\n"), 0o600)
+		t.Setenv("FAKE_NS", ns)
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	}
+
+	t.Run("symlink to readable target (even read-only) warns and explains copy-and-restore", func(t *testing.T) {
+		home := setup(t)
+		putGh(t)
+		fakeFly(t, "ok")
+		ghDir := filepath.Join(home, ".config", "gh")
+		store := filepath.Join(home, "nix-store")
+		os.MkdirAll(ghDir, 0o700)
+		os.MkdirAll(store, 0o700)
+		target := filepath.Join(store, "gh.yml")
+		os.WriteFile(target, []byte("editor: vim\n"), 0o444)
+		os.Chmod(target, 0o444)
+		t.Cleanup(func() { os.Chmod(target, 0o600) })
+		os.Symlink(target, filepath.Join(ghDir, "config.yml"))
+
+		code, out, errOut := run("doctor", "--offline")
+		if code != 0 {
+			t.Fatalf("doctor exited %d (warnings must exit 0):\n%s\n%s", code, out, errOut)
+		}
+		if !strings.Contains(out, "warn  gh config:") || !strings.Contains(out, "symbolic link") || !strings.Contains(out, "replace the link with a copy") {
+			t.Errorf("doctor did not warn about copy-and-restore symlink:\n%s", out)
+		}
+		_, rep, _ := run("doctor", "--offline", "--report")
+		if strings.Contains(rep, "alice") || !strings.Contains(rep, "[user]") {
+			t.Errorf("doctor --report leaked username:\n%s", rep)
+		}
+		if c, _, e := run("config", "set", "route.gh", "false"); c != 0 {
+			t.Fatalf("config set: %d\n%s", c, e)
+		}
+		_, silenced, _ := run("doctor", "--offline")
+		if strings.Contains(silenced, "gh config") {
+			t.Errorf("doctor still warned with route.gh = false:\n%s", silenced)
+		}
+	})
+
+	t.Run("dangling symlink warns that up will skip gh routing", func(t *testing.T) {
+		home := setup(t)
+		putGh(t)
+		fakeFly(t, "ok")
+		ghDir := filepath.Join(home, ".config", "gh")
+		os.MkdirAll(ghDir, 0o700)
+		os.Symlink(filepath.Join(home, "missing.yml"), filepath.Join(ghDir, "config.yml"))
+
+		code, out, errOut := run("doctor", "--offline")
+		if code != 0 {
+			t.Fatalf("doctor exited %d:\n%s\n%s", code, out, errOut)
+		}
+		if !strings.Contains(out, "warn  gh config:") || !strings.Contains(out, "skip gh routing") {
+			t.Errorf("doctor did not warn about skipped symlink:\n%s", out)
+		}
+	})
+
+	t.Run("ambiguous gh config fails doctor", func(t *testing.T) {
+		home := setup(t)
+		putGh(t)
+		fakeFly(t, "ok")
+		ghDir := filepath.Join(home, ".config", "gh")
+		os.MkdirAll(ghDir, 0o700)
+		os.WriteFile(filepath.Join(ghDir, "config.yml"), []byte("http_unix_socket: /a\nhttp_unix_socket: /b\n"), 0o600)
+
+		code, out, _ := run("doctor", "--offline")
+		if code != 1 || !strings.Contains(out, "fail  gh config:") {
+			t.Errorf("doctor exit %d:\n%s", code, out)
+		}
+	})
+}
+
+// Intent (SAF-19, captain's reply): up checks ~/.config/gh/config.yml before acquiring a node, so an unusable
+// config never deploys and tears down a node, an unreplaceable symlink warns and skips gh routing without
+// failing, and a copyable symlink (even to a read-only target) notes that it will replace the link with a
+// temporary copy and restore it on off; --no-route skips the check.
+func TestUpChecksGhConfigBeforeAcquiringNode(t *testing.T) {
+	setupUp := func(t *testing.T) (home, calls string) {
+		t.Helper()
+		home = setup(t)
+		macProxySettings = true
+		t.Cleanup(func() { macProxySettings = runtime.GOOS == "darwin" })
+		bin, err := filepath.Abs("../route/testdata/bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Provide stand-in gh and lsof so this runs identically on Linux CI and macOS.
+		tools := t.TempDir()
+		os.WriteFile(filepath.Join(tools, "lsof"), []byte("#!/bin/sh\nexit 0\n"), 0o755)
+		t.Setenv("PATH", tools+string(os.PathListSeparator)+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		calls = plugin(t, "preflight", `case "$1" in up) cat >/dev/null; echo "ENDPOINT 127.0.0.1 1 pf-1 new";; esac`)
+		if code, _, e := run("config", "set", "backend", "preflight"); code != 0 {
+			t.Fatalf("config set: %d\n%s", code, e)
+		}
+		return home, calls
+	}
+
+	t.Run("unusable gh config fails before creating a node", func(t *testing.T) {
+		home, calls := setupUp(t)
+		ghDir := filepath.Join(home, ".config", "gh")
+		os.MkdirAll(ghDir, 0o700)
+		os.WriteFile(filepath.Join(ghDir, "config.yml"), []byte("http_unix_socket: /a\nhttp_unix_socket: /b\n"), 0o600)
+		busyHTTPPort(t)
+
+		code, _, errOut := run("up", "1h")
+		if code != 5 || !strings.Contains(errOut, "http_unix_socket") {
+			t.Fatalf("exit %d\n%s", code, errOut)
+		}
+		if b, _ := os.ReadFile(calls); strings.Contains(string(b), "up") || strings.Contains(string(b), "down") {
+			t.Errorf("backend was called to create/destroy a node despite bad gh config:\n%s", b)
+		}
+	})
+
+	t.Run("dangling symlink warns and skips gh routing before creating a node", func(t *testing.T) {
+		home, calls := setupUp(t)
+		ghDir := filepath.Join(home, ".config", "gh")
+		os.MkdirAll(ghDir, 0o700)
+		os.Symlink(filepath.Join(home, "missing.yml"), filepath.Join(ghDir, "config.yml"))
+		busyHTTPPort(t)
+
+		code, _, errOut := run("up", "1h")
+		// Stops at busyHTTPPort (exit 6), proving it passed the gh preflight without failing on the symlink.
+		if code != 6 {
+			t.Fatalf("exit %d, want 6 (busy port after passing preflight)\n%s", code, errOut)
+		}
+		warnIdx := strings.Index(errOut, "warning: skipping gh routing")
+		nodeIdx := strings.Index(errOut, "getting a relay node")
+		if warnIdx < 0 || nodeIdx < 0 || warnIdx > nodeIdx {
+			t.Errorf("expected skip warning before acquiring node:\n%s", errOut)
+		}
+		if b, _ := os.ReadFile(calls); !strings.Contains(string(b), "up") {
+			t.Errorf("expected backend up to run after skipping gh routing:\n%s", b)
+		}
+	})
+
+	t.Run("symlink to read-only target logs copy-and-restore note before creating a node", func(t *testing.T) {
+		home, _ := setupUp(t)
+		ghDir := filepath.Join(home, ".config", "gh")
+		store := filepath.Join(home, "nix-store")
+		os.MkdirAll(ghDir, 0o700)
+		os.MkdirAll(store, 0o700)
+		target := filepath.Join(store, "gh.yml")
+		os.WriteFile(target, []byte("editor: vim\n"), 0o444)
+		os.Chmod(target, 0o444)
+		t.Cleanup(func() { os.Chmod(target, 0o600) })
+		os.Symlink(target, filepath.Join(ghDir, "config.yml"))
+		busyHTTPPort(t)
+
+		code, _, errOut := run("up", "1h")
+		if code != 6 {
+			t.Fatalf("exit %d, want 6\n%s", code, errOut)
+		}
+		noteIdx := strings.Index(errOut, "replacing the link with a temporary copy and restoring it on off")
+		nodeIdx := strings.Index(errOut, "getting a relay node")
+		if noteIdx < 0 || nodeIdx < 0 || noteIdx > nodeIdx {
+			t.Errorf("expected symlink copy note before acquiring node:\n%s", errOut)
+		}
+	})
+
+	t.Run("no-route skips gh config check completely", func(t *testing.T) {
+		home, _ := setupUp(t)
+		ghDir := filepath.Join(home, ".config", "gh")
+		os.MkdirAll(ghDir, 0o700)
+		os.WriteFile(filepath.Join(ghDir, "config.yml"), []byte("http_unix_socket: /a\nhttp_unix_socket: /b\n"), 0o600)
+		busyHTTPPort(t)
+
+		code, _, errOut := run("up", "--no-route", "1h")
+		if code != 6 || strings.Contains(errOut, "http_unix_socket") {
+			t.Fatalf("--no-route should not fail on gh config: exit %d\n%s", code, errOut)
+		}
+	})
 }

@@ -2280,3 +2280,453 @@ func TestGhTimeoutIsReportedAsRetryable(t *testing.T) {
 		t.Fatalf("a failing gh was reported as a timeout: %v", err)
 	}
 }
+
+// newGhEnv sets up a scratch GH_CONFIG_DIR and stand-in gh on PATH without needing macOS system proxies,
+// so gh routing tests run on both macOS and Linux CI.
+func newGhEnv(t *testing.T) (ghDir, ghPath, saved string) {
+	t.Helper()
+	bin, err := filepath.Abs("testdata/bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ghDir = filepath.Join(t.TempDir(), "gh")
+	if err := os.MkdirAll(ghDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ghPath = filepath.Join(ghDir, "config.yml")
+	saved = filepath.Join(t.TempDir(), "state", "saved.json")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("GH_CONFIG_DIR", ghDir)
+	return ghDir, ghPath, saved
+}
+
+// Intent (SAF-19, captain's reply): when ~/.config/gh/config.yml is a symbolic link (absolute, relative, or
+// pointing to a read-only target such as a Nix store file), CheckGh reports GhSymlinkCopy, Enable replaces the
+// link with a temporary regular-file copy without modifying the target, and Restore atomically puts the exact
+// original symbolic link back (or preserves edits if the user edited the temporary copy during the session).
+func TestGhSymlinkReplacedWithCopyAndOriginalLinkRestored(t *testing.T) {
+	const orig = "version: 1\neditor: vim\n"
+	for _, kind := range []string{"absolute", "relative", "read-only target"} {
+		t.Run(kind, func(t *testing.T) {
+			ghDir, ghPath, saved := newGhEnv(t)
+			dotDir := filepath.Join(filepath.Dir(ghDir), "dotfiles")
+			if err := os.MkdirAll(dotDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			targetFile := filepath.Join(dotDir, "my-gh.yml")
+			mode := os.FileMode(0o640)
+			if kind == "read-only target" {
+				mode = 0o444
+			}
+			if err := os.WriteFile(targetFile, []byte(orig), mode); err != nil {
+				t.Fatal(err)
+			}
+			os.Chmod(targetFile, mode)
+			if kind == "read-only target" {
+				os.Chmod(dotDir, 0o555)
+				t.Cleanup(func() { os.Chmod(dotDir, 0o700); os.Chmod(targetFile, 0o600) })
+			}
+			beforeTarget, err := os.Stat(targetFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			linkDest := targetFile
+			if kind == "relative" {
+				linkDest = filepath.Join("..", "dotfiles", "my-gh.yml")
+			}
+			if err := os.Symlink(linkDest, ghPath); err != nil {
+				t.Fatal(err)
+			}
+			wantRealTarget, _ := filepath.EvalSymlinks(targetFile)
+
+			chk := CheckGh()
+			if chk.Kind != GhSymlinkCopy || chk.Path != ghPath || chk.TargetPath != wantRealTarget {
+				t.Fatalf("CheckGh = %+v, want GhSymlinkCopy path=%s target=%s", chk, ghPath, wantRealTarget)
+			}
+
+			r := &Router{SavedPath: saved}
+			if err := r.Enable(Options{Gh: true}, target); err != nil {
+				t.Fatalf("Enable: %v", err)
+			}
+			if !r.SavedGh() {
+				t.Fatal("SavedGh() = false after enabling symlinked gh config")
+			}
+			midInfo, err := os.Lstat(ghPath)
+			if err != nil || !midInfo.Mode().IsRegular() {
+				t.Fatalf("config.yml should be a temporary regular-file copy during session: %v %v", midInfo, err)
+			}
+			if b, _ := os.ReadFile(ghPath); !strings.Contains(string(b), "http_unix_socket: /tmp/gh.sock") {
+				t.Errorf("temporary copy was not updated: %q", b)
+			}
+			midTarget, err := os.Stat(targetFile)
+			if err != nil || fileID(midTarget) != fileID(beforeTarget) {
+				t.Fatalf("symlink target inode changed during Enable: %v", err)
+			}
+			if b, _ := os.ReadFile(targetFile); string(b) != orig {
+				t.Errorf("symlink target was modified during Enable: %q", b)
+			}
+
+			// A second Enable (renewal) keeps the original symbolic link record.
+			if err := r.Enable(Options{Gh: true}, target); err != nil {
+				t.Fatalf("second Enable: %v", err)
+			}
+			if err := r.Restore(); err != nil {
+				t.Fatalf("Restore: %v", err)
+			}
+			afterLink, err := os.Lstat(ghPath)
+			if err != nil || afterLink.Mode()&os.ModeSymlink == 0 {
+				t.Fatalf("original symbolic link was not restored: %v %v", afterLink, err)
+			}
+			if gotLink, _ := os.Readlink(ghPath); gotLink != linkDest {
+				t.Errorf("restored symlink target: got %q want %q", gotLink, linkDest)
+			}
+			afterTarget, err := os.Stat(targetFile)
+			if err != nil || fileID(afterTarget) != fileID(beforeTarget) || afterTarget.Mode().Perm() != mode {
+				t.Errorf("symlink target changed after Restore: %v", err)
+			}
+			if b, _ := os.ReadFile(targetFile); string(b) != orig {
+				t.Errorf("symlink target contents changed: %q", b)
+			}
+		})
+	}
+
+	t.Run("user edit to copy during session is preserved without overwriting with link", func(t *testing.T) {
+		ghDir, ghPath, saved := newGhEnv(t)
+		dotDir := filepath.Join(filepath.Dir(ghDir), "dotfiles")
+		os.MkdirAll(dotDir, 0o700)
+		targetFile := filepath.Join(dotDir, "gh.yml")
+		os.WriteFile(targetFile, []byte("editor: vim\n"), 0o640)
+		os.Symlink(targetFile, ghPath)
+		var logs []string
+		r := &Router{SavedPath: saved, Log: func(f string, a ...any) { logs = append(logs, fmt.Sprintf(f, a...)) }}
+		if err := r.Enable(Options{Gh: true}, target); err != nil {
+			t.Fatal(err)
+		}
+		cur, _ := os.ReadFile(ghPath)
+		os.WriteFile(ghPath, append(cur, []byte("pager: less\n")...), 0o600)
+		if err := r.Restore(); err != nil {
+			t.Fatal(err)
+		}
+		if fi, err := os.Lstat(ghPath); err != nil || !fi.Mode().IsRegular() {
+			t.Fatalf("edited copy was overwritten with symlink: %v", err)
+		}
+		if b, _ := os.ReadFile(ghPath); string(b) != "editor: vim\npager: less\n" {
+			t.Errorf("edited copy after restore: got %q want %q", b, "editor: vim\npager: less\n")
+		}
+		if b, _ := os.ReadFile(targetFile); string(b) != "editor: vim\n" {
+			t.Errorf("original target changed: %q", b)
+		}
+		if !strings.Contains(strings.Join(logs, "\n"), "was not restored over your edits") {
+			t.Errorf("missing warning that link was not restored over edits: %v", logs)
+		}
+	})
+
+	t.Run("interrupted Enable before rename cleans up scratch and keeps original link", func(t *testing.T) {
+		ghDir, ghPath, saved := newGhEnv(t)
+		dotDir := filepath.Join(filepath.Dir(ghDir), "dotfiles")
+		os.MkdirAll(dotDir, 0o700)
+		targetFile := filepath.Join(dotDir, "gh.yml")
+		os.WriteFile(targetFile, []byte("editor: vim\n"), 0o600)
+		os.Symlink(targetFile, ghPath)
+		stopAt(t, "before-rename")
+		r := &Router{SavedPath: saved}
+		if !enableUntilStopped(r) {
+			t.Fatal("write did not reach before-rename")
+		}
+		if err := r.Restore(); err != nil {
+			t.Fatal(err)
+		}
+		if fi, err := os.Lstat(ghPath); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("original symlink lost: %v", err)
+		}
+		if ents, _ := os.ReadDir(ghDir); len(ents) != 1 {
+			t.Errorf("scratch left behind in gh config dir: %v", ents)
+		}
+	})
+
+	t.Run("interrupted Restore before rename cleans up staged symlink and retries cleanly", func(t *testing.T) {
+		ghDir, ghPath, saved := newGhEnv(t)
+		dotDir := filepath.Join(filepath.Dir(ghDir), "dotfiles")
+		os.MkdirAll(dotDir, 0o700)
+		targetFile := filepath.Join(dotDir, "gh.yml")
+		os.WriteFile(targetFile, []byte("editor: vim\n"), 0o600)
+		os.Symlink(targetFile, ghPath)
+		r := &Router{SavedPath: saved}
+		if err := r.Enable(Options{Gh: true}, target); err != nil {
+			t.Fatal(err)
+		}
+		stopAt(t, "before-rename")
+		crashed := func() (hit bool) {
+			defer func() {
+				if v := recover(); v != nil {
+					if _, ok := v.(stopped); !ok {
+						panic(v)
+					}
+					hit = true
+				}
+			}()
+			_ = r.Restore()
+			return false
+		}()
+		if !crashed {
+			t.Fatal("restore did not reach before-rename")
+		}
+		ghInterrupt = func(string) {}
+		if err := r.Restore(); err != nil {
+			t.Fatalf("retry Restore: %v", err)
+		}
+		if fi, err := os.Lstat(ghPath); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("symlink not restored after retry: %v", err)
+		}
+		if got, _ := os.Readlink(ghPath); got != targetFile {
+			t.Errorf("restored link target %q, want %q", got, targetFile)
+		}
+		if ents, _ := os.ReadDir(ghDir); len(ents) != 1 {
+			t.Errorf("staged symlink left behind in gh config dir: %v", ents)
+		}
+	})
+}
+
+// Intent (SAF-19, captain's reply): when ~/.config/gh/config.yml is a symbolic link that cannot be safely
+// replaced with a copy and restored (dangling, directory target, loop, read-only config directory, non-owned
+// symlink, or unreadable target), CheckGh returns GhSymlinkSkipped and Enable skips gh routing with a warning.
+func TestGhSymlinkSkippedWhenLinkCannotBeReplacedSafely(t *testing.T) {
+	cases := []struct {
+		name       string
+		setup      func(t *testing.T, ghDir, ghPath string) (verifyUntouched func())
+		wantReason string
+	}{
+		{
+			name: "dangling symlink",
+			setup: func(t *testing.T, ghDir, ghPath string) func() {
+				os.Symlink(filepath.Join(filepath.Dir(ghDir), "missing.yml"), ghPath)
+				return func() {
+					if fi, err := os.Lstat(ghPath); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+						t.Errorf("dangling symlink changed: %v", err)
+					}
+				}
+			},
+			wantReason: "does not exist",
+		},
+		{
+			name: "target is a directory",
+			setup: func(t *testing.T, ghDir, ghPath string) func() {
+				dir := filepath.Join(filepath.Dir(ghDir), "a-dir")
+				os.MkdirAll(dir, 0o700)
+				os.Symlink(dir, ghPath)
+				return func() {}
+			},
+			wantReason: "not a regular file",
+		},
+		{
+			name: "symlink loop",
+			setup: func(t *testing.T, ghDir, ghPath string) func() {
+				other := filepath.Join(ghDir, "other.yml")
+				os.Symlink(other, ghPath)
+				os.Symlink(ghPath, other)
+				return func() {}
+			},
+			wantReason: "loops",
+		},
+		{
+			name: "read-only config directory",
+			setup: func(t *testing.T, ghDir, ghPath string) func() {
+				dot := filepath.Join(filepath.Dir(ghDir), "dotfiles")
+				os.MkdirAll(dot, 0o700)
+				tf := filepath.Join(dot, "config.yml")
+				os.WriteFile(tf, []byte("editor: vim\n"), 0o600)
+				os.Symlink(tf, ghPath)
+				os.Chmod(ghDir, 0o555)
+				t.Cleanup(func() { os.Chmod(ghDir, 0o700) })
+				return func() {
+					if fi, err := os.Lstat(ghPath); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+						t.Errorf("symlink in read-only dir changed: %v", err)
+					}
+				}
+			},
+			wantReason: "not writable",
+		},
+		{
+			name: "symlink not owned by current user",
+			setup: func(t *testing.T, ghDir, ghPath string) func() {
+				dot := filepath.Join(filepath.Dir(ghDir), "dotfiles")
+				os.MkdirAll(dot, 0o700)
+				tf := filepath.Join(dot, "config.yml")
+				os.WriteFile(tf, []byte("editor: vim\n"), 0o600)
+				os.Symlink(tf, ghPath)
+				oldUID := currentUID
+				currentUID = func() int { return os.Geteuid() + 1 }
+				t.Cleanup(func() { currentUID = oldUID })
+				return func() {
+					if fi, err := os.Lstat(ghPath); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+						t.Errorf("unowned symlink changed: %v", err)
+					}
+				}
+			},
+			wantReason: "not owned by you",
+		},
+		{
+			name: "unreadable target file",
+			setup: func(t *testing.T, ghDir, ghPath string) func() {
+				if os.Geteuid() == 0 {
+					t.Skip("root can read mode 0000 files")
+				}
+				dot := filepath.Join(filepath.Dir(ghDir), "dotfiles")
+				os.MkdirAll(dot, 0o700)
+				tf := filepath.Join(dot, "config.yml")
+				os.WriteFile(tf, []byte("editor: vim\n"), 0o000)
+				os.Chmod(tf, 0o000)
+				t.Cleanup(func() { os.Chmod(tf, 0o600) })
+				os.Symlink(tf, ghPath)
+				return func() {}
+			},
+			wantReason: "cannot be read",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ghDir, ghPath, saved := newGhEnv(t)
+			verify := tc.setup(t, ghDir, ghPath)
+			chk := CheckGh()
+			if chk.Kind != GhSymlinkSkipped || !strings.Contains(chk.Reason, tc.wantReason) {
+				t.Fatalf("CheckGh = %+v, want GhSymlinkSkipped containing %q", chk, tc.wantReason)
+			}
+			var logs []string
+			r := &Router{SavedPath: saved, Log: func(f string, a ...any) { logs = append(logs, fmt.Sprintf(f, a...)) }}
+			if err := r.Enable(Options{Gh: true}, target); err != nil {
+				t.Fatalf("Enable failed instead of skipping gh routing: %v", err)
+			}
+			if r.SavedGh() {
+				t.Error("SavedGh() = true though gh routing was skipped")
+			}
+			if !strings.Contains(strings.Join(logs, "\n"), "skipping gh routing") {
+				t.Errorf("no warning logged when skipping gh routing: %v", logs)
+			}
+			if err := r.Restore(); err != nil {
+				t.Fatalf("Restore: %v", err)
+			}
+			verify()
+		})
+	}
+}
+
+// Intent (SAF-19, captain's reply): once Enable replaced a symbolic link with a temporary copy, Restore refuses
+// if a foreign symbolic link was placed there, preserves a same-bytes replacement file without overwriting it
+// with a symlink, leaves a deleted file gone, and succeeds if the original symlink is already back in place.
+func TestGhSymlinkRestoreRefusesForeignSymlinkOrChangedCopy(t *testing.T) {
+	setupLink := func(t *testing.T) (ghPath, targetFile string, r *Router) {
+		ghDir, ghPath, saved := newGhEnv(t)
+		dot := filepath.Join(filepath.Dir(ghDir), "dotfiles")
+		os.MkdirAll(dot, 0o700)
+		targetFile = filepath.Join(dot, "gh.yml")
+		os.WriteFile(targetFile, []byte("editor: vim\n"), 0o600)
+		os.Symlink(targetFile, ghPath)
+		r = &Router{SavedPath: saved}
+		if err := r.Enable(Options{Gh: true}, target); err != nil {
+			t.Fatal(err)
+		}
+		return ghPath, targetFile, r
+	}
+
+	t.Run("foreign symlink put at config path is refused", func(t *testing.T) {
+		ghPath, _, r := setupLink(t)
+		other := filepath.Join(t.TempDir(), "other.yml")
+		os.WriteFile(other, []byte("precious: yes\n"), 0o600)
+		os.Remove(ghPath)
+		os.Symlink(other, ghPath)
+		if err := r.Restore(); err == nil || !r.Active() {
+			t.Fatalf("restore overwrote a foreign symlink: err=%v active=%v", err, r.Active())
+		}
+		if lt, _ := os.Readlink(ghPath); lt != other {
+			t.Errorf("foreign symlink target changed: %q", lt)
+		}
+		if b, _ := os.ReadFile(other); string(b) != "precious: yes\n" {
+			t.Errorf("foreign symlink target modified: %q", b)
+		}
+	})
+
+	t.Run("same-bytes replacement file is not overwritten with symlink", func(t *testing.T) {
+		ghPath, _, r := setupLink(t)
+		b, _ := os.ReadFile(ghPath)
+		tmp := ghPath + ".other"
+		os.WriteFile(tmp, b, 0o600)
+		os.Rename(tmp, ghPath) // new inode, identical bytes
+		if err := r.Restore(); err != nil {
+			t.Fatalf("restore failed: %v", err)
+		}
+		if fi, err := os.Lstat(ghPath); err != nil || !fi.Mode().IsRegular() {
+			t.Fatalf("replacement file was overwritten with symlink: %v", err)
+		}
+		if got, _ := os.ReadFile(ghPath); string(got) != "editor: vim\n" {
+			t.Errorf("only http_unix_socket should be removed: got %q", got)
+		}
+	})
+
+	t.Run("copy deleted during session is left gone", func(t *testing.T) {
+		ghPath, _, r := setupLink(t)
+		os.Remove(ghPath)
+		if err := r.Restore(); err != nil {
+			t.Fatalf("restore failed when copy was deleted: %v", err)
+		}
+		if _, err := os.Lstat(ghPath); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("restore recreated deleted file: %v", err)
+		}
+	})
+
+	t.Run("original symlink already put back manually succeeds", func(t *testing.T) {
+		ghPath, targetFile, r := setupLink(t)
+		os.Remove(ghPath)
+		os.Symlink(targetFile, ghPath)
+		if err := r.Restore(); err != nil {
+			t.Fatalf("restore failed with original symlink already back: %v", err)
+		}
+		if lt, _ := os.Readlink(ghPath); lt != targetFile {
+			t.Errorf("symlink target changed: %q", lt)
+		}
+	})
+}
+
+// Intent (SAF-19, captain's reply): real gh reads the updated socket from the temporary copy even when the
+// original symlink points to a read-only file, leaves the target untouched, and sees the original setting again
+// once Restore puts the original symlink back.
+func TestGhSymlinkWorksWithRealGh(t *testing.T) {
+	ghDir, ghPath, saved := newGhEnv(t)
+	realGh(t)
+	store := filepath.Join(filepath.Dir(ghDir), "nix-store")
+	os.MkdirAll(store, 0o700)
+	targetFile := filepath.Join(store, "gh-custom.yml")
+	const orig = "version: 1\neditor: vim\n"
+	os.WriteFile(targetFile, []byte(orig), 0o444)
+	os.Chmod(targetFile, 0o444)
+	os.Chmod(store, 0o555)
+	t.Cleanup(func() { os.Chmod(store, 0o700); os.Chmod(targetFile, 0o600) })
+	os.Symlink(targetFile, ghPath)
+
+	r := &Router{SavedPath: saved}
+	if err := r.Enable(Options{Gh: true}, target); err != nil {
+		t.Fatalf("Enable with real gh: %v", err)
+	}
+	if fi, err := os.Lstat(ghPath); err != nil || !fi.Mode().IsRegular() {
+		t.Fatalf("expected temporary regular-file copy during session: %v %v", fi, err)
+	}
+	out, err := runGh(ghDir, "config", "get", "http_unix_socket")
+	if err != nil || strings.TrimSpace(out) != target.GhSocket {
+		t.Fatalf("real gh read %q (%v), want %q", strings.TrimSpace(out), err, target.GhSocket)
+	}
+	if err := r.Restore(); err != nil {
+		t.Fatalf("Restore with real gh: %v", err)
+	}
+	if fi, err := os.Lstat(ghPath); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("original symlink not restored: %v", err)
+	}
+	if got, _ := os.Readlink(ghPath); got != targetFile {
+		t.Errorf("restored link target %q, want %q", got, targetFile)
+	}
+	if b, _ := os.ReadFile(targetFile); string(b) != orig {
+		t.Errorf("read-only target changed: %q", b)
+	}
+	if out, err := runGh(ghDir, "config", "get", "http_unix_socket"); err != nil || strings.TrimSpace(out) != "" {
+		t.Errorf("real gh after restore: %q (%v)", strings.TrimSpace(out), err)
+	}
+}
