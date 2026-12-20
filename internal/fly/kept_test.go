@@ -542,22 +542,18 @@ func TestFailedImportRestoresEveryOverwrittenRecord(t *testing.T) {
 	b := newRig(t)
 	sharedAccount(t, a, b)
 	os.MkdirAll(b.f.dir(), 0o700)
-	const old = "satmux-kept-sjc-aaaaaa"
-	b.f.writeFile("kept-app", old)
+	// This Mac already has an older record of the same app; the import overwrites it before the last write fails.
+	b.f.writeFile("id-"+k.App, "older-id")
+	b.f.writeFile("key-"+k.App, "older-key-hash")
 	b.f.writeFile("kept-endpoint", "198.51.100.7 8443")
-	b.f.writeFile("id-"+old, "id-"+old)
-	os.Mkdir(filepath.Join(b.f.dir(), "owned-apps"), 0o700) // recording the app as ours fails last
+	os.Mkdir(filepath.Join(b.f.dir(), "kept-app"), 0o700)
 	if err := b.f.ImportKept(context.Background(), bundle, noInstall); err == nil {
 		t.Fatal("the import was expected to fail")
 	}
-	if got := b.f.readFile("kept-app"); got != old {
-		t.Errorf("kept-app = %q, want %q", got, old)
-	}
-	if got := b.f.readFile("kept-endpoint"); got != "198.51.100.7 8443" {
-		t.Errorf("kept-endpoint = %q", got)
-	}
-	if b.f.readFile("id-"+k.App) != "" {
-		t.Error("the new node's id stayed recorded")
+	for n, want := range map[string]string{"id-" + k.App: "older-id", "key-" + k.App: "older-key-hash", "kept-endpoint": "198.51.100.7 8443"} {
+		if got := b.f.readFile(n); got != want {
+			t.Errorf("%s = %q, want %q", n, got, want)
+		}
 	}
 }
 

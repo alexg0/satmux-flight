@@ -546,7 +546,7 @@ func TestDoctorShowsLeftoversAlongsideAKeptNodeWhoseMachineFails(t *testing.T) {
 	t.Setenv("SATMUX_FLIGHT_CAPTIVE_URL", web.URL)
 	t.Setenv("SATMUX_FLIGHT_IPINFO_URL", web.URL)
 	_, out, _ := run("doctor")
-	for _, want := range []string{"leftover nodes", "kept node"} {
+	for _, want := range []string{"leftover nodes", "1 old satmux node", "kept node"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("doctor lacks %q:\n%s", want, out)
 		}
