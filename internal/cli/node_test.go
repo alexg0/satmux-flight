@@ -1,13 +1,17 @@
 package cli
 
 import (
+	"bytes"
+	"context"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -179,15 +183,9 @@ func TestNodesListsKeptNodeApartAndDeleteSkipsIt(t *testing.T) {
 
 // Intent (captain): doctor shows the kept node, whether its port answers, and its idle cost.
 func TestDoctorShowsKeptNodePortAndCost(t *testing.T) {
-	home, app := keepNode(t)
-	// The kept port is fixed, so the stand-in relay must hold 127.0.0.1:8443.
-	ln, err := net.Listen("tcp", "127.0.0.1:8443")
-	if err != nil {
-		t.Skipf("127.0.0.1:8443 is in use: %v", err)
-	}
+	_, app := keepNode(t)
+	ln := standInRelay(t)
 	defer ln.Close()
-	ep := filepath.Join(stateDir(home), "fly", "kept-endpoint")
-	os.WriteFile(ep, []byte("127.0.0.1 8443\n"), 0o600)
 
 	cfg, _ := testApp().load(nil)
 	be, _ := testApp().buildBackend(cfg)
@@ -230,13 +228,9 @@ func TestDoctorShowsKeptNodePortAndCost(t *testing.T) {
 // Intent (review): the doctor command itself shows the kept node and its port, and its shareable report leaves
 // no kept app name behind, for this computer's kept node or one made elsewhere.
 func TestDoctorCommandShowsKeptNodeAndRedactsItsNames(t *testing.T) {
-	home, app := keepNode(t)
-	ln, err := net.Listen("tcp", "127.0.0.1:8443")
-	if err != nil {
-		t.Skipf("127.0.0.1:8443 is in use: %v", err)
-	}
+	_, app := keepNode(t)
+	ln := standInRelay(t)
 	defer ln.Close()
-	os.WriteFile(filepath.Join(stateDir(home), "fly", "kept-endpoint"), []byte("127.0.0.1 8443\n"), 0o600)
 	f, _ := os.OpenFile(filepath.Join(os.Getenv("FAKE_DIR"), "apps"), os.O_APPEND|os.O_WRONLY, 0o600)
 	f.WriteString("satmux-kept-sjc-aaaaaa\n")
 	f.Close()
@@ -254,7 +248,7 @@ func TestDoctorCommandShowsKeptNodeAndRedactsItsNames(t *testing.T) {
 		}
 	}
 	_, shared, _ := run("doctor", "--report")
-	for _, bad := range []string{app, "satmux-kept-sjc-aaaaaa", "127.0.0.1 "} {
+	for _, bad := range []string{app, "satmux-kept-sjc-aaaaaa", "203.0.113."} {
 		if strings.Contains(shared, bad) {
 			t.Errorf("--report leaked %q:\n%s", bad, shared)
 		}
@@ -303,38 +297,113 @@ func TestSecondMacReusesTheNodeAfterCLIImport(t *testing.T) {
 	}
 }
 
-// Intent (captain): up --temp makes a throwaway node, and a client that is already running against a kept node
-// refuses to switch to the other kind before any backend work.
-func TestUpTempMakesAThrowawayNodeAndKeptSessionRefusesIt(t *testing.T) {
+// Intent (captain): `up --temp` makes a throwaway node even though a kept one exists, and leaves the kept one alone.
+func TestUpTempCommandMakesAThrowawayNodeNotTheKeptOne(t *testing.T) {
 	_, app := keepNode(t)
-	cfg, _ := testApp().load(nil)
-	be, _ := testApp().buildBackend(cfg)
-	key, _, _ := keys.LoadOrCreate(cfg.Paths.Key)
-	temp, err := upMode(true, false, nil)
-	if err != nil || !temp {
-		t.Fatalf("upMode(--temp) = %v %v", temp, err)
+	busy, err := net.Listen("tcp", "127.0.0.1:0") // makes `up` stop right after it has a node
+	if err != nil {
+		t.Fatal(err)
 	}
-	be.(*fly.Fly).Temp = temp
-	ep, err := be.Up(t.Context(), key.Encode())
-	if err != nil || !fly.NameRE.MatchString(ep.ID) || ep.ID == app {
-		t.Fatalf("up --temp: %+v %v", ep, err)
+	defer busy.Close()
+	_, port, _ := net.SplitHostPort(busy.Addr().String())
+	run("config", "set", "http_port", port)
+	os.Remove(filepath.Join(os.Getenv("FAKE_DIR"), "calls.log"))
+	run("up", "--temp", "--no-route")
+	calls := readTestFile(t, filepath.Join(os.Getenv("FAKE_DIR"), "calls.log"))
+	if !strings.Contains(calls, "apps create satmux-temp-") {
+		t.Errorf("up --temp made no throwaway node:\n%s", calls)
 	}
-	for name, c := range map[string]struct {
-		temp, working bool
-		old           *session
-		want          bool
-		refused       bool
-	}{
-		"fresh start":                 {false, false, nil, false, false},
-		"renew kept":                  {false, true, &session{ID: app}, false, false},
-		"renew temp stays temp":       {false, true, &session{ID: "satmux-temp-lhr-0a1b2c"}, true, false},
-		"--temp renews a temp node":   {true, true, &session{ID: "satmux-temp-lhr-0a1b2c"}, true, false},
-		"--temp while kept is in use": {true, true, &session{ID: app}, false, true},
-	} {
-		got, err := upMode(c.temp, c.working, c.old)
-		if (err != nil) != c.refused || (err == nil && got != c.want) {
-			t.Errorf("%s: upMode = %v, %v", name, got, err)
-		}
+	if strings.Contains(calls, "apps destroy "+app) || !strings.Contains(fakeApps(t), app) {
+		t.Errorf("the kept node was touched:\n%s", calls)
+	}
+}
+
+// Intent (captain): a client running against the kept node refuses `up --temp` before any Fly call.
+func TestUpTempCommandRefusedWhileTheKeptNodeIsInUse(t *testing.T) {
+	home, app := keepNode(t)
+	endpoint := runningKeptClient(t, home, app)
+	before := readTestFile(t, endpoint)
+	os.Remove(filepath.Join(os.Getenv("FAKE_DIR"), "calls.log"))
+	code, _, errOut := run("up", "--temp", "--no-route")
+	if code == 0 || !strings.Contains(errOut, "up --temp") {
+		t.Fatalf("up --temp while kept is in use: %d\n%s", code, errOut)
+	}
+	if b, err := os.ReadFile(filepath.Join(os.Getenv("FAKE_DIR"), "calls.log")); err == nil && strings.Contains(string(b), "apps ") {
+		t.Errorf("Fly was reached before the refusal:\n%s", b)
+	}
+	if got := readTestFile(t, endpoint); got != before {
+		t.Errorf("the client's record changed")
+	}
+}
+
+// Intent (review): only a Fly session can be on the kept node. An ssh host or plugin node id that happens to look
+// like a kept name is an ordinary session: renewal keeps its kind and `off` still ends it through its backend.
+func TestKeptModeAppliesOnlyToFlySessions(t *testing.T) {
+	flySess := &session{Pins: map[string]string{"backend": "fly"}, ID: "satmux-kept-lhr-0a1b2c"}
+	sshSess := &session{Pins: map[string]string{"backend": "ssh"}, ID: "satmux-kept-lhr-0a1b2c"}
+	if got, err := upMode(false, true, flySess); err != nil || got {
+		t.Errorf("renewing the kept node: %v %v", got, err)
+	}
+	if _, err := upMode(true, true, flySess); err == nil {
+		t.Error("--temp over a kept session was allowed")
+	}
+	if got, err := upMode(true, true, sshSess); err != nil || !got {
+		t.Errorf("an ssh session named like a kept node was treated as kept: %v %v", got, err)
+	}
+	if keptFlySession(sshSess) || !keptFlySession(flySess) {
+		t.Error("keptFlySession scope")
+	}
+}
+
+// Intent (review): a failed start on the kept node leaves a hold; that hold says nothing about an unrelated
+// throwaway node, whose overdue delete the reaper still runs.
+func TestReaperRunsADueTempDeleteDespiteAKeptStartHold(t *testing.T) {
+	home, fake, app := heldFlyApp(t)
+	st := stateDir(home)
+	os.WriteFile(filepath.Join(st, "fly", "destroy-at"), []byte("1 "+app+"\n"), 0o600)
+	writeSession(st, &session{Pins: map[string]string{"backend": "fly"}, ID: "satmux-kept-lhr-0a1b2c", Keep: true})
+	if code, _, errOut := run("_reap"); code != 0 || !destroyed(fake) {
+		t.Fatalf("reaper: exit %d destroyed=%v\n%s", code, destroyed(fake), errOut)
+	}
+}
+
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+func (s *syncBuffer) String() string { s.mu.Lock(); defer s.mu.Unlock(); return s.b.String() }
+
+// Intent (review): node drop deletes only the name and id the person was shown. If the record changes while it
+// waits for the answer, nothing is deleted.
+func TestNodeDropDeletesNothingWhenTheConfirmedTargetChanges(t *testing.T) {
+	home, app := keepNode(t)
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stdin
+	os.Stdin = r
+	defer func() { os.Stdin = old; r.Close() }()
+	var out, errBuf syncBuffer
+	done := make(chan int, 1)
+	go func() { done <- Run("test", []string{"node", "drop"}, &out, &errBuf) }()
+	for i := 0; !strings.Contains(errBuf.String(), "Delete the kept node") && i < 200; i++ {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !strings.Contains(errBuf.String(), "Delete the kept node") {
+		t.Fatal("drop never asked")
+	}
+	os.WriteFile(filepath.Join(stateDir(home), "fly", "id-"+app), []byte("another-id\n"), 0o600)
+	w.WriteString("y\n")
+	w.Close()
+	if code := <-done; code == 0 || !strings.Contains(fakeApps(t), app) {
+		t.Errorf("exit %d; apps:\n%s", code, fakeApps(t))
 	}
 }
 
@@ -484,10 +553,21 @@ func TestNodesWithoutKeptNodeKeepsTheOriginalListing(t *testing.T) {
 		t.Errorf("cost hint lost: %s", errOut)
 	}
 
-	keepNode(t)
+	home, _ := keepNode(t)
+	const temp = "satmux-temp-lax-abcdef"
 	f, _ := os.OpenFile(filepath.Join(os.Getenv("FAKE_DIR"), "apps"), os.O_APPEND|os.O_WRONLY, 0o600)
-	f.WriteString("satmux-temp-lax-abcdef\n")
+	f.WriteString("satmux-temp-lax-abc123\n" + temp + "\n")
 	f.Close()
+	// temp is this computer's current throwaway node, and its machine read fails
+	fd := filepath.Join(stateDir(home), "fly")
+	for n, v := range map[string]string{"current-app": temp, "id-" + temp: "id-" + temp} {
+		os.WriteFile(filepath.Join(fd, n), []byte(v+"\n"), 0o600)
+	}
+	og, _ := os.OpenFile(filepath.Join(fd, "owned-apps"), os.O_APPEND|os.O_WRONLY, 0o600)
+	og.WriteString(temp + "\n")
+	og.Close()
+	ln := standInRelay(t)
+	defer ln.Close()
 	t.Setenv("FAKE_FAIL", "machine list")
 	code, out, _ := run("nodes")
 	if code != 0 || !strings.Contains(out, "satmux-temp-lax-abcdef") || !strings.Contains(out, "machine unknown") {
@@ -536,19 +616,90 @@ func TestNodeImportKeepsTheOwnKeyWhenItFails(t *testing.T) {
 // Intent (review): one failing read does not hide the rest of the node report; the temporary-node status and
 // leftovers still show when the kept node's machine cannot be read.
 func TestDoctorShowsLeftoversAlongsideAKeptNodeWhoseMachineFails(t *testing.T) {
-	keepNode(t)
+	home, _ := keepNode(t)
+	const temp = "satmux-temp-lax-abcdef"
 	f, _ := os.OpenFile(filepath.Join(os.Getenv("FAKE_DIR"), "apps"), os.O_APPEND|os.O_WRONLY, 0o600)
-	f.WriteString("satmux-temp-lax-abcdef\n")
+	f.WriteString("satmux-temp-lax-abc123\n" + temp + "\n")
 	f.Close()
+	// temp is this computer's current throwaway node, and its machine read fails
+	fd := filepath.Join(stateDir(home), "fly")
+	for n, v := range map[string]string{"current-app": temp, "id-" + temp: "id-" + temp} {
+		os.WriteFile(filepath.Join(fd, n), []byte(v+"\n"), 0o600)
+	}
+	og, _ := os.OpenFile(filepath.Join(fd, "owned-apps"), os.O_APPEND|os.O_WRONLY, 0o600)
+	og.WriteString(temp + "\n")
+	og.Close()
+	ln := standInRelay(t)
+	defer ln.Close()
 	t.Setenv("FAKE_FAIL", "machine list")
 	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("Success")) }))
 	defer web.Close()
 	t.Setenv("SATMUX_FLIGHT_CAPTIVE_URL", web.URL)
 	t.Setenv("SATMUX_FLIGHT_IPINFO_URL", web.URL)
 	_, out, _ := run("doctor")
-	for _, want := range []string{"leftover nodes", "1 old satmux node", "kept node"} {
+	for _, want := range []string{"leftover nodes", "1 old satmux node", "kept node port", "answers"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("doctor lacks %q:\n%s", want, out)
 		}
+	}
+}
+
+// standInRelay listens on a free local port and points the doctor's port probe at it, because the kept node's
+// real port is fixed and may belong to another program. The probe itself still dials a TCP address.
+func standInRelay(t *testing.T) net.Listener {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := probeKept
+	probeKept = func(ctx context.Context, k fly.KeptInfo, d time.Duration) error {
+		host, port, _ := net.SplitHostPort(ln.Addr().String())
+		k.Host = host
+		k.Port, _ = strconv.Atoi(port)
+		return fly.ProbeKept(ctx, k, d)
+	}
+	t.Cleanup(func() { probeKept = old })
+	return ln
+}
+
+// Intent (review): a forced import never swaps the relay key under a running client, whose restarts would then
+// read a key the node it was started for does not accept; after `off` the same import succeeds.
+func TestForcedImportRefusesWhileAClientRuns(t *testing.T) {
+	_, _ = keepNode(t)
+	bundle := filepath.Join(t.TempDir(), "b.json")
+	if code, _, errOut := run("node", "export", bundle); code != 0 {
+		t.Fatal(errOut)
+	}
+	home := setup(t)
+	cfg, _ := testApp().load(nil)
+	own, _, err := keys.LoadOrCreate(cfg.Paths.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := stateDir(home)
+	if err := writeSession(st, &session{Pins: pinsOf(cfg), Addr: "203.0.113.5:8443", ID: "satmux-temp-lax-abcdef"}); err != nil {
+		t.Fatal(err)
+	}
+	c := exec.Command("bash", "-c", `exec -a "$0" sleep 60`, "satmux-flight _daemon --addr 203.0.113.5:8443 --http "+httpAddr(cfg))
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go c.Wait()
+	t.Cleanup(func() { c.Process.Kill() })
+	time.Sleep(300 * time.Millisecond)
+	if err := writePIDFile(filepath.Join(st, "client.pid"), c.Process.Pid); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errOut := run("node", "import", "--force", bundle); code == 0 || !strings.Contains(errOut, "off") {
+		t.Fatalf("a running client's key was replaced: %d %s", code, errOut)
+	}
+	if again, _, _ := keys.LoadOrCreate(cfg.Paths.Key); again.Token != own.Token {
+		t.Error("the key changed under a running client")
+	}
+	c.Process.Kill()
+	time.Sleep(300 * time.Millisecond)
+	if code, _, errOut := run("node", "import", "--force", bundle); code != 0 {
+		t.Errorf("import after the client stopped: %d %s", code, errOut)
 	}
 }

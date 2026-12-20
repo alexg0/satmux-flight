@@ -140,8 +140,8 @@ request whose result is not yet visible stays pending: later `up` runs wait inst
 only `nodes --delete` forgets an unconfirmed create, of a throwaway node or of the kept node, after ten minutes and on its own yes/no question (`--yes` answers it); an interrupted `node keep` is tracked separately and never holds throwaway nodes. A kept create that Fly later confirms is settled by the next `node keep`; an app that appears under a proposed name without this tool's recorded id is never adopted or deleted automatically. Fly apps are deleted only while they still have the
 id recorded when this tool created them.
 
-Join the Wi-Fi and pass its sign-in page first. Running `up` again in the air reuses the node and cancels a pending
-delete of a throwaway node (the kept node has none). `satmux-flight status` shows the client, the node, the proxies and the time left.
+Join the Wi-Fi and pass its sign-in page first. Running `up` again in the air reuses the node; for a throwaway node it also cancels a pending
+delete (the kept node has none, and reusing it leaves a throwaway node's schedule as it was). `satmux-flight status` shows the client, the node, the proxies and the time left.
 
 ```
 satmux-flight off          # restore settings, stop the client, delete a throwaway node in 30 minutes
@@ -151,14 +151,14 @@ satmux-flight off 0        # ... or delete it now; a kept node is never deleted 
 `off` ends the session that `up` started, on the same backend, even if you changed the config or flags since. It restores
 the Mac's settings before it stops the client, so the Mac is never pointed at a dead proxy; if the node cannot be ended
 it says so, keeps what it needs, and running `off` again retries. The 30
-minute delay lets you run `up` again without making a new node. If the laptop sleeps through the delete, the next `up`
-or `nodes --delete` removes the old node. If an `up` fails after it confirmed making a node, it deletes that node again before
+minute delay lets you run `up` again without making a new node. If the laptop sleeps through the delete of a throwaway node, the next `up` that makes or reuses a throwaway node,
+or `nodes --delete`, removes the old node (an `up` that reuses the kept node leaves that schedule alone). If an `up` fails after it confirmed making a node, it deletes that node again before
 exiting; if it cannot, `off` finishes the job. A node `up` only found (a reused Fly app or relay), or one it cannot
 confirm making, is held: the hold is written before `up` asks the backend for anything, it survives `off` (also a second
 `off --now`), and no `off` or auto-off ends the node. A successful `up` lifts it. What to do depends on the backend: a
 leftover Fly node appears in `satmux-flight nodes`, and `nodes --delete` ends the ones you confirm (it also releases a
-create it could not confirm, after asking); the verified current Fly app is never offered there, so end it with
-`fly apps destroy <app>` or keep using it with `up`, and an app whose identity Fly cannot confirm is never named for deleting; an ssh relay keeps running on its server until you stop it there;
+create it could not confirm, after asking); the verified current throwaway Fly app is never offered there, so end it with
+`fly apps destroy <app>` or keep using it with `up`; the kept node is ended only with `node drop`, and an app whose identity Fly cannot confirm is never named for deleting; an ssh relay keeps running on its server until you stop it there;
 a manual relay is never started or stopped by satmux-flight; a plugin node is reviewed with the plugin's own tools.
 When you have dealt with the node, `satmux-flight off --release` clears the hold without ending anything.
 

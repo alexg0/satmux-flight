@@ -940,7 +940,7 @@ func (f *Fly) Down(ctx context.Context, delay time.Duration) (string, error) {
 			return "", err
 		}
 	}
-	return fmt.Sprintf("%s will be deleted at %s; `satmux-flight up` before then cancels it", app, at.Format("15:04")), nil
+	return fmt.Sprintf("%s will be deleted at %s; `satmux-flight up` (with no kept node, or `up --temp`) before then cancels it", app, at.Format("15:04")), nil
 }
 
 func (f *Fly) Destroy(ctx context.Context) error {

@@ -221,7 +221,7 @@ func (a *App) buildBackend(cfg *config.Config) (backend.Backend, error) {
 			Org: cfg.Get("fly.org"), Region: cfg.Get("fly.region"), KeptRegion: cfg.Get("fly.kept_region"), Image: cfg.Get("fly.image"),
 			Version: a.Version, MemoryMB: cfg.Int("fly.memory_mb"), Port: cfg.Int("port"),
 			StateDir: cfg.Paths.State, LinuxBinary: os.Getenv("SATMUX_FLIGHT_LINUX_BINARY"),
-			Held:  func() bool { return sessionHeld(cfg.Paths.State) },
+			Held:  func() bool { return sessionHeldOnTemp(cfg.Paths.State) },
 			Spawn: func() error { return a.spawnReaper(cfg) },
 			Log:   func(f string, v ...any) { a.say(cfg, f, v...) },
 		}, nil

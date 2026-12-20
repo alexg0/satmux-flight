@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"fmt"
-	"github.com/alexg0/satmux-flight/internal/fly"
 	"os"
 	"runtime"
 	"time"
@@ -154,7 +153,7 @@ func (a *App) teardown(ctx context.Context, cfg *config.Config, delay time.Durat
 	if sess != nil && sess.Keep {
 		// A failed start that did not confirm making this node left it for review; no teardown ends it.
 		a.say(cfg, "the node was kept: this tool did not confirm making it. %s", a.reviewHint(cfg))
-	} else if sess != nil && fly.KeptNameRE.MatchString(sess.ID) {
+	} else if keptFlySession(sess) {
 		// Ending a kept session leaves the node; running Down here would postpone or run an unrelated
 		// temporary node's scheduled delete.
 		a.say(cfg, "the kept node %s stays; `satmux-flight node drop` deletes it", sess.ID)

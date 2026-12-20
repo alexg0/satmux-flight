@@ -131,8 +131,14 @@ func (f *Fly) upKept(ctx context.Context, rows [][2]string, key string) (ep back
 		return missing("no runnable machine")
 	}
 	if ip != k.Host {
-		// Only the local copy of what Fly just showed: exports read this copy.
-		_ = f.writeKeptEndpoint(ip, keptPort)
+		// Exports read this local copy, so a start that could not record the address Fly shows now would let
+		// export publish the old one: refuse instead of succeeding quietly.
+		if err := f.writeKeptEndpoint(ip, keptPort); err != nil {
+			e := backend.Errf(backend.ExitBackend, "check that the state folder is writable, then run `satmux-flight up` again",
+				"the kept node %s now answers at %s but this computer could not record it: %v", k.App, ip, err)
+			e.Untouched = true
+			return ep, false, e
+		}
 	}
 	return backend.Endpoint{Host: ip, Port: keptPort, ID: k.App}, true, nil
 }
@@ -150,8 +156,12 @@ func (f *Fly) Keep(ctx context.Context, key string) (k KeptInfo, created bool, e
 	if err != nil {
 		return k, false, err // cannot see Fly: never guess "none" and create a duplicate
 	}
-	if p, _ := f.stamped(keptProposal); p != "" && f.owned(p) && f.sameApp(rows, p) {
-		// The create finished (its id is recorded as ours) and only the cleanup of the hold was interrupted.
+	if p, _ := f.stamped(keptProposal); p != "" && f.sameApp(rows, p) {
+		// The create finished: Fly lists the app with the id this tool recorded when it made it. Only the
+		// later records (ownership, pointer, hold cleanup) may be missing, so they are completed, never remade.
+		if err := f.addOwned(p); err != nil {
+			return k, false, err
+		}
 		if f.Kept() == nil {
 			if err := f.writeFile("kept-app", p); err != nil {
 				return k, false, err
@@ -320,16 +330,30 @@ func (f *Fly) ImportKept(ctx context.Context, b Bundle, install func() (restore 
 		return backend.Errf(backend.ExitBackend, "export a fresh bundle from the computer that made the node",
 			"%s in this Fly account is not the app the bundle was made for (its id differs); nothing was changed", b.App)
 	}
+	// The address recorded is the one Fly shows now, never the bundle's, which may be older than a refresh.
+	ip, err := f.ipv4(ctx, b.App)
+	if err != nil {
+		return err
+	}
+	if ip == "" {
+		return backend.Errf(backend.ExitBackend, "ask whoever made the node to run `satmux-flight node keep` there, then export again",
+			"%s has no IPv4 address in this Fly account, so there is nothing to connect to", b.App)
+	}
+	undoRecords, err := f.snapshot("id-"+b.App, "owned-apps", "key-"+b.App, "kept-endpoint", "kept-app")
+	if err != nil {
+		return err
+	}
 	restore, err := install()
 	if err != nil {
 		return err
 	}
-	undoRecords := f.snapshot("id-"+b.App, "owned-apps", "key-"+b.App, "kept-endpoint", "kept-app")
 	defer func() {
 		if err == nil {
 			return
 		}
-		undoRecords()
+		for _, rerr := range undoRecords() {
+			err = fmt.Errorf("%w; and an earlier record could not be put back: %v", err, rerr)
+		}
 		if rerr := restore(); rerr != nil {
 			err = fmt.Errorf("%w; and the earlier relay key could not be put back: %v", err, rerr)
 		}
@@ -343,7 +367,7 @@ func (f *Fly) ImportKept(ctx context.Context, b Bundle, install func() (restore 
 	if err := f.writeFile("key-"+b.App, keyHash(b.Key)); err != nil {
 		return err
 	}
-	if err := f.writeKeptEndpoint(b.Address, keptPort); err != nil {
+	if err := f.writeKeptEndpoint(ip, keptPort); err != nil {
 		return err
 	}
 	return f.writeFile("kept-app", b.App)
@@ -483,9 +507,10 @@ func (f *Fly) KeyMatches(app, key string) bool {
 	return f.readFile("key-"+app) == keyHash(key)
 }
 
-// snapshot remembers the named state files and returns a function that puts each back exactly as it was, or
-// removes it if it did not exist, so a failed multi-file update leaves the old record intact.
-func (f *Fly) snapshot(names ...string) func() {
+// snapshot remembers the named state files and returns a function that puts back each one that has changed
+// since, or removes it if it did not exist, returning every failure. A file that cannot be read is an error:
+// it is never taken for an absent one, since restoring it as absent would delete a record.
+func (f *Fly) snapshot(names ...string) (func() []error, error) {
 	type saved struct {
 		name string
 		data []byte
@@ -494,18 +519,30 @@ func (f *Fly) snapshot(names ...string) func() {
 	var all []saved
 	for _, n := range names {
 		d, err := os.ReadFile(filepath.Join(f.dir(), n))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("cannot read the record %s, so nothing was changed: %w", n, err)
+		}
 		all = append(all, saved{n, d, err == nil})
 	}
-	return func() {
+	return func() []error {
+		var errs []error
 		for _, sv := range all {
 			p := filepath.Join(f.dir(), sv.name)
-			if sv.had {
-				_ = os.WriteFile(p, sv.data, 0o600)
-			} else {
-				_ = os.Remove(p)
+			cur, err := os.ReadFile(p)
+			switch {
+			case err == nil && sv.had && string(cur) == string(sv.data):
+			case sv.had:
+				if err := os.WriteFile(p, sv.data, 0o600); err != nil {
+					errs = append(errs, fmt.Errorf("%s: %w", sv.name, err))
+				}
+			case err == nil:
+				if err := os.Remove(p); err != nil {
+					errs = append(errs, fmt.Errorf("%s: %w", sv.name, err))
+				}
 			}
 		}
-	}
+		return errs
+	}, nil
 }
 
 // KeptSnapshot reads the recorded kept node's name, address and Fly id together under the node lock, so no

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/alexg0/satmux-flight/internal/fly"
 	"net/http"
 	"os"
 	"os/exec"
@@ -176,11 +177,19 @@ func readSessionStrict(state string) (*session, error) {
 	return &s, nil
 }
 
-// sessionHeld is true while a node is held for review, and also when the record cannot be read, because then
-// it cannot be known that nothing is.
-func sessionHeld(state string) bool {
+// keptFlySession is true for a session that runs on this tool's kept Fly node. The name alone is not enough: an
+// ssh host or a plugin's node id is chosen by someone else and may look the same.
+func keptFlySession(s *session) bool {
+	return s != nil && s.Pins["backend"] == "fly" && fly.KeptNameRE.MatchString(s.ID)
+}
+
+// sessionHeldOnTemp is true while a node is held for review, and also when the record cannot be read, because
+// then it cannot be known that nothing is. It answers for a throwaway node's scheduled delete: a hold that belongs to a session on
+// the kept node says nothing about an unrelated throwaway node; an unreadable record or a hold that names no
+// node still holds.
+func sessionHeldOnTemp(state string) bool {
 	s, err := readSessionStrict(state)
-	return err != nil || s != nil && s.Keep
+	return err != nil || s != nil && s.Keep && !keptFlySession(s)
 }
 
 func writeSession(state string, s *session) error {

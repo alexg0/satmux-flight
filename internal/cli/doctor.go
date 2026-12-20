@@ -344,6 +344,10 @@ func (a *App) checkNode(cfg *config.Config, be backend.Backend, berr, login erro
 			}
 			return
 		}
+		// The kept node's reads get their own time, so a slow temporary node cannot use up the time they need.
+		var keptCancel context.CancelFunc
+		ctx, keptCancel = context.WithTimeout(context.Background(), 70*time.Second)
+		defer keptCancel()
 		nodes, kept := f.OverviewFrom(r)
 		left := 0
 		for _, n := range nodes {
@@ -432,6 +436,9 @@ func (a *App) offerFixes(rep doctor.Report) {
 
 // checkKept reports the kept node, whether its port answers, and what it costs idle. Dialing the port wakes a
 // stopped machine for a few seconds, which is the point: it shows the node answers a first connection.
+// probeKept dials the kept node's relay port; tests point it at a stand-in listener, since the real port is fixed.
+var probeKept = fly.ProbeKept
+
 func (a *App) checkKept(ctx context.Context, f *fly.Fly, st fly.KeptState, add, addRaw adder) {
 	for _, o := range st.Others {
 		add(doctor.Warn, "kept node elsewhere", o+" is in this Fly account but was not made by this computer; this tool never deletes it", "satmux-flight node import <bundle>")
@@ -451,7 +458,11 @@ func (a *App) checkKept(ctx context.Context, f *fly.Fly, st fly.KeptState, add, 
 	addRaw(doctor.OK, "kept node", fmt.Sprintf("%s %s port %d, machine %s; %s", k.App, k.Host, k.Port, f.KeptMachine(ctx, k.App), fly.KeptIdleCost), "")
 	pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if err := fly.ProbeKept(pctx, *k, 25*time.Second); err != nil {
+	if err := probeKept(pctx, *k, 25*time.Second); err != nil {
+		if ctx.Err() != nil { // the time ran out before the node was asked: that is not a closed port
+			addRaw(doctor.Warn, "kept node port", "not tested: the time for this check ran out before the port was tried", "satmux-flight doctor")
+			return
+		}
 		addRaw(doctor.Warn, "kept node port", fmt.Sprintf("%s does not answer (%v)", relayAddr(k.Host, k.Port), err), "satmux-flight up")
 	} else {
 		addRaw(doctor.OK, "kept node port", relayAddr(k.Host, k.Port)+" answers", "")

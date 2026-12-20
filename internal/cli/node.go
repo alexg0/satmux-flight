@@ -229,6 +229,17 @@ func (n *NodeImportCmd) Run(a *App) error {
 		if had && strings.TrimSpace(string(old)) != b.Key && !n.Force {
 			return nil, usageErr("this Mac already has a different relay key at %s; add --force to replace it (a node made with it becomes a leftover)", cfg.Paths.Key)
 		}
+		if had && strings.TrimSpace(string(old)) != b.Key {
+			// A running client rereads the key file whenever its supervisor restarts it, so changing the key
+			// under it would stop it connecting to the address it was started for.
+			sess, serr := readSessionStrict(cfg.Paths.State)
+			if serr != nil {
+				return nil, usageErr("the session record cannot be read, so it is not known whether a client is running; the key was not replaced: %v", serr)
+			}
+			if sess != nil && daemonPIDAt(cfg, "127.0.0.1:"+sess.Pins["http_port"]) != 0 {
+				return nil, usageErr("a client is running with this Mac's current relay key; run `satmux-flight off` before replacing the key")
+			}
+		}
 		if err := os.MkdirAll(filepath.Dir(cfg.Paths.Key), 0o700); err != nil {
 			return nil, err
 		}

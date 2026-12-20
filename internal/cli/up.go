@@ -153,7 +153,7 @@ func (u *UpCmd) Run(a *App) error {
 		// After a hold, an overdue scheduled delete is not run: the app is reused or left for review.
 		f.KeepOverdue = old != nil && old.Keep
 		f.Temp = useTemp
-		if working && fly.KeptNameRE.MatchString(old.ID) {
+		if working && keptFlySession(old) {
 			f.RenewKept = old.ID // a renewal never moves a running client to another node
 		}
 	}
@@ -282,7 +282,7 @@ func upMode(temp, working bool, old *session) (bool, error) {
 	if !working {
 		return temp, nil
 	}
-	kept := fly.KeptNameRE.MatchString(old.ID)
+	kept := keptFlySession(old)
 	if temp && kept {
 		return false, usageErr("the client is running against the kept node %s; run `satmux-flight off`, then `up --temp`", old.ID)
 	}

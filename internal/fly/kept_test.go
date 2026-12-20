@@ -397,8 +397,23 @@ func TestImportKeptRefusesAReplacementApp(t *testing.T) {
 	}
 }
 
-// Intent (review): import keeps the Mac's own key unless the whole import succeeds, and says if it cannot put
-// it back.
+// lockedPointer makes the last record an import writes, the kept-app pointer, unwritable, so the import fails
+// after it has already overwritten the earlier ones.
+func lockedPointer(t *testing.T, r *rig, app string) {
+	t.Helper()
+	os.MkdirAll(r.f.dir(), 0o700)
+	r.f.writeFile("kept-app", app)
+	if err := os.Chmod(filepath.Join(r.f.dir(), "kept-app"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(filepath.Join(r.f.dir(), "kept-app"), 0o600) })
+	if err := os.WriteFile(filepath.Join(r.f.dir(), "kept-app"), nil, 0o600); err == nil {
+		t.Skip("the file mode does not stop writes here (running as a user that ignores it)")
+	}
+}
+
+// Intent (review): import keeps the Mac's own key unless the whole import succeeds, says if it cannot put it
+// back, and leaves the Mac's earlier key, pointer and ownership record as they were.
 func TestImportKeptRestoresTheKeyWhenRecordingFails(t *testing.T) {
 	a := newRig(t)
 	k := a.keep()
@@ -406,24 +421,67 @@ func TestImportKeptRestoresTheKeyWhenRecordingFails(t *testing.T) {
 	bundle := Bundle{Version: 1, App: k.App, ID: id, Address: k.Host, Port: k.Port, Token: "t", Pin: "p", Key: testKey}
 	b := newRig(t)
 	sharedAccount(t, a, b)
+	lockedPointer(t, b, k.App)
+	b.f.writeFile("owned-apps", "satmux-temp-lax-abcdef")
+	b.f.writeFile("id-"+k.App, "older-id")
 	restored := false
-	os.MkdirAll(b.f.dir(), 0o700)
-	os.Mkdir(filepath.Join(b.f.dir(), "owned-apps"), 0o700) // recording the app as ours fails
 	err := b.f.ImportKept(context.Background(), bundle, func() (func() error, error) {
 		return func() error { restored = true; return nil }, nil
 	})
-	if err == nil || !restored || b.f.Kept() != nil {
-		t.Errorf("err=%v restored=%v kept=%v", err, restored, b.f.Kept())
+	if err == nil || !restored {
+		t.Fatalf("err=%v restored=%v", err, restored)
+	}
+	if got := b.f.readFile("owned-apps"); got != "satmux-temp-lax-abcdef" {
+		t.Errorf("the ownership record changed: %q", got)
+	}
+	if got := b.f.readFile("kept-app"); got != k.App {
+		t.Errorf("the pointer changed: %q", got)
+	}
+	if got := b.f.readFile("id-" + k.App); got != "older-id" {
+		t.Errorf("the id changed: %q", got)
 	}
 	b2 := newRig(t)
 	sharedAccount(t, a, b2)
-	os.MkdirAll(b2.f.dir(), 0o700)
-	os.Mkdir(filepath.Join(b2.f.dir(), "owned-apps"), 0o700)
+	lockedPointer(t, b2, k.App)
 	err = b2.f.ImportKept(context.Background(), bundle, func() (func() error, error) {
 		return func() error { return os.ErrPermission }, nil
 	})
 	if err == nil || !strings.Contains(err.Error(), "could not be put back") {
 		t.Errorf("a failed restore must be reported: %v", err)
+	}
+}
+
+// Intent (review): a record that cannot be read stops the import before the key is touched, and is never taken
+// for an absent one.
+func TestImportKeptStopsOnAnUnreadableRecord(t *testing.T) {
+	a := newRig(t)
+	k := a.keep()
+	_, id := a.f.KeptID()
+	bundle := Bundle{Version: 1, App: k.App, ID: id, Address: k.Host, Port: k.Port, Token: "t", Pin: "p", Key: testKey}
+	b := newRig(t)
+	sharedAccount(t, a, b)
+	os.MkdirAll(b.f.dir(), 0o700)
+	os.Mkdir(filepath.Join(b.f.dir(), "owned-apps"), 0o700)
+	installed := false
+	err := b.f.ImportKept(context.Background(), bundle, func() (func() error, error) { installed = true; return noInstall() })
+	if err == nil || installed {
+		t.Errorf("err=%v installed=%v", err, installed)
+	}
+}
+
+// Intent (review): import records the address Fly shows, not the bundle's, which may predate a refresh.
+func TestImportKeptRecordsTheAddressFlyShows(t *testing.T) {
+	a := newRig(t)
+	k := a.keep()
+	_, id := a.f.KeptID()
+	bundle := Bundle{Version: 1, App: k.App, ID: id, Address: "198.51.100.9", Port: k.Port, Token: "t", Pin: "p", Key: testKey}
+	b := newRig(t)
+	sharedAccount(t, a, b)
+	if err := b.f.ImportKept(context.Background(), bundle, noInstall); err != nil {
+		t.Fatal(err)
+	}
+	if got := b.f.Kept(); got == nil || got.Host != k.Host {
+		t.Errorf("recorded %+v, want host %s", got, k.Host)
 	}
 }
 
@@ -532,8 +590,8 @@ func TestDropKeptRefusesAnUnconfirmedTarget(t *testing.T) {
 	}
 }
 
-// Intent (review): a failed import puts back every record it overwrote, so a Mac that already had a kept node
-// keeps that one rather than ending up with a half-written mix.
+// Intent (review): a failed import puts back every record it overwrote, so a Mac that already had a record of
+// the node keeps it rather than ending up with a half-written mix.
 func TestFailedImportRestoresEveryOverwrittenRecord(t *testing.T) {
 	a := newRig(t)
 	k := a.keep()
@@ -541,12 +599,10 @@ func TestFailedImportRestoresEveryOverwrittenRecord(t *testing.T) {
 	bundle := Bundle{Version: 1, App: k.App, ID: id, Address: k.Host, Port: k.Port, Token: "t", Pin: "p", Key: testKey}
 	b := newRig(t)
 	sharedAccount(t, a, b)
-	os.MkdirAll(b.f.dir(), 0o700)
-	// This Mac already has an older record of the same app; the import overwrites it before the last write fails.
+	lockedPointer(t, b, k.App)
 	b.f.writeFile("id-"+k.App, "older-id")
 	b.f.writeFile("key-"+k.App, "older-key-hash")
 	b.f.writeFile("kept-endpoint", "198.51.100.7 8443")
-	os.Mkdir(filepath.Join(b.f.dir(), "kept-app"), 0o700)
 	if err := b.f.ImportKept(context.Background(), bundle, noInstall); err == nil {
 		t.Fatal("the import was expected to fail")
 	}
@@ -563,13 +619,14 @@ func TestKeepSettlesAProposalForAnAppItVerifiedAsItsOwn(t *testing.T) {
 	r := newRig(t)
 	k := r.keep()
 	os.Remove(filepath.Join(r.f.dir(), "kept-app"))
+	os.Remove(filepath.Join(r.f.dir(), "owned-apps")) // the create failed between recording the id and ownership
 	r.f.writeFile(keptProposal, k.App+" "+itoa(r.now.Unix()))
 	before := r.count("apps create")
 	got, _, err := r.f.Keep(context.Background(), testKey)
 	if err != nil || got.App != k.App || r.count("apps create") != before {
 		t.Fatalf("keep: %+v %v (creates %d -> %d)", got, err, before, r.count("apps create"))
 	}
-	if r.f.readFile(keptProposal) != "" || r.f.readFile("kept-app") != k.App {
+	if !r.f.owned(k.App) || r.f.readFile(keptProposal) != "" || r.f.readFile("kept-app") != k.App {
 		t.Errorf("proposal=%q kept-app=%q", r.f.readFile(keptProposal), r.f.readFile("kept-app"))
 	}
 }
@@ -635,5 +692,22 @@ func TestRenewKeptFailsWhenTheNodeIsGone(t *testing.T) {
 	before := r.count("apps create")
 	if _, err := r.f.Up(context.Background(), testKey); err == nil || r.count("apps create") != before {
 		t.Errorf("renewal moved on: err=%v", err)
+	}
+}
+
+// Intent (review): when Fly shows a new address that this computer cannot record, reuse fails instead of
+// succeeding while export would still publish the old one.
+func TestUpFailsWhenTheNewKeptAddressCannotBeRecorded(t *testing.T) {
+	r := newRig(t)
+	r.keep()
+	r.f.writeFile("kept-endpoint", "198.51.100.7 8443")
+	p := filepath.Join(r.f.dir(), "kept-endpoint")
+	os.Chmod(p, 0o400)
+	t.Cleanup(func() { os.Chmod(p, 0o600) })
+	if os.WriteFile(p, nil, 0o600) == nil {
+		t.Skip("the file mode does not stop writes here")
+	}
+	if _, err := r.f.Up(context.Background(), testKey); err == nil {
+		t.Error("up succeeded without recording the address it used")
 	}
 }
