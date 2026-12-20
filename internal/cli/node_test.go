@@ -1098,7 +1098,9 @@ func doctorFetchLeavesKeptSessionAlone(t *testing.T, name string, damage func(*t
 import http.server, socket, sys, threading
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        if not self.path.endswith("/status"):
+        # A fetch through the client arrives as a proxy request; a bare "/" is another program on this machine
+        # probing the default port, which says nothing about this test.
+        if self.path != "/" and not self.path.endswith("/status"):
             open(sys.argv[5], "a").write(self.path + "\n")
         self.send_response(200); self.end_headers(); self.wfile.write(b"{}")
     def log_message(self, *a): pass
