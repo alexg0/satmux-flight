@@ -134,10 +134,12 @@ func printKept(a *App, f *fly.Fly, ctx context.Context, k fly.KeptState) bool {
 		fmt.Fprintf(a.Out, "kept node:\n%s  %s\n", k.Recorded.App, state)
 		if k.Recorded.Damaged != nil {
 			fmt.Fprintf(a.Out, "  expiry unknown: its lifecycle record cannot be trusted (%v); it is not used or exported until `satmux-flight node drop --forget` clears it\n", k.Recorded.Damaged)
+		} else if k.Recorded.Unconfirmed {
+			fmt.Fprintf(a.Out, "  expiry unknown: %v; it is not used or exported until then\n", k.Recorded.ExpiryUnknown())
 		}
 		if k.OnFly {
 			end := "expires " + expiryText(k.Recorded.Expires)
-			if k.Recorded.Damaged != nil {
+			if k.Recorded.ExpiryUnknown() != nil {
 				end = "expiry unknown"
 			} else if k.Recorded.Expired(time.Now()) {
 				end = "EXPIRED at " + expiryText(k.Recorded.Expires) + " and no longer used"

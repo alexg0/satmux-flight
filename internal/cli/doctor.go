@@ -248,7 +248,7 @@ func keptSessionUnusable(cfg *config.Config, be backend.Backend) string {
 	}
 	k := f.Kept()
 	switch {
-	case k == nil || sess.ID != k.App || k.Damaged != nil:
+	case k == nil || sess.ID != k.App || k.ExpiryUnknown() != nil:
 		return "unknown"
 	case k.Expired(time.Now()):
 		return "expired"
@@ -485,8 +485,12 @@ func (a *App) checkKept(ctx context.Context, f *fly.Fly, st fly.KeptState, add, 
 		addRaw(doctor.Warn, "kept node", k.App+" is recorded here but not in this login's list; a different login can hide an app that still bills", "satmux-flight node drop --forget")
 		return
 	}
-	if k.Damaged != nil {
-		addRaw(doctor.Warn, "kept node", fmt.Sprintf("%s has a lifecycle record that cannot be trusted, so its expiry is unknown and it is not used or probed: %v", k.App, k.Damaged), "satmux-flight node drop --forget")
+	if uerr := k.ExpiryUnknown(); uerr != nil {
+		fix := "satmux-flight node drop --forget"
+		if k.Damaged == nil {
+			fix = "satmux-flight node keep"
+		}
+		addRaw(doctor.Warn, "kept node", fmt.Sprintf("%s has an expiry that cannot be trusted, so it is not used or probed: %v", k.App, uerr), fix)
 		return
 	}
 	if k.Expired(time.Now()) {

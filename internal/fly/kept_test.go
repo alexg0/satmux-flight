@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/alexg0/satmux-flight/internal/backend"
 	"github.com/alexg0/satmux-flight/internal/keys"
 	"io"
 	"os"
@@ -739,7 +740,7 @@ func TestUpFailsWhenTheNewKeptAddressCannotBeRecorded(t *testing.T) {
 func bundleFor(t *testing.T, k KeptInfo, id, address string) Bundle {
 	kk, _ := keys.Decode(keptKey(t))
 	pin, _ := kk.Pin()
-	return Bundle{Version: 2, App: k.App, ID: id, Address: address, Port: k.Port, Token: kk.Token, Pin: pin, Cert: kk.Cert}
+	return Bundle{Version: 2, App: k.App, ID: id, Address: address, Port: k.Port, Token: kk.Token, Pin: pin, Cert: kk.Cert, Expires: k.Expires.Unix()}
 }
 
 var (
@@ -1527,6 +1528,9 @@ func TestJournalOnlyAppIsNeverAdoptedAsOneThisComputerMade(t *testing.T) {
 	if b.f.readFile(lifecycleFile) != "" {
 		t.Error("a non-maker lifecycle record was created")
 	}
+	if p := b.f.readFile("kept-app"); p != "" {
+		t.Errorf("the pointer was recreated for an app this computer did not make: %q", p)
+	}
 	for _, c := range b.calls()[calls:] {
 		if strings.HasPrefix(c, "secrets import") || strings.HasPrefix(c, "deploy") || strings.HasPrefix(c, "ips allocate") || strings.HasPrefix(c, "apps create") {
 			t.Errorf("the importer ran %q", c)
@@ -1552,5 +1556,64 @@ func TestAMissingLifecycleFileMakesTheExpiryUnknown(t *testing.T) {
 	r.now = r.now.Add(10 * DefaultKeptTTL)
 	if pending, err := r.f.Reap(context.Background()); pending || err != nil || r.count("apps destroy") != 0 {
 		t.Errorf("reap: pending=%v err=%v destroys=%d", pending, err, r.count("apps destroy"))
+	}
+}
+
+// Intent (reviewer finding): when the first provisioning succeeds but its deadline cannot be saved, the node has
+// no confirmed expiry. It is not reused, exported or probed as if it had none, the cleanup bound stays armed,
+// and a retry of `node keep` finishes the update without making another app.
+func TestAFirstDeadlineThatWasNeverConfirmedIsUnknownUntilKeepFinishesIt(t *testing.T) {
+	r := newRig(t)
+	k := r.keep()
+	l, ok, err := r.f.lifecycleOf(k.App)
+	if err != nil || !ok {
+		t.Fatalf("record: %v %v", ok, err)
+	}
+	at := l.Serving
+	// What a failed commit leaves behind: deadline told to the node, never confirmed locally.
+	l.Serving, l.Cleanup, l.Target = 0, at, at
+	if err := r.f.saveLifecycle(l); err != nil {
+		t.Fatal(err)
+	}
+	got := r.f.Kept()
+	if got == nil || !got.Unconfirmed || got.ExpiryUnknown() == nil || got.Damaged != nil || got.DeleteAt.IsZero() {
+		t.Fatalf("an unconfirmed first deadline was not reported as unknown with cleanup armed: %+v", got)
+	}
+	if _, err := r.f.Up(context.Background(), keptKey(t)); err == nil || !strings.Contains(err.Error(), "no confirmed expiry") {
+		t.Errorf("up reused a node with no confirmed expiry: %v", err)
+	}
+	if _, _, err := r.f.KeptSnapshot(); err == nil || !strings.Contains(err.Error(), "no confirmed expiry") {
+		t.Errorf("a bundle without an expiry could be exported: %v", err)
+	}
+	r.now = time.Unix(at, 0).Add(-time.Minute)
+	if pending, err := r.f.Reap(context.Background()); !pending || err != nil || r.count("apps destroy") != 0 {
+		t.Errorf("reap before the cleanup bound: pending=%v err=%v destroys=%d", pending, err, r.count("apps destroy"))
+	}
+	r.now = time.Unix(at, 0).Add(-2 * time.Minute)
+	done, _, err := r.f.Keep(context.Background(), keptKey(t))
+	if err != nil || done.Expires.IsZero() || done.ExpiryUnknown() != nil {
+		t.Fatalf("keep did not finish the update: %+v %v", done, err)
+	}
+	if n := r.count("apps create"); n != 1 {
+		t.Errorf("created %d apps", n)
+	}
+	if _, err := r.f.Up(context.Background(), keptKey(t)); err != nil {
+		t.Errorf("up after the update was finished: %v", err)
+	}
+}
+
+// Intent (reviewer finding): with the pointer gone and a record naming a name no kept node can have, the hint
+// never offers `node drop --forget`, which cannot find a target without the pointer.
+func TestRepairHintWithoutAPointerDoesNotOfferForget(t *testing.T) {
+	r := newRig(t)
+	os.MkdirAll(r.f.dir(), 0o700)
+	os.WriteFile(filepath.Join(r.f.dir(), lifecycleFile), []byte(`{"app":"not-a-kept-name","id":"x","maker":true,"cleanup":1}`), 0o600)
+	_, _, err := r.f.Keep(context.Background(), keptKey(t))
+	var e *backend.Error
+	if !errors.As(err, &e) {
+		t.Fatalf("keep: %v", err)
+	}
+	if strings.Contains(e.Hint, "--forget") || !strings.Contains(e.Hint, lifecycleFile) {
+		t.Errorf("hint: %q", e.Hint)
 	}
 }

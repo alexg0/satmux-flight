@@ -80,6 +80,26 @@ type KeptInfo struct {
 	// another app or Fly id): the deadlines and who may delete the node are then unknown, so nothing uses,
 	// exports, changes or deletes the node on its word until the person repairs or forgets the record.
 	Damaged error
+	// Unconfirmed is set when the record is sound but the node was never confirmed to hold a deadline (the first
+	// provisioning was interrupted or its deadline could not be saved). Its relay may stop serving at a time no
+	// record here confirms, so it is treated like an unknown expiry for reuse, export and diagnostics, while the
+	// cleanup bound stays armed and `node keep` finishes the update.
+	Unconfirmed bool
+}
+
+// errUnconfirmed explains an Unconfirmed node.
+var errUnconfirmed = errors.New("the node was never confirmed to hold a deadline; run `satmux-flight node keep` on the computer that made it to finish setting it")
+
+// ExpiryUnknown is non-nil when no confirmed expiry is known for the node, so nothing may reuse, export or
+// contact it as though it had none.
+func (k KeptInfo) ExpiryUnknown() error {
+	if k.Damaged != nil {
+		return k.Damaged
+	}
+	if k.Unconfirmed {
+		return errUnconfirmed
+	}
+	return nil
 }
 
 // Expired reports whether the node is past its expiry at now.
@@ -188,12 +208,24 @@ func (f *Fly) Kept() *KeptInfo {
 		k.Maker = l.Maker
 		if l.Serving > 0 {
 			k.Expires = time.Unix(l.Serving, 0)
+		} else {
+			k.Unconfirmed = true
 		}
 		if l.Cleanup > 0 {
 			k.DeleteAt = time.Unix(l.Cleanup, 0)
 		}
 	}
 	return k
+}
+
+// recordRepairHint says how to repair a lifecycle record this computer cannot use. `node drop --forget` finds
+// its target through the kept-app pointer, so it is offered only while that pointer exists; without it nothing
+// verified names the app, and nothing here clears the record on an unverified name.
+func (f *Fly) recordRepairHint() string {
+	if f.Kept() != nil {
+		return "repair the file, or run `satmux-flight node drop --forget` to forget this computer's record"
+	}
+	return "repair " + filepath.Join(f.dir(), lifecycleFile) + " so it names the kept node's app and Fly id, then run again; if that app is no longer wanted, delete it in the Fly dashboard first, because nothing here can verify and remove it"
 }
 
 // restorePointer writes the kept-app pointer back from a surviving lifecycle record, so every check that works
@@ -307,9 +339,17 @@ func (f *Fly) upKept(ctx context.Context, rows [][2]string, key string) (ep back
 	if k == nil {
 		return ep, false, nil
 	}
-	if k.Damaged != nil {
-		e := backend.Errf(backend.ExitBackend, "repair the file, run `satmux-flight node drop --forget` to forget this computer's record, or `satmux-flight up --temp` for a throwaway node",
-			"the kept node %s has a lifecycle record that cannot be trusted, so its expiry is unknown and it was not used: %v", k.App, k.Damaged)
+	if uerr := k.ExpiryUnknown(); uerr != nil {
+		hint := "repair the file, run `satmux-flight node drop --forget` to forget this computer's record, or `satmux-flight up --temp` for a throwaway node"
+		if k.Damaged == nil {
+			hint = "run `satmux-flight node keep` on the computer that made it, or `satmux-flight up --temp` for a throwaway node"
+		}
+		why := "has a lifecycle record that cannot be trusted, so its expiry is unknown"
+		if k.Damaged == nil {
+			why = "has no confirmed expiry"
+		}
+		e := backend.Errf(backend.ExitBackend, hint,
+			"the kept node %s %s and it was not used: %v", k.App, why, uerr)
 		e.Untouched = true
 		return ep, false, e
 	}
@@ -374,6 +414,9 @@ func (f *Fly) upKept(ctx context.Context, rows [][2]string, key string) (ep back
 }
 
 func expiryOf(k *KeptInfo) string {
+	if k.Damaged == nil && k.Unconfirmed {
+		return "unknown (its first deadline was never confirmed; `satmux-flight node keep` finishes it)"
+	}
 	if k.Damaged != nil {
 		return "unknown (the lifecycle record cannot be read; `satmux-flight node drop --forget` clears it)"
 	}
@@ -458,7 +501,7 @@ func (f *Fly) Keep(ctx context.Context, key string) (k KeptInfo, created bool, e
 	// (visible, hidden or replaced) and no second app is made over it.
 	restored, rerr := f.restorePointer()
 	if rerr != nil {
-		return k, false, backend.Errf(backend.ExitBackend, "repair the file, or run `satmux-flight node drop --forget` to forget this computer's record",
+		return k, false, backend.Errf(backend.ExitBackend, f.recordRepairHint(),
 			"this computer's lifecycle record cannot be used, so no node was made or changed: %v", rerr)
 	}
 	if restored {
@@ -789,12 +832,12 @@ func (f *Fly) ImportKept(ctx context.Context, b Bundle, ownKey string) (addr str
 	// What this computer already holds for the app is judged from its own files, never from the pointer alone:
 	// a lost pointer must not let an import replace the maker's surviving record.
 	if have := f.readFile("id-" + b.App); have != "" && have != b.ID {
-		return "", backend.Errf(backend.ExitUsage, "if that earlier app is gone, run `satmux-flight node drop --forget`, then import again",
+		return "", backend.Errf(backend.ExitUsage, f.recordRepairHint(),
 			"this computer's record of %s is for a different app than the bundle's; nothing was changed", b.App)
 	}
 	held, herr := f.readLifecycle()
 	if herr != nil && !errors.Is(herr, os.ErrNotExist) {
-		return "", backend.Errf(backend.ExitBackend, "repair the file, or run `satmux-flight node drop --forget` to forget this computer's record",
+		return "", backend.Errf(backend.ExitBackend, f.recordRepairHint(),
 			"this computer's lifecycle record cannot be read, so it was left as it is and nothing was changed: %v", herr)
 	}
 	hasHeld := herr == nil
@@ -803,7 +846,7 @@ func (f *Fly) ImportKept(ctx context.Context, b Bundle, ownKey string) (addr str
 			"this computer made the kept node %s and still holds its record", held.App)
 	}
 	if hasHeld && held.App == b.App && held.ID != "" && held.ID != b.ID {
-		return "", backend.Errf(backend.ExitUsage, "if that earlier app is gone, run `satmux-flight node drop --forget`, then import again",
+		return "", backend.Errf(backend.ExitUsage, f.recordRepairHint(),
 			"this computer's lifecycle record of %s is for a different app than the bundle's; nothing was changed", b.App)
 	}
 	makerHere := hasHeld && held.Maker && held.App == b.App && held.ID == b.ID
@@ -1076,6 +1119,9 @@ func (f *Fly) KeptSnapshot() (KeptInfo, string, error) {
 	}
 	if k.Damaged != nil {
 		return *k, "", fmt.Errorf("the lifecycle record of %s cannot be trusted, so its expiry is unknown and nothing is exported: %w; `satmux-flight node drop --forget` forgets the record", k.App, k.Damaged)
+	}
+	if k.Unconfirmed {
+		return *k, "", fmt.Errorf("%s has no confirmed expiry, so nothing is exported: %w", k.App, errUnconfirmed)
 	}
 	id := f.readFile("id-" + k.App)
 	if id == "" || k.Host == "" {

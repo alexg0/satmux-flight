@@ -1057,6 +1057,16 @@ func TestDoctorFetchLeavesAKeptSessionOfUnknownExpiryAlone(t *testing.T) {
 			}
 		}, "cannot be trusted")
 	})
+	t.Run("first deadline never confirmed", func(t *testing.T) {
+		doctorFetchLeavesKeptSessionAlone(t, "unknown", func(t *testing.T, home string) {
+			rec := keptDeadlines(t, home)
+			rec.Cleanup, rec.Target, rec.Serving = rec.Serving, rec.Serving, 0
+			b, _ := json.Marshal(rec)
+			if err := os.WriteFile(filepath.Join(stateDir(home), "fly", "kept-lifecycle"), b, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, "never confirmed")
+	})
 	t.Run("kept node not recorded here", func(t *testing.T) {
 		doctorFetchLeavesKeptSessionAlone(t, "unknown", func(t *testing.T, home string) {
 			if err := os.Remove(filepath.Join(stateDir(home), "fly", "kept-app")); err != nil {
@@ -1308,5 +1318,30 @@ func TestAKeptNodeWithAnUntrustedLifecycleIsNotUsedOrExported(t *testing.T) {
 	}
 	if code, _, errOut := run("node", "drop", "--forget", "--yes"); code != 0 {
 		t.Errorf("forget: %d %s (node %s)", code, errOut, app)
+	}
+}
+
+// Intent (reviewer finding): a kept node whose first deadline was never confirmed is reported as having an unknown
+// expiry by nodes and doctor, and is not exported; `node keep` is the way to finish it.
+func TestAKeptNodeWhoseFirstDeadlineWasNeverConfirmedIsReportedAndNotExported(t *testing.T) {
+	home, _ := keepNode(t)
+	rec := keptDeadlines(t, home)
+	rec.Cleanup, rec.Target, rec.Serving = rec.Serving, rec.Serving, 0
+	b, _ := json.Marshal(rec)
+	if err := os.WriteFile(filepath.Join(stateDir(home), "fly", "kept-lifecycle"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, errOut := run("nodes"); code != 0 || !strings.Contains(out+errOut, "expiry unknown") || !strings.Contains(out+errOut, "never confirmed") {
+		t.Errorf("nodes: %d\n%s%s", code, out, errOut)
+	}
+	if _, out, errOut := run("doctor"); !strings.Contains(out+errOut, "not used or probed") || strings.Contains(out+errOut, "kept node port") {
+		t.Errorf("doctor did not warn, or probed the node anyway:\n%s%s", out, errOut)
+	}
+	bundle := filepath.Join(t.TempDir(), "b.json")
+	if code, _, errOut := run("node", "export", bundle); code == 0 || !strings.Contains(errOut, "no confirmed expiry") {
+		t.Errorf("export: %d %s", code, errOut)
+	}
+	if code, _, errOut := run("up", "--no-route"); code == 0 || !strings.Contains(errOut, "no confirmed expiry") {
+		t.Errorf("up used the node: %d %s", code, errOut)
 	}
 }
