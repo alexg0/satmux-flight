@@ -211,10 +211,10 @@ func (a *App) checkGhConfig(cfg *config.Config, add, addRaw adder) {
 	switch chk.Kind {
 	case route.GhNotInstalled, route.GhOK:
 		return
-	case route.GhSymlinkEditable:
+	case route.GhSymlinkCopy:
 		add(doctor.Warn, "gh config",
-			fmt.Sprintf("%s is a symbolic link to %s; `up` will edit the target and restore it on `off` (leaving the link in place)", chk.Path, chk.TargetPath),
-			"run `satmux-flight config set route.gh false` if you do not want satmux-flight to touch the target")
+			fmt.Sprintf("%s is a symbolic link to %s; `up` will temporarily replace the link with a copy (leaving the target untouched) and restore the link on `off`", chk.Path, chk.TargetPath),
+			"run `satmux-flight config set route.gh false` if you do not want satmux-flight to replace the link")
 	case route.GhSymlinkSkipped:
 		detail := fmt.Sprintf("%s is a symbolic link (%s); `up` will skip gh routing", chk.Path, chk.Reason)
 		if chk.TargetPath != "" {

@@ -125,10 +125,10 @@ func (u *UpCmd) Run(a *App) error {
 			case route.GhOK:
 				routeGh = true
 				ghSock = ghSockPath()
-			case route.GhSymlinkEditable:
+			case route.GhSymlinkCopy:
 				routeGh = true
 				ghSock = ghSockPath()
-				ghNote = fmt.Sprintf("note: %s is a symbolic link to %s; updating the target and restoring it on off", chk.Path, chk.TargetPath)
+				ghNote = fmt.Sprintf("note: %s is a symbolic link to %s; replacing the link with a temporary copy and restoring it on off", chk.Path, chk.TargetPath)
 			case route.GhSymlinkSkipped:
 				ghNote = fmt.Sprintf("warning: skipping gh routing: %s is a symbolic link (%s); set route.gh = false to silence this", chk.Path, chk.Reason)
 			case route.GhError:

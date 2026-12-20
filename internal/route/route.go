@@ -173,15 +173,13 @@ type madeDir struct {
 // original bytes, and PostSum identifies the file as gh left it after routing wrote the socket.
 type ghFile struct {
 	Path string `json:"path"`
-	// LinkPath, when non-empty, is the symbolic link at gh's config path (e.g. ~/.config/gh/config.yml) that
-	// resolved to Path when routing started. Path holds the resolved regular target so atomic replacements
-	// update the target without breaking the link, while gh commands still run against LinkPath's directory.
-	LinkPath    string `json:"link_path,omitempty"`
-	LinkID      string `json:"link_id,omitempty"`
-	LinkRealDir string `json:"link_real_dir,omitempty"`
-	LinkAncDir  string `json:"link_anc_dir,omitempty"`
-	LinkAncID   string `json:"link_anc_id,omitempty"`
-	Existed     bool   `json:"existed"`
+	// LinkTarget, when non-empty, is the raw target of the symbolic link that stood at Path when routing started.
+	// Enable replaces that link with a temporary regular-file copy (leaving the symlink target untouched) and
+	// Restore puts the original symbolic link back atomically while the copy is still ours.
+	LinkTarget string `json:"link_target,omitempty"`
+	// LinkID is the device and inode of the original symbolic link before Enable replaced it.
+	LinkID  string `json:"link_id,omitempty"`
+	Existed bool   `json:"existed"`
 	Mode    uint32 `json:"mode,omitempty"`
 	Bytes   []byte `json:"bytes,omitempty"`
 	// KeyLine is the http_unix_socket line exactly as it was ("" when the key was absent), so an edited file can
@@ -222,6 +220,9 @@ type ghFile struct {
 	// stopped part-way, which is the session's own incomplete staging and not an unknown entry.
 	ScratchID  string `json:"scratch_id,omitempty"`
 	ScratchLen int    `json:"scratch_len,omitempty"`
+	// ScratchLinkTarget is set when Scratch is a staged symbolic link (used while restoring LinkTarget), so
+	// recovery verifies the link target and never mistakes a foreign symbolic link for a staged file.
+	ScratchLinkTarget string `json:"scratch_link_target,omitempty"`
 }
 
 // ghConfigPath names gh's config file as an absolute path. A relative GH_CONFIG_DIR or XDG_CONFIG_HOME would
@@ -343,13 +344,6 @@ func runGh(dir string, args ...string) (string, error) {
 	return o.String(), nil
 }
 
-func (f *ghFile) configDir() string {
-	if f.LinkPath != "" {
-		return filepath.Dir(f.LinkPath)
-	}
-	return filepath.Dir(f.Path)
-}
-
 // GhKind describes the state of gh's config file before routing starts.
 type GhKind int
 
@@ -358,13 +352,13 @@ const (
 	GhOK GhKind = iota
 	// GhNotInstalled means `gh` is not on PATH, so gh routing does not apply.
 	GhNotInstalled
-	// GhSymlinkEditable means gh's config is a symbolic link to a user-owned, writable regular file in a
-	// user-owned, writable directory, and gh agrees with its contents; routing will update the target and
-	// restore it while leaving the symbolic link intact.
-	GhSymlinkEditable
-	// GhSymlinkSkipped means gh's config is a symbolic link whose target cannot be safely edited and restored
-	// (for example read-only, owned by another user, dangling, or not a regular file); routing skips gh with
-	// a warning instead of failing.
+	// GhSymlinkCopy means gh's config is a symbolic link in a user-owned, writable directory pointing to a
+	// readable regular file, and gh agrees with its contents; routing will temporarily replace the link with
+	// a regular-file copy (leaving the target untouched) and restore the original symbolic link on `off`.
+	GhSymlinkCopy
+	// GhSymlinkSkipped means gh's config is a symbolic link that cannot be safely replaced and restored (for
+	// example its config directory is not owned by you or not writable, the link is not owned by you, or the
+	// target is dangling, unreadable, looping, or not a regular file); routing skips gh with a warning.
 	GhSymlinkSkipped
 	// GhError means gh's config cannot be saved and restored safely for a reason other than an uneditable
 	// symbolic link (for example ambiguous YAML, gh disagreeing with the file, or an unreadable regular file).
@@ -396,50 +390,6 @@ func writableByMe(path string, fi os.FileInfo) bool {
 	return fi.Mode().Perm()&0o200 != 0 && syscall.Access(path, 0x2) == nil
 }
 
-var (
-	errSymlinkNotOwned = errors.New("symbolic link is not owned by you")
-	errSymlinkLoop     = errors.New("symbolic link loops")
-)
-
-// walkSymlink follows a symbolic link chain from linkPath, verifying that every symbolic link hop is owned
-// by the current user while resolving parent directories normally (so system links like /var -> /private/var
-// still work). When the final target does not exist, missing is true and targetPath names where it would be.
-func walkSymlink(linkPath string) (targetPath string, targetFI os.FileInfo, missing bool, err error) {
-	cur := linkPath
-	for hops := 0; hops < 40; hops++ {
-		realDir, rerr := realParent(cur)
-		if rerr != nil {
-			return "", nil, false, rerr
-		}
-		if cur != string(filepath.Separator) {
-			cur = filepath.Join(realDir, filepath.Base(cur))
-		}
-		fi, lerr := os.Lstat(cur)
-		if errors.Is(lerr, os.ErrNotExist) {
-			return cur, nil, true, nil
-		}
-		if lerr != nil {
-			return "", nil, false, lerr
-		}
-		if fi.Mode()&os.ModeSymlink == 0 {
-			return cur, fi, false, nil
-		}
-		if !ownedByMe(fi) {
-			return "", nil, false, errSymlinkNotOwned
-		}
-		raw, rerr := os.Readlink(cur)
-		if rerr != nil {
-			return "", nil, false, rerr
-		}
-		if filepath.IsAbs(raw) {
-			cur = filepath.Clean(raw)
-		} else {
-			cur = filepath.Join(filepath.Dir(cur), raw)
-		}
-	}
-	return "", nil, false, errSymlinkLoop
-}
-
 // CheckGh inspects gh's config file without changing anything, so `doctor` can warn and `up` can decide
 // whether to route gh, skip it, or refuse before acquiring a relay node.
 func CheckGh() GhCheck {
@@ -448,10 +398,10 @@ func CheckGh() GhCheck {
 }
 
 // inspectGh reads gh's http_unix_socket together with whether the key exists, and keeps the file for restoring
-// it. A user-owned writable symbolic link resolves to its target regular file while keeping LinkPath so the
-// link itself is preserved; an uneditable symbolic link returns GhSymlinkSkipped so callers can skip gh routing
-// with a warning. Routing is refused when the file and gh disagree, because the setting could then not be put
-// back exactly.
+// it. A symbolic link in a user-owned, writable config directory pointing to a readable regular file returns
+// GhSymlinkCopy so routing can replace the link with a temporary copy and restore the original link on `off`
+// without ever modifying the target. A symbolic link that cannot be replaced or read safely returns
+// GhSymlinkSkipped so callers skip gh routing with a warning.
 func inspectGh() (GhCheck, Value, *ghFile) {
 	if !haveTool("gh") {
 		return GhCheck{Kind: GhNotInstalled}, Value{}, nil
@@ -467,70 +417,71 @@ func inspectGh() (GhCheck, Value, *ghFile) {
 	if err != nil {
 		return refuse("", "", "no config path", err, false)
 	}
-	var f *ghFile
+	f := &ghFile{Path: path}
+	readPath := path
 	var targetPath string
 	isLink := false
 	if lfi, lerr := os.Lstat(path); lerr == nil && lfi.Mode()&os.ModeSymlink != 0 {
 		isLink = true
-		linkRealDir, err := realParent(path)
-		if err != nil {
-			return skip(path, "", "config directory cannot be resolved", err)
-		}
-		linkAncDir, linkAncID, err := existingAncestor(linkRealDir)
-		if err != nil {
-			return skip(path, "", "config directory cannot be identified", err)
-		}
-		tp, tfi, missing, werr := walkSymlink(path)
-		targetPath = tp
-		switch {
-		case errors.Is(werr, errSymlinkNotOwned):
-			return skip(path, "", werr.Error(), werr)
-		case errors.Is(werr, errSymlinkLoop):
-			return skip(path, "", werr.Error(), werr)
-		case werr != nil:
-			return skip(path, "", "symbolic link target cannot be inspected", werr)
-		case missing:
-			return skip(path, targetPath, "symbolic link target does not exist", os.ErrNotExist)
-		case !tfi.Mode().IsRegular():
-			return skip(path, targetPath, "symbolic link target is not a regular file", nil)
-		case !ownedByMe(tfi):
-			return skip(path, targetPath, "symbolic link target is not owned by you", nil)
-		case !writableByMe(targetPath, tfi):
-			return skip(path, targetPath, "symbolic link target is read-only", nil)
-		}
-		targetDir := filepath.Dir(targetPath)
-		dfi, derr := os.Stat(targetDir)
-		switch {
-		case derr != nil || !dfi.IsDir():
-			return skip(path, targetPath, "symbolic link target directory cannot be checked", derr)
-		case !ownedByMe(dfi):
-			return skip(path, targetPath, "symbolic link target directory is not owned by you", nil)
-		case !writableByMe(targetDir, dfi):
-			return skip(path, targetPath, "symbolic link target directory is not writable", nil)
+		if !ownedByMe(lfi) {
+			return skip(path, "", "symbolic link is not owned by you", nil)
 		}
 		linkID := fileID(lfi)
 		if linkID == "" {
-			return skip(path, targetPath, "symbolic link cannot be identified", nil)
+			return skip(path, "", "symbolic link cannot be identified", nil)
 		}
-		f = &ghFile{
-			Path:        targetPath,
-			LinkPath:    path,
-			LinkID:      linkID,
-			LinkRealDir: linkRealDir,
-			LinkAncDir:  linkAncDir,
-			LinkAncID:   linkAncID,
+		linkTarget, rerr := os.Readlink(path)
+		if rerr != nil {
+			return skip(path, "", "symbolic link cannot be read", rerr)
 		}
-	} else {
-		f = &ghFile{Path: path}
+		realDir, derr := realParent(path)
+		if derr != nil {
+			return skip(path, "", "config directory cannot be resolved", derr)
+		}
+		dfi, serr := os.Stat(realDir)
+		switch {
+		case serr != nil || !dfi.IsDir():
+			return skip(path, "", "config directory cannot be checked", serr)
+		case !ownedByMe(dfi):
+			return skip(path, "", "config directory is not owned by you", nil)
+		case !writableByMe(realDir, dfi):
+			return skip(path, "", "config directory is not writable", nil)
+		}
+		resolved, eerr := filepath.EvalSymlinks(path)
+		switch {
+		case errors.Is(eerr, os.ErrNotExist):
+			return skip(path, linkTarget, "symbolic link target does not exist", eerr)
+		case errors.Is(eerr, syscall.ELOOP) || (eerr != nil && strings.Contains(eerr.Error(), "too many links")):
+			return skip(path, linkTarget, "symbolic link loops", eerr)
+		case eerr != nil:
+			return skip(path, linkTarget, "symbolic link target cannot be inspected", eerr)
+		}
+		tfi, terr := os.Lstat(resolved)
+		if terr != nil {
+			return skip(path, resolved, "symbolic link target cannot be inspected", terr)
+		}
+		if !tfi.Mode().IsRegular() {
+			return skip(path, resolved, "symbolic link target is not a regular file", nil)
+		}
+		targetPath = resolved
+		readPath = resolved
+		f.LinkTarget = linkTarget
+		f.LinkID = linkID
 	}
 	if f.RealDir, err = realParent(f.Path); err != nil {
+		if isLink {
+			return skip(path, targetPath, "config directory cannot be resolved", err)
+		}
 		return refuse(path, targetPath, "config directory cannot be resolved", err, false)
 	}
 	if f.AncDir, f.AncID, err = existingAncestor(f.RealDir); err != nil {
+		if isLink {
+			return skip(path, targetPath, "config directory cannot be identified", err)
+		}
 		return refuse(path, targetPath, "config directory cannot be identified", err, false)
 	}
 	var text string
-	b, was, rerr := readDest(f.Path)
+	b, was, rerr := readDest(readPath)
 	if rerr != nil {
 		if isLink {
 			return skip(path, targetPath, "symbolic link target cannot be read", rerr)
@@ -555,7 +506,7 @@ func inspectGh() (GhCheck, Value, *ghFile) {
 	if len(idx) == 1 {
 		f.KeyLine, raw = lines[idx[0]], ghValue(lines[idx[0]])
 	}
-	out, err := runGh(f.configDir(), "config", "get", "http_unix_socket")
+	out, err := runGh(filepath.Dir(path), "config", "get", "http_unix_socket")
 	if err != nil {
 		return refuse(path, targetPath, "gh could not read it", err, true)
 	}
@@ -564,7 +515,7 @@ func inspectGh() (GhCheck, Value, *ghFile) {
 	}
 	kind := GhOK
 	if isLink {
-		kind = GhSymlinkEditable
+		kind = GhSymlinkCopy
 	}
 	return GhCheck{Kind: kind, Path: path, TargetPath: targetPath}, Value{Set: len(idx) == 1, Value: raw}, f
 }
@@ -594,36 +545,14 @@ func ghTarget(f *ghFile) error {
 	if f == nil || !filepath.IsAbs(f.Path) || f.RealDir == "" || f.AncID == "" {
 		return errors.New("gh's saved config file record is missing, relative or unverified, so its setting cannot be changed exactly")
 	}
-	if f.LinkPath != "" {
-		if !filepath.IsAbs(f.LinkPath) || f.LinkRealDir == "" || f.LinkAncID == "" || f.LinkID == "" {
-			return errors.New("gh's saved config symbolic link record is missing, relative or unverified, so its setting cannot be changed exactly")
-		}
-		linkReal, err := realParent(f.LinkPath)
-		if err != nil {
-			return fmt.Errorf("cannot resolve gh's config directory: %w", err)
-		}
-		if linkReal != f.LinkRealDir {
-			return fmt.Errorf("gh's config directory now resolves to %s, not %s where it was saved; nothing was changed", linkReal, f.LinkRealDir)
-		}
-		if id, err := dirID(f.LinkAncDir); err != nil || id != f.LinkAncID {
-			return fmt.Errorf("%s is no longer the directory it was when gh's setting was saved; nothing was changed", f.LinkAncDir)
-		}
-		lfi, err := os.Lstat(f.LinkPath)
-		if err != nil || lfi.Mode()&os.ModeSymlink == 0 || fileID(lfi) != f.LinkID || !ownedByMe(lfi) {
-			return fmt.Errorf("gh's config symbolic link %s is gone or changed; nothing was changed", f.LinkPath)
-		}
-		resolved, tfi, missing, werr := walkSymlink(f.LinkPath)
-		if werr != nil || resolved != f.Path {
-			return fmt.Errorf("gh's config symbolic link %s no longer points to %s; nothing was changed", f.LinkPath, f.Path)
-		}
-		if !missing && (!tfi.Mode().IsRegular() || !ownedByMe(tfi)) {
-			return fmt.Errorf("gh's config target %s is no longer a regular file owned by you; nothing was changed", f.Path)
+	if f.LinkTarget != "" {
+		if f.LinkID == "" {
+			return errors.New("gh's saved config symbolic link record is missing or unverified, so its setting cannot be changed exactly")
 		}
 		if dfi, derr := os.Stat(f.RealDir); derr != nil || !dfi.IsDir() || !ownedByMe(dfi) {
-			return fmt.Errorf("gh's config target directory %s is no longer a directory owned by you; nothing was changed", f.RealDir)
+			return fmt.Errorf("gh's config directory %s is no longer a directory owned by you; nothing was changed", f.RealDir)
 		}
-	}
-	if fi, err := os.Lstat(f.Path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+	} else if fi, err := os.Lstat(f.Path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("gh's config file %s is now a symbolic link, not the file that was saved; nothing was changed", f.Path)
 	}
 	real, err := realParent(f.Path)
@@ -901,9 +830,11 @@ func defaultScratchName(path string) string {
 // or removed, so a replacement that holds the same bytes, or a link where no file was expected, is not mistaken
 // for it.
 type destState struct {
-	missing bool
-	id, sum string
-	mode    uint32
+	missing    bool
+	symlink    bool
+	linkTarget string
+	id, sum    string
+	mode       uint32
 }
 
 // readDest reads the config file and describes it from one open file: the bytes and the identity come from the
@@ -938,6 +869,16 @@ func readDest(path string) ([]byte, destState, error) {
 // that was decided on.
 func (d destState) check(path string) error {
 	changed := fmt.Errorf("gh's config file %s changed while this was being done, so it was left as it is; run `satmux-flight off` again", path)
+	if d.symlink {
+		lfi, err := os.Lstat(path)
+		if err != nil || lfi.Mode()&os.ModeSymlink == 0 || d.id == "" || fileID(lfi) != d.id || !ownedByMe(lfi) {
+			return changed
+		}
+		if lt, err := os.Readlink(path); err != nil || lt != d.linkTarget {
+			return changed
+		}
+		return nil
+	}
 	_, now, err := readDest(path)
 	switch {
 	case err != nil:
@@ -963,7 +904,7 @@ func (n notPublished) Unwrap() error { return n.error }
 func replaceFile(f *ghFile, data []byte, mode os.FileMode, store func() error, was destState) error {
 	var w *os.File
 	for try := 0; ; try++ {
-		f.Scratch, f.ScratchSum, f.ScratchID, f.ScratchLen = scratchName(f.Path), fileSum(data), "", len(data)
+		f.Scratch, f.ScratchSum, f.ScratchID, f.ScratchLen, f.ScratchLinkTarget = scratchName(f.Path), fileSum(data), "", len(data), ""
 		if err := store(); err != nil {
 			return notPublished{fmt.Errorf("cannot record the temporary file for gh's config, so nothing was written: %w", err)}
 		}
@@ -1056,11 +997,73 @@ func replaceFile(f *ghFile, data []byte, mode os.FileMode, store func() error, w
 	return nil
 }
 
-// removeScratch takes away the temporary file of an interrupted write, but only the very file that write
-// created: a regular file with the recorded inode that holds the recorded contents or less (a write stopped
-// part-way). A symbolic link, a replacement
-// with identical contents, a different type, or a name whose creation was never recorded is not ours: it is
-// left alone and stops the restore.
+// replaceWithSymlink atomically replaces the temporary config copy at f.Path with a symbolic link pointing to
+// f.LinkTarget, using the same exclusive staging and identity verification as replaceFile.
+func replaceWithSymlink(f *ghFile, store func() error, was destState) error {
+	for try := 0; ; try++ {
+		f.Scratch, f.ScratchSum, f.ScratchID, f.ScratchLen, f.ScratchLinkTarget = scratchName(f.Path), "", "", 0, f.LinkTarget
+		if err := store(); err != nil {
+			return notPublished{fmt.Errorf("cannot record the temporary symbolic link for gh's config, so nothing was written: %w", err)}
+		}
+		if err := os.Symlink(f.LinkTarget, f.Scratch); err == nil {
+			break
+		} else if !errors.Is(err, os.ErrExist) || try >= 4 {
+			f.Scratch, f.ScratchLinkTarget = "", ""
+			_ = store()
+			return notPublished{fmt.Errorf("cannot create a temporary symbolic link beside gh's config: %w", err)}
+		}
+	}
+	drop := func(cause error) error {
+		if fi, lerr := os.Lstat(f.Scratch); lerr == nil && f.ScratchID != "" && fi.Mode()&os.ModeSymlink != 0 && fileID(fi) == f.ScratchID && ownedByMe(fi) {
+			if lt, rerr := os.Readlink(f.Scratch); rerr == nil && lt == f.LinkTarget {
+				if rerr := os.Remove(f.Scratch); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+					return errors.Join(cause, fmt.Errorf("the temporary symbolic link %s could not be removed: %w", f.Scratch, rerr))
+				}
+				return notPublished{cause}
+			}
+		}
+		if _, lerr := os.Lstat(f.Scratch); lerr == nil || !errors.Is(lerr, os.ErrNotExist) {
+			return errors.Join(cause, fmt.Errorf("%s is no longer the temporary symbolic link this restore created, so it was left alone", f.Scratch))
+		}
+		return notPublished{cause}
+	}
+	ghInterrupt("after-create")
+	if fi, serr := os.Lstat(f.Scratch); serr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		f.ScratchID = fileID(fi)
+	}
+	if f.ScratchID == "" {
+		return drop(errors.New("cannot identify the temporary symbolic link created beside gh's config"))
+	}
+	if err := store(); err != nil {
+		return drop(fmt.Errorf("cannot record the temporary symbolic link for gh's config, so nothing was written: %w", err))
+	}
+	ghInterrupt("before-rename")
+	if fi, lerr := os.Lstat(f.Scratch); lerr != nil || fi.Mode()&os.ModeSymlink == 0 || fileID(fi) != f.ScratchID || !ownedByMe(fi) {
+		return drop(fmt.Errorf("%s is no longer the temporary symbolic link this restore created, so gh's config was not replaced", f.Scratch))
+	}
+	if lt, rerr := os.Readlink(f.Scratch); rerr != nil || lt != f.LinkTarget {
+		return drop(fmt.Errorf("%s no longer points to %q, so gh's config was not replaced", f.Scratch, f.LinkTarget))
+	}
+	if err := was.check(f.Path); err != nil {
+		return drop(err)
+	}
+	ghInterrupt("before-publish")
+	if err := os.Rename(f.Scratch, f.Path); err != nil {
+		return drop(err)
+	}
+	if fi, lerr := os.Lstat(f.Path); lerr != nil || fi.Mode()&os.ModeSymlink == 0 || fileID(fi) != f.ScratchID {
+		return fmt.Errorf("%s does not hold the symbolic link this restore staged; check it and run `satmux-flight off`", f.Path)
+	}
+	if lt, rerr := os.Readlink(f.Path); rerr != nil || lt != f.LinkTarget {
+		return fmt.Errorf("%s does not point to %q after restore; check it and run `satmux-flight off`", f.Path, f.LinkTarget)
+	}
+	ghInterrupt("after-rename")
+	return nil
+}
+
+// removeScratch takes away the temporary file (or staged symbolic link) of an interrupted write, but only the
+// very entry that write created. A replacement with identical contents, a different type, a foreign symbolic
+// link, or a name whose creation was never recorded is not ours: it is left alone and stops the restore.
 func removeScratch(f *ghFile) error {
 	if f.Scratch == "" {
 		return nil
@@ -1073,6 +1076,21 @@ func removeScratch(f *ghFile) error {
 		return fmt.Errorf("the temporary file %s cannot be checked, so gh's setting is not restored: %w", f.Scratch, err)
 	}
 	notOurs := fmt.Errorf("%s is not the temporary file this session wrote, so it was left alone and gh's setting is not restored; remove it by hand if it is yours, then run `satmux-flight off` again", f.Scratch)
+	if f.ScratchLinkTarget != "" {
+		if f.ScratchID == "" && fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%s was left by a restore stopped before it could be recorded, so it cannot be told from another program's symbolic link and was left alone; remove it by hand if it is yours, then run `satmux-flight off` again", f.Scratch)
+		}
+		if fi.Mode()&os.ModeSymlink == 0 || fileID(fi) != f.ScratchID || !ownedByMe(fi) {
+			return notOurs
+		}
+		if lt, rerr := os.Readlink(f.Scratch); rerr != nil || lt != f.ScratchLinkTarget {
+			return notOurs
+		}
+		if err := os.Remove(f.Scratch); err != nil {
+			return fmt.Errorf("the temporary symbolic link %s could not be removed, so gh's setting is not restored: %w", f.Scratch, err)
+		}
+		return nil
+	}
 	if f.ScratchID == "" && fi.Mode().IsRegular() {
 		// A stop between creating the file and recording its identity: the file cannot be told from another
 		// program's, so it is not removed.
@@ -1098,23 +1116,70 @@ func removeScratch(f *ghFile) error {
 
 // writeGhSocket sets gh's http_unix_socket in the saved config file. The file is written here, not by gh, so
 // the bytes are known before the write and their checksum is recorded first: whatever stops the process
-// afterwards, restore can tell the file is routing's own, or that the write never happened.
+// afterwards, restore can tell the file is routing's own, or that the write never happened. When gh's config
+// started as a symbolic link, this writes a temporary regular-file copy over the link path without modifying
+// the symlink target, and restore puts the original symbolic link back.
 func (r *Router) writeGhSocket(saved *Saved, sock string, fresh bool) error {
 	f := saved.GhFile
 	if err := ghTarget(f); err != nil {
 		return notPublished{err}
 	}
 	ghInterrupt("before-read")
-	cur, was, err := readDest(f.Path)
-	if err != nil {
-		return notPublished{err}
+	var cur []byte
+	var was destState
+	var err error
+	mode := os.FileMode(0o600)
+	if f.LinkTarget != "" {
+		lfi, lerr := os.Lstat(f.Path)
+		switch {
+		case lerr == nil && lfi.Mode()&os.ModeSymlink != 0:
+			if fileID(lfi) != f.LinkID || !ownedByMe(lfi) {
+				return notPublished{fmt.Errorf("gh's config symbolic link %s changed after its original was saved, so it was not changed; run `satmux-flight up` again", f.Path)}
+			}
+			lt, rerr := os.Readlink(f.Path)
+			if rerr != nil || lt != f.LinkTarget {
+				return notPublished{fmt.Errorf("gh's config symbolic link %s changed target after its original was saved, so it was not changed; run `satmux-flight up` again", f.Path)}
+			}
+			resolved, eerr := filepath.EvalSymlinks(f.Path)
+			if eerr != nil {
+				return notPublished{fmt.Errorf("gh's config symbolic link %s can no longer be resolved: %w", f.Path, eerr)}
+			}
+			tb, twas, rerr := readDest(resolved)
+			if rerr != nil {
+				return notPublished{rerr}
+			}
+			if twas.missing || !bytes.Equal(tb, f.Bytes) || twas.id != f.FileID || twas.mode != f.Mode {
+				return notPublished{fmt.Errorf("gh's config target %s changed after its original was saved, so it was not changed; run `satmux-flight up` again", resolved)}
+			}
+			cur = tb
+			was = destState{symlink: true, id: f.LinkID, linkTarget: f.LinkTarget}
+		case !fresh:
+			cur, was, err = readDest(f.Path)
+			if err != nil {
+				return notPublished{err}
+			}
+			if !was.missing {
+				mode = os.FileMode(was.mode)
+			}
+		default:
+			return notPublished{fmt.Errorf("gh's config symbolic link %s changed after its original was saved, so it was not changed; run `satmux-flight up` again", f.Path)}
+		}
+	} else {
+		cur, was, err = readDest(f.Path)
+		if err != nil {
+			return notPublished{err}
+		}
+		missing := was.missing
+		// The first write is made only over the file that was saved: an edit since then would be replaced by the
+		// older snapshot when routing is undone.
+		if fresh && (missing == f.Existed || (!missing && (!bytes.Equal(cur, f.Bytes) || was.id != f.FileID || was.mode != f.Mode))) {
+			return notPublished{fmt.Errorf("gh's config file %s changed after its original was saved, so it was not changed; run `satmux-flight up` again", f.Path)}
+		}
+		if !missing {
+			mode = os.FileMode(was.mode) // a permission change made meanwhile is kept
+		}
 	}
 	missing := was.missing
-	// The first write is made only over the file that was saved: an edit since then would be replaced by the
-	// older snapshot when routing is undone.
-	if fresh && (missing == f.Existed || (!missing && (!bytes.Equal(cur, f.Bytes) || was.id != f.FileID || was.mode != f.Mode))) {
-		return notPublished{fmt.Errorf("gh's config file %s changed after its original was saved, so it was not changed; run `satmux-flight up` again", f.Path)}
-	}
 	f.OurLine = socketLine(sock)
 	next, err := withKeyLine(string(cur), socketLine(sock))
 	if err != nil {
@@ -1123,7 +1188,7 @@ func (r *Router) writeGhSocket(saved *Saved, sock string, fresh bool) error {
 	if !missing && next == string(cur) {
 		return nil
 	}
-	if !missing && f.PostSum != "" && fileSum(cur) != f.PostSum {
+	if !missing && !was.symlink && f.PostSum != "" && fileSum(cur) != f.PostSum {
 		f.PostSum = "" // edited since the last write: restore puts back the one line only
 	} else {
 		f.PostSum = fileSum([]byte(next))
@@ -1160,14 +1225,10 @@ func (r *Router) writeGhSocket(saved *Saved, sock string, fresh bool) error {
 	if err := r.store(saved); err != nil {
 		return notPublished{fmt.Errorf("cannot record gh's config change, so it was not made: %w", err)}
 	}
-	mode := os.FileMode(0o600)
-	if !missing {
-		mode = os.FileMode(was.mode) // a permission change made meanwhile is kept
-	}
 	if err := replaceFile(f, []byte(next), mode, func() error { f.PostID = f.ScratchID; return r.store(saved) }, was); err != nil {
 		return err
 	}
-	out, err := runGh(f.configDir(), "config", "get", "http_unix_socket")
+	out, err := runGh(filepath.Dir(f.Path), "config", "get", "http_unix_socket")
 	if err != nil {
 		return fmt.Errorf("gh's config file was written, but gh could not confirm the socket it reads from %s: %w", f.Path, err)
 	}
@@ -1178,11 +1239,11 @@ func (r *Router) writeGhSocket(saved *Saved, sock string, fresh bool) error {
 }
 
 // restoreGh puts gh's setting back in the config file that was saved, never in whatever file the environment
-// names now. When nothing has changed that file since routing wrote it, the original bytes (or the absence of
-// the file) come back exactly. When something has, or when the write's outcome is unknown because the record of
-// it was never made, only the one http_unix_socket line is put back or removed and everything else stays, so an
-// originally absent key is absent again rather than empty. A state that cannot be resolved this way is an error,
-// which keeps the saved record for a retry.
+// names now. When nothing has changed that file since routing wrote it, the original bytes, symbolic link, or
+// absence of the file come back exactly. When something has, or when the write's outcome is unknown because
+// the record of it was never made, only the one http_unix_socket line is put back or removed and everything
+// else stays, so an originally absent key is absent again rather than empty. A state that cannot be resolved
+// this way is an error, which keeps the saved record for a retry.
 func (r *Router) restoreGh(saved *Saved) error {
 	f := saved.GhFile
 	// No record of a write having been decided on means gh's file was never touched by routing, so there is
@@ -1193,9 +1254,25 @@ func (r *Router) restoreGh(saved *Saved) error {
 	if err := ghTarget(f); err != nil {
 		return err
 	}
-	// A replacement stopped before its rename left its temporary file, which is removed only if it is that file.
+	// A replacement stopped before its rename left its temporary file or link, which is removed only if ours.
 	if err := removeScratch(f); err != nil {
 		return err
+	}
+	if f.LinkTarget != "" {
+		lfi, lerr := os.Lstat(f.Path)
+		switch {
+		case errors.Is(lerr, os.ErrNotExist):
+			r.logf("gh's config file is gone, so it was left as it is")
+			return nil
+		case lerr != nil:
+			return fmt.Errorf("cannot inspect gh's config file %s: %w", f.Path, lerr)
+		case lfi.Mode()&os.ModeSymlink != 0:
+			lt, rerr := os.Readlink(f.Path)
+			if rerr == nil && lt == f.LinkTarget && ownedByMe(lfi) {
+				return nil // original symbolic link is already in place (e.g. interrupted before rename)
+			}
+			return fmt.Errorf("gh's config file %s is now a symbolic link to %q, not %q as saved; nothing was changed", f.Path, lt, f.LinkTarget)
+		}
 	}
 	cur, was, err := readDest(f.Path)
 	if err != nil {
@@ -1205,7 +1282,7 @@ func (r *Router) restoreGh(saved *Saved) error {
 	switch {
 	case missing && !f.Existed:
 		return removeGhFile(f, was) // the write never happened; take away any directory made for it
-	case !missing && f.Existed && bytes.Equal(cur, f.Bytes):
+	case f.LinkTarget == "" && !missing && f.Existed && bytes.Equal(cur, f.Bytes):
 		return nil // already as it was
 	case missing && f.Existed:
 		// The file routing wrote has been taken away by someone else; recreating it would be their
@@ -1213,6 +1290,9 @@ func (r *Router) restoreGh(saved *Saved) error {
 		r.logf("gh's config file is gone, so it was left as it is")
 		return nil
 	case f.PostSum != "" && fileSum(cur) == f.PostSum && f.PostID != "" && was.id == f.PostID:
+		if f.LinkTarget != "" {
+			return replaceWithSymlink(f, func() error { return r.store(saved) }, was)
+		}
 		if !f.Existed {
 			return removeGhFile(f, was)
 		}
@@ -1226,12 +1306,16 @@ func (r *Router) restoreGh(saved *Saved) error {
 	idx := ghKeyLines(lines)
 	ours := ghValue(f.OurLine)
 	if ghAmbiguous(string(cur)) || len(idx) != 1 || ghValue(lines[idx[0]]) != ours {
-		eff, gerr := runGh(f.configDir(), "config", "get", "http_unix_socket")
+		eff, gerr := runGh(filepath.Dir(f.Path), "config", "get", "http_unix_socket")
 		if gerr != nil {
 			return fmt.Errorf("gh's config file cannot be checked for routing's socket (%v), so it was not restored; run `satmux-flight off` again", gerr)
 		}
 		if strings.TrimSpace(eff) != ours {
-			r.logf("gh's http_unix_socket is not the setting routing wrote, so it was left as it is")
+			if f.LinkTarget != "" {
+				r.logf("gh's config copy changed and its http_unix_socket is not the setting routing wrote, so it was left as it is (original symbolic link -> %s was not restored)", f.LinkTarget)
+			} else {
+				r.logf("gh's http_unix_socket is not the setting routing wrote, so it was left as it is")
+			}
 			return nil
 		}
 		return errors.New("gh's config file still selects routing's socket in a form that cannot be edited exactly, so it was not restored; fix it by hand and run `satmux-flight off` again")
@@ -1255,7 +1339,11 @@ func (r *Router) restoreGh(saved *Saved) error {
 	if err := replaceFile(f, []byte(next), mode, func() error { return r.store(saved) }, was); err != nil {
 		return err
 	}
-	r.logf("gh's config file changed during the session; only its http_unix_socket line was put back")
+	if f.LinkTarget != "" {
+		r.logf("gh's config copy changed during the session; only its http_unix_socket line was put back and the original symbolic link (-> %s) was not restored over your edits", f.LinkTarget)
+	} else {
+		r.logf("gh's config file changed during the session; only its http_unix_socket line was put back")
+	}
 	return nil
 }
 

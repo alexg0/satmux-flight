@@ -1832,9 +1832,9 @@ func TestUpRefusesAnUnreadableDeadlineAndStatusShowsUnknownOwnership(t *testing.
 	}
 }
 
-// Intent (SAF-19): doctor warns when ~/.config/gh/config.yml is a symbolic link (both for a user-owned
-// editable target and for an uneditable target that `up` will skip), redacts user paths under --report,
-// stays silent when route.gh is false, and fails on an unusable non-symlink config.
+// Intent (SAF-19, captain's reply): doctor warns when ~/.config/gh/config.yml is a symbolic link (both when
+// `up` will replace it with a temporary copy and restore the link on `off`, and when `up` will skip gh routing),
+// redacts user paths under --report, stays silent when route.gh is false, and fails on an unusable config.
 func TestDoctorWarnsAboutSymlinkedGhConfig(t *testing.T) {
 	putGh := func(t *testing.T) {
 		t.Helper()
@@ -1848,24 +1848,26 @@ func TestDoctorWarnsAboutSymlinkedGhConfig(t *testing.T) {
 		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	}
 
-	t.Run("user-owned writable symlink warns and explains target edit", func(t *testing.T) {
+	t.Run("symlink to readable target (even read-only) warns and explains copy-and-restore", func(t *testing.T) {
 		home := setup(t)
 		putGh(t)
 		fakeFly(t, "ok")
 		ghDir := filepath.Join(home, ".config", "gh")
-		dotDir := filepath.Join(home, "dotfiles")
+		store := filepath.Join(home, "nix-store")
 		os.MkdirAll(ghDir, 0o700)
-		os.MkdirAll(dotDir, 0o700)
-		target := filepath.Join(dotDir, "gh.yml")
-		os.WriteFile(target, []byte("editor: vim\n"), 0o600)
+		os.MkdirAll(store, 0o700)
+		target := filepath.Join(store, "gh.yml")
+		os.WriteFile(target, []byte("editor: vim\n"), 0o444)
+		os.Chmod(target, 0o444)
+		t.Cleanup(func() { os.Chmod(target, 0o600) })
 		os.Symlink(target, filepath.Join(ghDir, "config.yml"))
 
 		code, out, errOut := run("doctor", "--offline")
 		if code != 0 {
 			t.Fatalf("doctor exited %d (warnings must exit 0):\n%s\n%s", code, out, errOut)
 		}
-		if !strings.Contains(out, "warn  gh config:") || !strings.Contains(out, "symbolic link") || !strings.Contains(out, "edit the target") {
-			t.Errorf("doctor did not warn about editable symlink:\n%s", out)
+		if !strings.Contains(out, "warn  gh config:") || !strings.Contains(out, "symbolic link") || !strings.Contains(out, "replace the link with a copy") {
+			t.Errorf("doctor did not warn about copy-and-restore symlink:\n%s", out)
 		}
 		_, rep, _ := run("doctor", "--offline", "--report")
 		if strings.Contains(rep, "alice") || !strings.Contains(rep, "[user]") {
@@ -1880,19 +1882,13 @@ func TestDoctorWarnsAboutSymlinkedGhConfig(t *testing.T) {
 		}
 	})
 
-	t.Run("read-only symlink warns that up will skip gh routing", func(t *testing.T) {
+	t.Run("dangling symlink warns that up will skip gh routing", func(t *testing.T) {
 		home := setup(t)
 		putGh(t)
 		fakeFly(t, "ok")
 		ghDir := filepath.Join(home, ".config", "gh")
-		store := filepath.Join(home, "nix-store")
 		os.MkdirAll(ghDir, 0o700)
-		os.MkdirAll(store, 0o700)
-		target := filepath.Join(store, "config.yml")
-		os.WriteFile(target, []byte("editor: vim\n"), 0o444)
-		os.Chmod(target, 0o444)
-		t.Cleanup(func() { os.Chmod(target, 0o600) })
-		os.Symlink(target, filepath.Join(ghDir, "config.yml"))
+		os.Symlink(filepath.Join(home, "missing.yml"), filepath.Join(ghDir, "config.yml"))
 
 		code, out, errOut := run("doctor", "--offline")
 		if code != 0 {
@@ -1918,9 +1914,10 @@ func TestDoctorWarnsAboutSymlinkedGhConfig(t *testing.T) {
 	})
 }
 
-// Intent (SAF-19): up checks ~/.config/gh/config.yml before acquiring a node, so an unusable config never
-// deploys and tears down a node, an uneditable symlink warns and skips gh routing without failing, and an
-// editable symlink notes that its target will be updated and restored; --no-route skips the check.
+// Intent (SAF-19, captain's reply): up checks ~/.config/gh/config.yml before acquiring a node, so an unusable
+// config never deploys and tears down a node, an unreplaceable symlink warns and skips gh routing without
+// failing, and a copyable symlink (even to a read-only target) notes that it will replace the link with a
+// temporary copy and restore it on off; --no-route skips the check.
 func TestUpChecksGhConfigBeforeAcquiringNode(t *testing.T) {
 	setupUp := func(t *testing.T) (home, calls string) {
 		t.Helper()
@@ -1958,17 +1955,11 @@ func TestUpChecksGhConfigBeforeAcquiringNode(t *testing.T) {
 		}
 	})
 
-	t.Run("read-only symlink warns and skips gh routing before creating a node", func(t *testing.T) {
+	t.Run("dangling symlink warns and skips gh routing before creating a node", func(t *testing.T) {
 		home, calls := setupUp(t)
 		ghDir := filepath.Join(home, ".config", "gh")
-		store := filepath.Join(home, "nix-store")
 		os.MkdirAll(ghDir, 0o700)
-		os.MkdirAll(store, 0o700)
-		target := filepath.Join(store, "config.yml")
-		os.WriteFile(target, []byte("editor: vim\n"), 0o444)
-		os.Chmod(target, 0o444)
-		t.Cleanup(func() { os.Chmod(target, 0o600) })
-		os.Symlink(target, filepath.Join(ghDir, "config.yml"))
+		os.Symlink(filepath.Join(home, "missing.yml"), filepath.Join(ghDir, "config.yml"))
 		busyHTTPPort(t)
 
 		code, _, errOut := run("up", "1h")
@@ -1986,14 +1977,16 @@ func TestUpChecksGhConfigBeforeAcquiringNode(t *testing.T) {
 		}
 	})
 
-	t.Run("editable symlink logs target update note before creating a node", func(t *testing.T) {
+	t.Run("symlink to read-only target logs copy-and-restore note before creating a node", func(t *testing.T) {
 		home, _ := setupUp(t)
 		ghDir := filepath.Join(home, ".config", "gh")
-		dot := filepath.Join(home, "dotfiles")
+		store := filepath.Join(home, "nix-store")
 		os.MkdirAll(ghDir, 0o700)
-		os.MkdirAll(dot, 0o700)
-		target := filepath.Join(dot, "gh.yml")
-		os.WriteFile(target, []byte("editor: vim\n"), 0o600)
+		os.MkdirAll(store, 0o700)
+		target := filepath.Join(store, "gh.yml")
+		os.WriteFile(target, []byte("editor: vim\n"), 0o444)
+		os.Chmod(target, 0o444)
+		t.Cleanup(func() { os.Chmod(target, 0o600) })
 		os.Symlink(target, filepath.Join(ghDir, "config.yml"))
 		busyHTTPPort(t)
 
@@ -2001,10 +1994,10 @@ func TestUpChecksGhConfigBeforeAcquiringNode(t *testing.T) {
 		if code != 6 {
 			t.Fatalf("exit %d, want 6\n%s", code, errOut)
 		}
-		noteIdx := strings.Index(errOut, "updating the target and restoring it on off")
+		noteIdx := strings.Index(errOut, "replacing the link with a temporary copy and restoring it on off")
 		nodeIdx := strings.Index(errOut, "getting a relay node")
 		if noteIdx < 0 || nodeIdx < 0 || noteIdx > nodeIdx {
-			t.Errorf("expected symlink target note before acquiring node:\n%s", errOut)
+			t.Errorf("expected symlink copy note before acquiring node:\n%s", errOut)
 		}
 	})
 
