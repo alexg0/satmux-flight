@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/alexg0/satmux-flight/internal/duration"
 	"io"
 	"os"
 	"path/filepath"
@@ -18,11 +19,12 @@ import (
 )
 
 // NodeCmd manages the kept node: one long-lived Fly app that `up` reuses and that off, the delayed delete and
-// the reaper never delete.
+// the overdue-node reaper never delete; it ends at its expiry or by `node drop`.
 type NodeCmd struct {
 	Keep   NodeKeepCmd   `cmd:"" help:"Create the kept Fly node, or adopt the one this Mac already has. Costs about $2.30 a month idle."`
 	Drop   NodeDropCmd   `cmd:"" help:"Delete the kept node. Asks first."`
-	Export NodeExportCmd `cmd:"" help:"Write a 0600 bundle (address, port, token, pin and key) for the router or a second Mac."`
+	Extend NodeExtendCmd `cmd:"" help:"Start a fresh period for the kept node, so it is deleted later; only on the computer that made it."`
+	Export NodeExportCmd `cmd:"" help:"Write a 0600 client bundle (address, port, token, pin, certificate and expiry; no private key) for the router or a second Mac."`
 	Import NodeImportCmd `cmd:"" help:"Share a kept node made elsewhere, from a bundle written by node export."`
 }
 
@@ -51,7 +53,9 @@ func askYes(in io.Reader, w io.Writer, prompt string) bool {
 }
 
 // NodeKeepCmd creates or adopts the kept node.
-type NodeKeepCmd struct{}
+type NodeKeepCmd struct {
+	For string `help:"Start a fresh period of this length (e.g. 72h; default fly.kept_for) after which the node is deleted unless extended."`
+}
 
 // Run creates the node. The region comes from --region, then fly.kept_region, then auto.
 func (n *NodeKeepCmd) Run(a *App) error {
@@ -61,6 +65,13 @@ func (n *NodeKeepCmd) Run(a *App) error {
 	}
 	if a.Globals.Region != "" {
 		f.KeptRegion = a.Globals.Region
+	}
+	if n.For != "" {
+		d, err := duration.Parse(n.For, false)
+		if err != nil {
+			return usageErr("--for: %v", err)
+		}
+		f.KeptFor = d
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
@@ -87,13 +98,53 @@ func (n *NodeKeepCmd) Run(a *App) error {
 	if created {
 		verb = "created"
 	}
-	a.say(cfg, "kept node %s %s at %s: %s. `satmux-flight node drop` deletes it.", k.App, verb, relayAddr(k.Host, k.Port), fly.KeptIdleCost)
+	a.say(cfg, "kept node %s %s at %s: %s. It is deleted at %s unless you run `satmux-flight node extend`; `satmux-flight node drop` deletes it now.",
+		k.App, verb, relayAddr(k.Host, k.Port), fly.KeptIdleCost, expiryText(k.Expires))
+	return nil
+}
+
+func expiryText(t time.Time) string {
+	if t.IsZero() {
+		return "no time set"
+	}
+	return t.Format("2006-01-02 15:04 MST")
+}
+
+// NodeExtendCmd gives the kept node a fresh period.
+type NodeExtendCmd struct {
+	For string `help:"Length of the new period, e.g. 72h (default fly.kept_for; at most 720h)."`
+}
+
+// Run moves the expiry to now plus the period. It needs no Fly login: it only changes this computer's record,
+// which the process that deletes the node at expiry reads.
+func (n *NodeExtendCmd) Run(a *App) error {
+	cfg, f, err := a.flyFor(map[string]string{"backend": "fly"})
+	if err != nil {
+		return err
+	}
+	var d time.Duration
+	if n.For != "" {
+		if d, err = duration.Parse(n.For, false); err != nil {
+			return usageErr("--for: %v", err)
+		}
+	}
+	unlock, err := lockState(cfg)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	at, err := f.ExtendKept(d)
+	if err != nil {
+		return err
+	}
+	a.say(cfg, "the kept node now expires at %s; export a fresh bundle for the router or a second Mac", expiryText(at))
 	return nil
 }
 
 // NodeDropCmd deletes the kept node.
 type NodeDropCmd struct {
-	Yes bool `short:"y" help:"Do not ask."`
+	Yes    bool `short:"y" help:"Do not ask."`
+	Forget bool `help:"Only forget this computer's record, deleting nothing: for a node already gone, or one only another login can see."`
 }
 
 // Run deletes the node after asking. The name and Fly id shown to the person are the ones deleted: after the
@@ -108,7 +159,11 @@ func (n *NodeDropCmd) Run(a *App) error {
 	if app == "" {
 		return usageErr("no kept node is recorded on this computer (`satmux-flight nodes` lists what is on Fly)")
 	}
-	if !n.Yes && !askYes(a.In, a.Err, fmt.Sprintf("Delete the kept node %s? It will have to be made again with `node keep`. [y/N] ", app)) {
+	prompt := fmt.Sprintf("Delete the kept node %s? It will have to be made again with `node keep`. [y/N] ", app)
+	if n.Forget {
+		prompt = fmt.Sprintf("Forget the record of %s on this computer? The app is NOT deleted; if it still exists it keeps costing about $2.30 a month until you delete it. [y/N] ", app)
+	}
+	if !n.Yes && !askYes(a.In, a.Err, prompt) {
 		return &exitError{backend.ExitUsage, errors.New("nothing deleted")}
 	}
 	unlock, err := lockState(cfg)
@@ -125,6 +180,13 @@ func (n *NodeDropCmd) Run(a *App) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+	if n.Forget {
+		if err := f.ForgetKept(app, id); err != nil {
+			return err
+		}
+		a.say(cfg, "forgot the record of %s; nothing was deleted", app)
+		return nil
+	}
 	if err := f.Check(ctx); err != nil {
 		return err
 	}
@@ -170,18 +232,22 @@ func (n *NodeExportCmd) Run(a *App) error {
 	if err != nil {
 		return err
 	}
+	var expires int64
+	if !k.Expires.IsZero() {
+		expires = k.Expires.Unix()
+	}
 	path := n.Path
 	if path == "" {
 		path = "satmux-kept.json"
 	}
-	b := fly.Bundle{Version: 1, App: k.App, ID: id, Address: k.Host, Port: k.Port, Token: key.Token, Pin: pin, Key: key.Encode()}
+	b := fly.Bundle{Version: 2, App: k.App, ID: id, Address: k.Host, Port: k.Port, Token: key.Token, Pin: pin, Cert: key.Cert, Expires: expires}
 	if err := fly.WriteBundle(path, b, n.Force); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return usageErr("%s exists; choose another path or add --force", path)
 		}
 		return err
 	}
-	a.say(cfg, "wrote %s (mode 0600). It holds the relay token and key: copy it only over a channel you trust, and delete it after use.", path)
+	a.say(cfg, "wrote %s (mode 0600). It holds the relay token, certificate and address but no private key: copy it only over a channel you trust, and delete it after use.", path)
 	return nil
 }
 
@@ -201,12 +267,9 @@ func (n *NodeImportCmd) Run(a *App) error {
 	if err != nil {
 		return usageErr("%v", err)
 	}
-	key, err := keys.Decode(b.Key)
-	if err != nil {
-		return usageErr("the bundle's key: %v", err)
-	}
-	if pin, perr := key.Pin(); perr != nil || pin != b.Pin || key.Token != b.Token {
-		return usageErr("the bundle's token or pin does not match its key; it was not imported")
+	key := &keys.Key{Cert: b.Cert, Token: b.Token}
+	if pin, perr := key.Pin(); perr != nil || pin != b.Pin {
+		return usageErr("the bundle's pin does not match its certificate; it was not imported")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -226,10 +289,15 @@ func (n *NodeImportCmd) Run(a *App) error {
 			return nil, fmt.Errorf("cannot read this Mac's relay key %s, so it was not replaced: %w", cfg.Paths.Key, rerr)
 		}
 		had := rerr == nil
-		if had && strings.TrimSpace(string(old)) != b.Key && !n.Force {
-			return nil, usageErr("this Mac already has a different relay key at %s; add --force to replace it (a node made with it becomes a leftover)", cfg.Paths.Key)
-		}
-		if had && strings.TrimSpace(string(old)) != b.Key {
+		if had {
+			if cur, derr := keys.Decode(strings.TrimSpace(string(old))); derr == nil && cur.Identity() == key.Identity() {
+				// The same relay identity, possibly the whole key: it already connects, and a client-only
+				// copy must never replace it.
+				return func() error { return nil }, nil
+			}
+			if !n.Force {
+				return nil, usageErr("this Mac already has a different relay key at %s; add --force to replace it (a node made with it becomes a leftover)", cfg.Paths.Key)
+			}
 			// A running client rereads the key file whenever its supervisor restarts it, so changing the key
 			// under it would stop it connecting to the address it was started for.
 			sess, serr := readSessionStrict(cfg.Paths.State)
@@ -243,7 +311,7 @@ func (n *NodeImportCmd) Run(a *App) error {
 		if err := os.MkdirAll(filepath.Dir(cfg.Paths.Key), 0o700); err != nil {
 			return nil, err
 		}
-		if err := writeFileAtomic(cfg.Paths.Key, []byte(b.Key+"\n")); err != nil {
+		if err := writeFileAtomic(cfg.Paths.Key, []byte(key.Encode()+"\n")); err != nil {
 			return nil, fmt.Errorf("could not install the key: %w", err)
 		}
 		return func() error {

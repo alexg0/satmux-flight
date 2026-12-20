@@ -3,7 +3,7 @@
 // It never logs in on its own and never creates a second app while one exists. Only apps named
 // satmux-temp-<region>-<6 hex> that this tool created (recorded in the state folder) are deleted
 // automatically; `nodes --delete` is the one place the user can ask for others by name. The one kept node,
-// satmux-kept-<region>-<6 hex>, is never deleted automatically and never by `nodes --delete`: only DropKept ends it.
+// satmux-kept-<region>-<6 hex>, is deleted only at its expiry (by the computer that made it) or by DropKept, never by `nodes --delete`.
 package fly
 
 import (
@@ -47,6 +47,10 @@ type Fly struct {
 	KeptRegion string
 	// Temp makes Up ignore a kept node and make a throwaway one (up --temp).
 	Temp bool
+	// KeptTTL is how long a new kept node lives before it is deleted unless extended; zero means DefaultKeptTTL.
+	KeptTTL time.Duration
+	// KeptFor, when set, starts a fresh period of this length for the kept node `Keep` makes or finds.
+	KeptFor time.Duration
 	// RenewKept names the kept app a running client already uses. Up then renews exactly that app and fails
 	// rather than make or reach any other node.
 	RenewKept string
@@ -887,7 +891,7 @@ func (f *Fly) StatusFrom(ctx context.Context, rowsOf func(context.Context) ([][2
 		}
 	}
 	if k := f.Kept(); k != nil {
-		fmt.Fprintf(&sb, "\nkept: %s %s port %d", k.App, k.Host, k.Port)
+		fmt.Fprintf(&sb, "\nkept: %s %s port %d, expires %s", k.App, k.Host, k.Port, expiryOf(k))
 	}
 	if at, a, ok := f.pending(); ok {
 		state := "scheduled"
@@ -964,6 +968,41 @@ func (f *Fly) Reap(ctx context.Context) (pending bool, err error) {
 		return true, err
 	}
 	defer unlock()
+	kp, kerr := f.reapKept(ctx)
+	tp, terr := f.reapTemp(ctx)
+	if terr == nil {
+		terr = kerr
+	}
+	return kp || tp, terr
+}
+
+// reapKept deletes the kept node at its expiry, on the computer that made it. It reports whether the expiry is
+// still ahead. An app that cannot be confirmed as the one this tool made is left alone and its record kept.
+func (f *Fly) reapKept(ctx context.Context) (pending bool, err error) {
+	k := f.Kept()
+	if k == nil || !k.Maker || k.Expires.IsZero() {
+		return false, nil
+	}
+	if !k.Expired(f.now()) {
+		return true, nil
+	}
+	rows, err := f.appRows(ctx)
+	if err != nil {
+		return true, err
+	}
+	if f.idUnreadable(rows, k.App) || !f.sameApp(rows, k.App) {
+		f.logf("the kept node %s expired but Fly does not show the app this tool made; it was not deleted", k.App)
+		return false, nil
+	}
+	if r := f.run(ctx, quick, "", "apps", "destroy", k.App, "--yes"); r.err != nil {
+		return true, f.fail("fly apps destroy", r)
+	}
+	f.forgetKept(k.App)
+	f.logf("the kept node %s reached its expiry and was deleted", k.App)
+	return false, nil
+}
+
+func (f *Fly) reapTemp(ctx context.Context) (pending bool, err error) {
 	at, app, ok := f.pending()
 	if !ok {
 		return false, nil
@@ -1129,7 +1168,7 @@ func (f *Fly) createApp(ctx context.Context, existing []string, prefix, region, 
 // that was missing, and returns the IPv4. Temporary and kept nodes share it.
 func (f *Fly) provision(ctx context.Context, app, region, key string) (string, error) {
 	needDeploy := false
-	if have := f.readFile("key-" + app); have != "" && have != keyHash(key) {
+	if have := f.readFile("key-" + app); have != "" && have != f.keyID(app, key) {
 		// Staging the new key and redeploying would replace the key of a node an earlier session may still use.
 		e := backend.Errf(backend.ExitBackend,
 			"restore the earlier key file; or end that app yourself with `fly apps destroy "+app+"`, then run `satmux-flight off --release` and `up` again",
@@ -1137,7 +1176,7 @@ func (f *Fly) provision(ctx context.Context, app, region, key string) (string, e
 		e.Untouched = true
 		return "", e
 	}
-	if f.readFile("key-"+app) != keyHash(key) {
+	if f.readFile("key-"+app) != f.keyID(app, key) {
 		// SATMUX_FLIGHT_KEY on stdin only; the value never reaches an argument list or a log.
 		if r := f.run(ctx, quick, "SATMUX_FLIGHT_KEY="+key+"\n", "secrets", "import", "--stage", "-a", app); r.err != nil {
 			return "", f.fail("fly secrets import", redact(r, key))
@@ -1176,7 +1215,7 @@ func (f *Fly) provision(ctx context.Context, app, region, key string) (string, e
 		if err := f.deploy(ctx, app, region); err != nil {
 			return "", err
 		}
-		if err := f.writeFile("key-"+app, keyHash(key)); err != nil {
+		if err := f.writeFile("key-"+app, f.keyID(app, key)); err != nil {
 			return "", err
 		}
 	}

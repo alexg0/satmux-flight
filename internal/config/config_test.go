@@ -274,3 +274,16 @@ func TestQuotedDottedKeyNeverShadowsTheTablePath(t *testing.T) {
 		}
 	}
 }
+
+// Intent (captain): fly.kept_for is a duration of at most 720h; anything else is refused.
+func TestKeptForMustBeAShortEnoughDuration(t *testing.T) {
+	p, _ := scratch(t)
+	if err := Set(p.Config, "fly.kept_for", "72h"); err != nil {
+		t.Errorf("72h refused: %v", err)
+	}
+	for _, bad := range []string{"soon", "0", "9999h"} {
+		if err := Set(p.Config, "fly.kept_for", bad); err == nil {
+			t.Errorf("fly.kept_for %q accepted", bad)
+		}
+	}
+}

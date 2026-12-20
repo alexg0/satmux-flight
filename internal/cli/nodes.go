@@ -126,17 +126,19 @@ func printKept(a *App, f *fly.Fly, ctx context.Context, k fly.KeptState) bool {
 		switch {
 		case k.Unverified:
 			state = "kept, but listed on Fly with an id that cannot be verified"
+		case k.Replaced:
+			state = "recorded here, but the app with that name is a different one (`satmux-flight node drop --forget` forgets the record; nothing is deleted)"
 		case !k.OnFly:
-			state = "recorded here but missing on Fly (`satmux-flight node drop` forgets it)"
+			state = "recorded here but not in this login's list (log in to the account that made it, or `satmux-flight node drop --forget` to forget the record)"
 		}
 		fmt.Fprintf(a.Out, "kept node:\n%s  %s\n", k.Recorded.App, state)
 		if k.OnFly {
-			fmt.Fprintf(a.Out, "  %s port %d, machine %s; %s; `satmux-flight node drop` deletes it\n", k.Recorded.Host, k.Recorded.Port, f.KeptMachine(ctx, k.Recorded.App), fly.KeptIdleCost)
+			fmt.Fprintf(a.Out, "  %s port %d, machine %s; %s; expires %s; `satmux-flight node drop` deletes it now\n", k.Recorded.Host, k.Recorded.Port, f.KeptMachine(ctx, k.Recorded.App), fly.KeptIdleCost, expiryText(k.Recorded.Expires))
 		}
 	}
 	for _, o := range k.Others {
 		printed = true
-		fmt.Fprintf(a.Out, "kept node not recorded on this computer:\n%s  (made elsewhere; `satmux-flight node import` with its bundle shares it. This tool never deletes it.)\n", o)
+		fmt.Fprintf(a.Out, "kept node not recorded on this computer:\n%s  (made elsewhere; `satmux-flight node import` with its bundle shares it. Only the computer that made it deletes it, at its expiry.)\n", o)
 	}
 	if printed {
 		fmt.Fprintln(a.Out)

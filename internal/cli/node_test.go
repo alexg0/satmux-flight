@@ -106,8 +106,8 @@ func TestNodeExportImportRoundTripAndModes(t *testing.T) {
 	if fi, err := os.Stat(keyPath); err != nil || fi.Mode().Perm() != 0o600 {
 		t.Errorf("installed key: %v %v", fi, err)
 	}
-	if k, _, err := keys.LoadOrCreate(keyPath); err != nil || k.Token != b.Token {
-		t.Errorf("installed key does not carry the bundle's token: %v", err)
+	if k, _, err := keys.LoadOrCreate(keyPath); err != nil || k.Token != b.Token || k.HasPrivate() {
+		t.Errorf("installed key must carry the bundle's token and no private key: %v", err)
 	}
 	if got, _ := os.ReadFile(filepath.Join(stateDir(home2), "fly", "kept-app")); strings.TrimSpace(string(got)) != app {
 		t.Errorf("second Mac's kept-app = %q", got)
@@ -124,10 +124,13 @@ func TestNodeExportImportRoundTripAndModes(t *testing.T) {
 		t.Error("the Mac's own key changed")
 	}
 
-	// a bundle whose token is not its key's
+	// a bundle whose pin is not its certificate's
 	raw, _ := os.ReadFile(bundle)
+	if strings.Contains(string(raw), "PRIVATE KEY") {
+		t.Error("the exported bundle holds a private key")
+	}
 	tampered := filepath.Join(t.TempDir(), "t.json")
-	os.WriteFile(tampered, []byte(strings.Replace(string(raw), b.Token, "other-token", 1)), 0o600)
+	os.WriteFile(tampered, []byte(strings.Replace(string(raw), b.Pin, "other-pin", 1)), 0o600)
 	setup(t)
 	if code, _, errOut := run("node", "import", tampered); code == 0 || !strings.Contains(errOut, "does not match") {
 		t.Errorf("tampered bundle: %d %s", code, errOut)
@@ -701,5 +704,118 @@ func TestForcedImportRefusesWhileAClientRuns(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	if code, _, errOut := run("node", "import", "--force", bundle); code != 0 {
 		t.Errorf("import after the client stopped: %d %s", code, errOut)
+	}
+}
+
+func keptFile(home, name string) string {
+	b, _ := os.ReadFile(filepath.Join(stateDir(home), "fly", name))
+	return strings.TrimSpace(string(b))
+}
+
+// Intent (captain): the kept node exits at an expiration time unless extended. node keep --for sets the period,
+// node extend moves it, and the time shows in nodes.
+func TestNodeKeepForAndExtendMoveTheExpiry(t *testing.T) {
+	home := setup(t)
+	fakeFly(t, "ok")
+	code, _, errOut := run("node", "keep", "--region", "lhr", "--for", "72h")
+	if code != 0 || !strings.Contains(errOut, "unless you run `satmux-flight node extend`") {
+		t.Fatalf("keep --for: %d %s", code, errOut)
+	}
+	first, _ := strconv.ParseInt(keptFile(home, "kept-expires"), 10, 64)
+	if d := time.Until(time.Unix(first, 0)); d < 71*time.Hour || d > 73*time.Hour {
+		t.Errorf("expiry %v from now, want about 72h", d)
+	}
+	if code, _, errOut := run("node", "extend", "--for", "240h"); code != 0 || !strings.Contains(errOut, "now expires at") {
+		t.Fatalf("extend: %d %s", code, errOut)
+	}
+	second, _ := strconv.ParseInt(keptFile(home, "kept-expires"), 10, 64)
+	if d := time.Until(time.Unix(second, 0)); d < 239*time.Hour || d > 241*time.Hour {
+		t.Errorf("extended expiry %v from now, want about 240h", d)
+	}
+	if _, out, _ := run("nodes"); !strings.Contains(out, "expires "+time.Unix(second, 0).Format("2006-01-02 15:04")) {
+		t.Errorf("nodes does not show the new expiry:\n%s", out)
+	}
+	if code, _, _ := run("node", "extend", "--for", "9999h"); code == 0 {
+		t.Error("an extension past the longest period was accepted")
+	}
+}
+
+// Intent (captain): only the computer that made the node deletes it at expiry, so only it extends.
+func TestNodeExtendIsRefusedOnAComputerThatImportedTheNode(t *testing.T) {
+	keepNode(t)
+	bundle := filepath.Join(t.TempDir(), "b.json")
+	if code, _, errOut := run("node", "export", bundle); code != 0 {
+		t.Fatal(errOut)
+	}
+	home2 := setup(t)
+	if code, _, errOut := run("node", "import", bundle); code != 0 {
+		t.Fatal(errOut)
+	}
+	before := keptFile(home2, "kept-expires")
+	if code, _, errOut := run("node", "extend"); code == 0 || !strings.Contains(errOut, "another computer") {
+		t.Errorf("extend on an importer: %d %s", code, errOut)
+	}
+	if keptFile(home2, "kept-expires") != before {
+		t.Error("the importer's expiry changed")
+	}
+}
+
+// Intent (captain): a bundle shares only what a client needs. A second Mac that imports it can reuse the node but
+// cannot set it up, and importing the Mac's own bundle never downgrades its full key.
+func TestImportedClientOnlyKeyCannotKeepAndOwnBundleKeepsTheFullKey(t *testing.T) {
+	home1, _ := keepNode(t)
+	bundle := filepath.Join(t.TempDir(), "b.json")
+	if code, _, errOut := run("node", "export", bundle); code != 0 {
+		t.Fatal(errOut)
+	}
+	keyPath := filepath.Join(home1, ".config", "satmux-flight", "psk")
+	full, _, _ := keys.LoadOrCreate(keyPath)
+	if code, _, errOut := run("node", "import", bundle, "--force"); code != 0 {
+		t.Fatalf("import of its own bundle: %s", errOut)
+	}
+	if after, _, _ := keys.LoadOrCreate(keyPath); !after.HasPrivate() || after.Token != full.Token {
+		t.Error("importing its own bundle replaced the full key")
+	}
+
+	setup(t)
+	if code, _, errOut := run("node", "import", bundle); code != 0 {
+		t.Fatal(errOut)
+	}
+	if code, _, errOut := run("node", "keep"); code == 0 || !strings.Contains(errOut, "client") {
+		t.Errorf("node keep with a client-only key: %d %s", code, errOut)
+	}
+}
+
+// Intent (captain): a recorded node missing from this login is kept on record until removal is verified;
+// node drop --forget forgets it after asking and deletes nothing.
+func TestNodeDropForgetClearsTheRecordWithoutDeleting(t *testing.T) {
+	home, app := keepNode(t)
+	stdin(t, "n\n")
+	if code, _, _ := run("node", "drop", "--forget"); code == 0 || keptFile(home, "kept-app") != app {
+		t.Fatalf("a no forgot the record (exit %d)", code)
+	}
+	stdin(t, "y\n")
+	code, _, errOut := run("node", "drop", "--forget")
+	if code != 0 || !strings.Contains(errOut, "nothing was deleted") {
+		t.Fatalf("forget: %d %s", code, errOut)
+	}
+	if keptFile(home, "kept-app") != "" || keptFile(home, "kept-expires") != "" {
+		t.Error("the record stayed")
+	}
+	if !strings.Contains(fakeApps(t), app) {
+		t.Error("--forget deleted the app")
+	}
+}
+
+// Intent (captain): the kept node is deleted at its expiry on the computer that made it.
+func TestKeptNodeOfALoginThatCannotSeeItIsRetainedByDrop(t *testing.T) {
+	home, app := keepNode(t)
+	os.WriteFile(filepath.Join(os.Getenv("FAKE_DIR"), "apps"), nil, 0o600)
+	t.Setenv("FAKE_ACCOUNT", "someone-else@example.com")
+	if code, _, _ := run("node", "drop", "--yes"); code == 0 {
+		t.Error("drop succeeded for an app another login cannot see")
+	}
+	if keptFile(home, "kept-app") != app {
+		t.Error("the record was dropped although removal was not verified")
 	}
 }

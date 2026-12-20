@@ -15,7 +15,20 @@ import (
 	"time"
 
 	"github.com/alexg0/satmux-flight/internal/backend"
+	"github.com/alexg0/satmux-flight/internal/keys"
 )
+
+// keyID is the record of which relay key an app was set up with. A kept node is identified by the certificate
+// and token a client checks, so a computer that holds only the client part of the key matches the same node as
+// the one that holds the whole key; a temporary node keeps the hash of the whole key.
+func (f *Fly) keyID(app, key string) string {
+	if KeptNameRE.MatchString(app) {
+		if k, err := keys.Decode(key); err == nil {
+			return k.Identity()
+		}
+	}
+	return keyHash(key)
+}
 
 // KeptNameRE is the name of the one long-lived node `node keep` makes. It never matches NameRE, so every
 // delete path that works from NameRE (off, the delayed delete, the reaper, `nodes --delete`) skips it.
@@ -55,7 +68,14 @@ type KeptInfo struct {
 	App  string
 	Host string // IPv4 address; empty until the node has been provisioned
 	Port int
+	// Expires is when the node is due to be deleted unless extended; zero when this record has none.
+	Expires time.Time
+	// Maker is true on the computer that made the node. Only it deletes the node at expiry or extends it.
+	Maker bool
 }
+
+// Expired reports whether the node is past its expiry at now.
+func (k KeptInfo) Expired(now time.Time) bool { return !k.Expires.IsZero() && !now.Before(k.Expires) }
 
 // Kept returns the recorded kept node, or nil. The name is checked on every read, so a damaged or edited
 // record never names an app the kept rules do not allow.
@@ -69,6 +89,10 @@ func (f *Fly) Kept() *KeptInfo {
 		k.Host = fs[0]
 	}
 	k.Port = keptPort
+	if n, err := strconv.ParseInt(strings.TrimSpace(f.readFile("kept-expires")), 10, 64); err == nil && n > 0 {
+		k.Expires = time.Unix(n, 0)
+	}
+	k.Maker = f.readFile("kept-maker") == app
 	return k
 }
 
@@ -78,7 +102,7 @@ func (f *Fly) writeKeptEndpoint(host string, port int) error {
 
 // forgetKept removes every local record of the kept app. It touches nothing on Fly.
 func (f *Fly) forgetKept(app string) {
-	for _, n := range []string{"kept-app", "kept-endpoint", "key-" + app, "id-" + app, f.allocFile(app)} {
+	for _, n := range []string{"kept-app", "kept-endpoint", "kept-expires", "kept-maker", "kept-account", "key-" + app, "id-" + app, f.allocFile(app)} {
 		_ = os.Remove(filepath.Join(f.dir(), n))
 	}
 	if _, pend, ok := f.pending(); ok && pend == app {
@@ -95,6 +119,12 @@ func (f *Fly) upKept(ctx context.Context, rows [][2]string, key string) (ep back
 	if k == nil {
 		return ep, false, nil
 	}
+	if k.Expired(f.now()) {
+		e := backend.Errf(backend.ExitBackend, expiredHint(k),
+			"the kept node %s expired at %s and is no longer used; nothing was changed", k.App, k.Expires.Format("2006-01-02 15:04 MST"))
+		e.Untouched = true
+		return ep, false, e
+	}
 	if f.idUnreadable(rows, k.App) {
 		return ep, false, backend.Errf(backend.ExitBackend, "run `satmux-flight up` again in a moment",
 			"the kept node %s is listed on Fly but its id is missing here or on Fly, so it cannot be checked; nothing was changed", k.App)
@@ -103,11 +133,12 @@ func (f *Fly) upKept(ctx context.Context, rows [][2]string, key string) (ep back
 		f.logf("the kept node %s is gone from Fly or is a different app now; making a temporary node (`satmux-flight node drop` forgets it)", k.App)
 		return ep, false, nil
 	}
-	if have := f.readFile("key-" + k.App); have != keyHash(key) {
+	if have := f.readFile("key-" + k.App); have != f.keyID(k.App, key) {
 		f.logf("the kept node %s uses a different relay key than this Mac's; making a temporary node (`satmux-flight node import` shares the kept node's key)", k.App)
 		return ep, false, nil
 	}
 	f.logf("reusing the kept node %s", k.App)
+	f.watchExpiry(k)
 	// Reuse only reads: allocating an address or deploying a machine here could bill for a replacement and
 	// would invalidate exported bundles, so a missing resource is reported and `node keep` is the way to repair it.
 	missing := func(what string) (backend.Endpoint, bool, error) {
@@ -141,6 +172,20 @@ func (f *Fly) upKept(ctx context.Context, rows [][2]string, key string) (ep back
 		}
 	}
 	return backend.Endpoint{Host: ip, Port: keptPort, ID: k.App}, true, nil
+}
+
+func expiryOf(k *KeptInfo) string {
+	if k.Expires.IsZero() {
+		return "never (no expiry recorded)"
+	}
+	return k.Expires.Format("2006-01-02 15:04 MST")
+}
+
+func expiredHint(k *KeptInfo) string {
+	if k.Maker {
+		return "run `satmux-flight node extend` to keep it, or `satmux-flight up --temp` for a throwaway node"
+	}
+	return "ask whoever made it to run `node extend` and export a fresh bundle, then `node import` it; or `satmux-flight up --temp`"
 }
 
 // Keep creates the kept node, or finishes and returns the one this computer already has. It never makes a
@@ -185,7 +230,17 @@ func (f *Fly) Keep(ctx context.Context, key string) (k KeptInfo, created bool, e
 		case f.sameApp(rows, rec.App):
 			app = rec.App
 		default:
-			f.logf("the recorded kept node %s is gone from Fly or is a different app now; forgetting it", rec.App)
+			// A list that does not show the app is not proof it is gone: another login or a narrower token hides
+			// apps, and a hidden one still bills. The record goes only when the same account that made the node
+			// sees no such app, or when the person says to forget it.
+			gone, gerr := f.verifiedGone(ctx, rows, rec.App)
+			if gerr != nil {
+				return k, false, gerr
+			}
+			if !gone {
+				return k, false, keptRetained(rec.App, rows)
+			}
+			f.logf("the kept node %s is gone from the account that made it; forgetting the record", rec.App)
 			f.forgetKept(rec.App)
 		}
 	}
@@ -218,11 +273,17 @@ func (f *Fly) Keep(ctx context.Context, key string) (k KeptInfo, created bool, e
 	} else {
 		f.logf("using the kept node %s", app)
 	}
-	if have := f.readFile("key-" + app); have != "" && have != keyHash(key) {
+	if have := f.readFile("key-" + app); have != "" && have != f.keyID(app, key) {
 		e := backend.Errf(backend.ExitBackend, "use the key file this node was made with (`satmux-flight node import`), or delete the node with `satmux-flight node drop`",
 			"the kept node %s was set up with a different relay key; it was left unchanged", app)
 		e.Untouched = true
 		return k, false, e
+	}
+	if kk, derr := keys.Decode(key); derr == nil && !kk.HasPrivate() {
+		e := backend.Errf(backend.ExitUsage, "run `satmux-flight node keep` on the computer that made the node",
+			"this computer holds only the client part of the relay key, which cannot set up or repair a node")
+		e.Untouched = true
+		return k, created, e
 	}
 	ip, err := f.provision(ctx, app, regionOf(app), key)
 	if err != nil {
@@ -231,7 +292,150 @@ func (f *Fly) Keep(ctx context.Context, key string) (k KeptInfo, created bool, e
 	if err := f.writeKeptEndpoint(ip, keptPort); err != nil {
 		return k, created, err
 	}
-	return KeptInfo{App: app, Host: ip, Port: keptPort}, created, nil
+	if created {
+		if err := f.writeFile("kept-maker", app); err != nil {
+			return k, created, err
+		}
+	}
+	if acct, aerr := f.account(ctx); aerr == nil && acct != "" {
+		_ = f.writeFile("kept-account", acct)
+	}
+	if err := f.setExpiry(created); err != nil {
+		return k, created, err
+	}
+	info := f.Kept()
+	if info == nil {
+		return KeptInfo{App: app, Host: ip, Port: keptPort}, created, nil
+	}
+	f.watchExpiry(info)
+	return *info, created, nil
+}
+
+// DefaultKeptTTL is how long a kept node lives when nothing says otherwise.
+const DefaultKeptTTL = 7 * 24 * time.Hour
+
+// watchExpiry makes sure the process that deletes the kept node at its expiry is running. Only the computer
+// that made the node deletes it. A failure to start it is reported, never fatal: the next command starts it.
+func (f *Fly) watchExpiry(k *KeptInfo) {
+	if f.Spawn == nil || !k.Maker || k.Expires.IsZero() {
+		return
+	}
+	if err := f.Spawn(); err != nil {
+		f.logf("could not start the process that deletes the kept node at its expiry: %v", err)
+	}
+}
+
+func (f *Fly) ttl() time.Duration {
+	if f.KeptTTL > 0 {
+		return f.KeptTTL
+	}
+	return DefaultKeptTTL
+}
+
+// setExpiry sets the expiry of the node just made or adopted. A new node, a node with no expiry yet, or an
+// explicit KeptFor starts a fresh period from now; an adopted node otherwise keeps the expiry it has.
+func (f *Fly) setExpiry(created bool) error {
+	k := f.Kept()
+	if k == nil {
+		return nil
+	}
+	if !created && f.KeptFor == 0 && !k.Expires.IsZero() {
+		return nil
+	}
+	d := f.ttl()
+	if f.KeptFor > 0 {
+		d = f.KeptFor
+	}
+	return f.writeFile("kept-expires", strconv.FormatInt(f.now().Add(d).Unix(), 10))
+}
+
+// ExtendKept starts a fresh period of d (the default length when d is zero) from now, so the node is deleted
+// at the new time instead of the old one. Only the computer that made the node deletes it, so only it extends.
+func (f *Fly) ExtendKept(d time.Duration) (time.Time, error) {
+	unlock, err := f.lock()
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer unlock()
+	k := f.Kept()
+	if k == nil {
+		return time.Time{}, backend.Errf(backend.ExitUsage, "", "no kept node is recorded on this computer")
+	}
+	if !k.Maker {
+		return time.Time{}, backend.Errf(backend.ExitUsage, "run `node extend` on the computer that made it, then export a fresh bundle and import it here",
+			"%s was made on another computer, which is the one that deletes it at expiry", k.App)
+	}
+	if d <= 0 {
+		d = f.ttl()
+	}
+	at := f.now().Add(d)
+	if err := f.writeFile("kept-expires", strconv.FormatInt(at.Unix(), 10)); err != nil {
+		return time.Time{}, err
+	}
+	if f.Spawn != nil {
+		if err := f.Spawn(); err != nil {
+			return at, err
+		}
+	}
+	return at, nil
+}
+
+// account is the Fly login the commands run as.
+func (f *Fly) account(ctx context.Context) (string, error) {
+	r := f.run(ctx, 20*time.Second, "", "auth", "whoami")
+	if r.err != nil {
+		return "", r.err
+	}
+	return strings.TrimSpace(r.out), nil
+}
+
+// verifiedGone says whether the recorded kept app is really gone: Fly's list does not show it, and the login
+// is the one that made it, which would see it if it existed.
+func (f *Fly) verifiedGone(ctx context.Context, rows [][2]string, app string) (bool, error) {
+	for _, r := range rows {
+		if r[0] == app {
+			return false, nil
+		}
+	}
+	rec := f.readFile("kept-account")
+	if rec == "" {
+		return false, nil
+	}
+	cur, err := f.account(ctx)
+	if err != nil {
+		return false, nil
+	}
+	return cur == rec, nil
+}
+
+// keptRetained is the error for a recorded kept app this list does not confirm. The record is kept: the app may
+// still be billing under another login, so only the person's explicit forget removes it.
+func keptRetained(app string, rows [][2]string) error {
+	for _, r := range rows {
+		if r[0] == app {
+			return backend.Errf(backend.ExitBackend, "if the earlier one is gone, `satmux-flight node drop --forget` forgets this computer's record; nothing is deleted",
+				"an app named %s is in this Fly account, but it is not the app this tool made; the record was kept and nothing was changed", app)
+		}
+	}
+	return backend.Errf(backend.ExitBackend, "log in to the Fly account that made it, or `satmux-flight node drop --forget` to forget this computer's record (an app a different login hides keeps billing)",
+		"the kept node %s is not in the list Fly returned for this login; the record was kept and nothing was changed", app)
+}
+
+// ForgetKept removes this computer's record of the kept node without deleting anything, for the person who has
+// decided the node is gone. app and id are what they were shown.
+func (f *Fly) ForgetKept(app, id string) error {
+	unlock, err := f.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	k := f.Kept()
+	if k == nil || k.App != app || f.readFile("id-"+app) != id {
+		return backend.Errf(backend.ExitUsage, "run `satmux-flight node drop --forget` again",
+			"the kept node changed since you were asked about %s; nothing was forgotten", app)
+	}
+	f.forgetKept(app)
+	return nil
 }
 
 // DropKept deletes the kept node the caller confirmed (name and recorded Fly id, from KeptID), only if it is
@@ -258,9 +462,18 @@ func (f *Fly) DropKept(ctx context.Context, app, id string) (string, error) {
 	for _, r := range rows {
 		listed = listed || r[0] == k.App
 	}
+	if !listed {
+		gone, gerr := f.verifiedGone(ctx, rows, k.App)
+		if gerr != nil {
+			return "", gerr
+		}
+		if !gone {
+			return "", keptRetained(k.App, rows)
+		}
+	}
 	if listed {
 		if f.idUnreadable(rows, k.App) || !f.sameApp(rows, k.App) {
-			return "", backend.Errf(backend.ExitBackend, "run `satmux-flight nodes` to see it; end it yourself with `fly apps destroy "+k.App+"` if it is yours",
+			return "", backend.Errf(backend.ExitBackend, "run `satmux-flight nodes` to see it; `satmux-flight node drop --forget` forgets this computer's record without deleting anything",
 				"refusing to delete %s: it is not the app this tool knows under that name", k.App)
 		}
 		if r := f.run(ctx, quick, "", "apps", "destroy", k.App, "--yes"); r.err != nil {
@@ -271,7 +484,7 @@ func (f *Fly) DropKept(ctx context.Context, app, id string) (string, error) {
 	if listed {
 		return "deleted " + k.App, nil
 	}
-	return k.App + " was already gone from Fly; forgot it", nil
+	return k.App + " was already gone from the account that made it; forgot it", nil
 }
 
 // KeptID is the recorded kept node's name and the Fly id recorded for it, which `node drop` confirms with the
@@ -307,6 +520,9 @@ func (f *Fly) ImportKept(ctx context.Context, b Bundle, install func() (restore 
 	if b.Port != keptPort {
 		return backend.Errf(backend.ExitUsage, "", "the bundle's port is %d; the kept node's port is %d", b.Port, keptPort)
 	}
+	if b.Version != 2 || b.Cert == "" {
+		return backend.Errf(backend.ExitUsage, "export a fresh bundle with this version of satmux-flight", "the bundle is not a client bundle of this version")
+	}
 	rec := f.Kept()
 	if rec != nil && rec.App != b.App {
 		return backend.Errf(backend.ExitUsage, "run `satmux-flight node drop` first",
@@ -339,7 +555,7 @@ func (f *Fly) ImportKept(ctx context.Context, b Bundle, install func() (restore 
 		return backend.Errf(backend.ExitBackend, "ask whoever made the node to run `satmux-flight node keep` there, then export again",
 			"%s has no IPv4 address in this Fly account, so there is nothing to connect to", b.App)
 	}
-	undoRecords, err := f.snapshot("id-"+b.App, "owned-apps", "key-"+b.App, "kept-endpoint", "kept-app")
+	undoRecords, err := f.snapshot("id-"+b.App, "owned-apps", "key-"+b.App, "kept-endpoint", "kept-app", "kept-expires", "kept-account")
 	if err != nil {
 		return err
 	}
@@ -364,8 +580,18 @@ func (f *Fly) ImportKept(ctx context.Context, b Bundle, install func() (restore 
 	if err := f.addOwned(b.App); err != nil {
 		return err
 	}
-	if err := f.writeFile("key-"+b.App, keyHash(b.Key)); err != nil {
+	if err := f.writeFile("key-"+b.App, (&keys.Key{Cert: b.Cert, Token: b.Token}).Identity()); err != nil {
 		return err
+	}
+	if b.Expires > 0 {
+		if err := f.writeFile("kept-expires", strconv.FormatInt(b.Expires, 10)); err != nil {
+			return err
+		}
+	}
+	if acct, aerr := f.account(ctx); aerr == nil && acct != "" {
+		if err := f.writeFile("kept-account", acct); err != nil {
+			return err
+		}
 	}
 	if err := f.writeKeptEndpoint(ip, keptPort); err != nil {
 		return err
@@ -378,6 +604,7 @@ type KeptState struct {
 	Recorded   *KeptInfo
 	OnFly      bool     // listed with the recorded id
 	Unverified bool     // listed, but an id is missing here or on Fly
+	Replaced   bool     // listed under another id: a different app with the recorded name
 	Others     []string // kept-named apps in the account that this computer did not make
 }
 
@@ -394,6 +621,11 @@ func (f *Fly) keptStateFrom(rows [][2]string) KeptState {
 	if st.Recorded != nil {
 		st.Unverified = f.idUnreadable(rows, st.Recorded.App)
 		st.OnFly = !st.Unverified && f.sameApp(rows, st.Recorded.App)
+		if !st.OnFly && !st.Unverified {
+			for _, r := range rows {
+				st.Replaced = st.Replaced || r[0] == st.Recorded.App
+			}
+		}
 	}
 	return st
 }
@@ -425,10 +657,10 @@ func ProbeKept(ctx context.Context, k KeptInfo, timeout time.Duration) error {
 	return c.Close()
 }
 
-// Bundle is what the router or a second Mac needs to reach the kept node. Key is the whole relay key (the
-// certificate, its private key and the token) in the form of the key file, so a second Mac that imports it
-// holds the key the node was set up with; Pin and Token are the parts a client alone checks. ID is the Fly id
-// of the app at export time: import refuses an app whose id differs.
+// Bundle is what the router or a second Mac needs to reach the kept node, and no more: the relay's certificate
+// (public), its token and pin, which are what a client checks. It never holds the certificate's private key, so a
+// copy that leaks cannot be used to run a relay. ID is the Fly id of the app at export time: import refuses an
+// app whose id differs. Expires is when the node is due to be deleted unless extended (zero for none).
 type Bundle struct {
 	Version int    `json:"version"`
 	App     string `json:"app"`
@@ -437,7 +669,8 @@ type Bundle struct {
 	Port    int    `json:"port"`
 	Token   string `json:"token"`
 	Pin     string `json:"pin"`
-	Key     string `json:"key"`
+	Cert    string `json:"cert"`
+	Expires int64  `json:"expires,omitempty"`
 }
 
 // WriteBundle writes b to path with mode 0600. The bytes are staged in a 0600 file of their own and published
@@ -496,7 +729,7 @@ func ReadBundle(path string) (Bundle, error) {
 	if err := json.Unmarshal(raw, &b); err != nil {
 		return b, fmt.Errorf("%s is not a kept-node bundle: %w", path, err)
 	}
-	if b.Version != 1 || !KeptNameRE.MatchString(b.App) || b.ID == "" || b.Address == "" || b.Port != keptPort || b.Key == "" || b.Token == "" || b.Pin == "" {
+	if b.Version != 2 || !KeptNameRE.MatchString(b.App) || b.ID == "" || b.Address == "" || b.Port != keptPort || b.Cert == "" || b.Token == "" || b.Pin == "" {
 		return b, fmt.Errorf("%s is not a complete kept-node bundle", path)
 	}
 	return b, nil
@@ -504,7 +737,7 @@ func ReadBundle(path string) (Bundle, error) {
 
 // KeyMatches reports whether key is the relay key the kept node was set up with.
 func (f *Fly) KeyMatches(app, key string) bool {
-	return f.readFile("key-"+app) == keyHash(key)
+	return f.readFile("key-"+app) == f.keyID(app, key)
 }
 
 // snapshot remembers the named state files and returns a function that puts back each one that has changed

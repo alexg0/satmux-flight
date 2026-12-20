@@ -441,7 +441,7 @@ var probeKept = fly.ProbeKept
 
 func (a *App) checkKept(ctx context.Context, f *fly.Fly, st fly.KeptState, add, addRaw adder) {
 	for _, o := range st.Others {
-		add(doctor.Warn, "kept node elsewhere", o+" is in this Fly account but was not made by this computer; this tool never deletes it", "satmux-flight node import <bundle>")
+		add(doctor.Warn, "kept node elsewhere", o+" is in this Fly account but was not made by this computer; only the computer that made it deletes it, at its expiry", "satmux-flight node import <bundle>")
 	}
 	k := st.Recorded
 	if k == nil {
@@ -451,11 +451,18 @@ func (a *App) checkKept(ctx context.Context, f *fly.Fly, st fly.KeptState, add, 
 	case st.Unverified:
 		addRaw(doctor.Warn, "kept node", k.App+" is listed on Fly but its id cannot be verified", "satmux-flight nodes")
 		return
+	case st.Replaced:
+		addRaw(doctor.Warn, "kept node", k.App+" is recorded here, but the app with that name in this account is a different one", "satmux-flight node drop --forget")
+		return
 	case !st.OnFly:
-		addRaw(doctor.Warn, "kept node", k.App+" is recorded here but missing on Fly", "satmux-flight node drop")
+		addRaw(doctor.Warn, "kept node", k.App+" is recorded here but not in this login's list; a different login can hide an app that still bills", "satmux-flight node drop --forget")
 		return
 	}
-	addRaw(doctor.OK, "kept node", fmt.Sprintf("%s %s port %d, machine %s; %s", k.App, k.Host, k.Port, f.KeptMachine(ctx, k.App), fly.KeptIdleCost), "")
+	level, left, fix := doctor.OK, "expires "+expiryText(k.Expires), ""
+	if k.Expired(time.Now()) {
+		level, left, fix = doctor.Warn, "EXPIRED at "+expiryText(k.Expires)+"; it is no longer used", "satmux-flight node extend"
+	}
+	addRaw(level, "kept node", fmt.Sprintf("%s %s port %d, machine %s; %s; %s", k.App, k.Host, k.Port, f.KeptMachine(ctx, k.App), fly.KeptIdleCost, left), fix)
 	pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if err := probeKept(pctx, *k, 25*time.Second); err != nil {

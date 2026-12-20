@@ -49,3 +49,25 @@ func TestDecodeRejectsGarbage(t *testing.T) {
 		}
 	}
 }
+
+// Intent (captain): a client-only key (certificate and token, no private key) connects to the node but can never
+// run a relay, and names the same node identity as the full key.
+func TestClientOnlyKeyConnectsButCannotRunARelay(t *testing.T) {
+	full, err := Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := Decode((&Key{Cert: full.Cert, Token: full.Token}).Encode())
+	if err != nil {
+		t.Fatalf("a client-only key is refused: %v", err)
+	}
+	if client.HasPrivate() || !full.HasPrivate() || full.ClientOnly().HasPrivate() {
+		t.Error("private-key detection is wrong")
+	}
+	if client.Identity() != full.Identity() {
+		t.Errorf("identity differs: %s vs %s", client.Identity(), full.Identity())
+	}
+	if err := client.Materialize(t.TempDir()); err == nil {
+		t.Error("a client-only key can run a relay")
+	}
+}

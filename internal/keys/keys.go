@@ -93,10 +93,23 @@ func Decode(s string) (*Key, error) {
 		return nil, fmt.Errorf("key is not valid base64: %w", err)
 	}
 	var k Key
-	if err := json.Unmarshal(b, &k); err != nil || k.Cert == "" || k.Key == "" || k.Token == "" {
+	if err := json.Unmarshal(b, &k); err != nil || k.Cert == "" || k.Token == "" {
 		return nil, errors.New("key file is damaged; delete it to make a new one (the old node will then be a leftover)")
 	}
 	return &k, nil
+}
+
+// HasPrivate reports whether this is a full identity, able to run a relay. A client-only identity (see
+// ClientOnly) has the certificate and token, which is all a client needs to connect, and no private key.
+func (k *Key) HasPrivate() bool { return k.Key != "" }
+
+// ClientOnly is k without its private key: what a second computer or a router needs to connect to the relay.
+func (k *Key) ClientOnly() *Key { return &Key{Cert: k.Cert, Token: k.Token} }
+
+// Identity names the certificate and token a client checks. A full key and its client-only form share it.
+func (k *Key) Identity() string {
+	h := sha256.Sum256([]byte(k.Cert + "\x00" + k.Token))
+	return hex.EncodeToString(h[:8])
 }
 
 // Pin is the SPKI pin of the certificate, as the client checks it.
@@ -123,6 +136,9 @@ func (k *Key) Endpoint(addr string) (wire.Endpoint, error) {
 
 // Materialize writes the identity into dir (mode 0700) in the layout relay.LoadState reads.
 func (k *Key) Materialize(dir string) error {
+	if !k.HasPrivate() {
+		return errors.New("this is a client-only key: it has no private key, so it cannot run a relay")
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}

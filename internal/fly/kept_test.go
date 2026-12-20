@@ -2,11 +2,13 @@ package fly
 
 import (
 	"context"
+	"github.com/alexg0/satmux-flight/internal/keys"
 	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -20,7 +22,7 @@ func (r *rig) drop() (string, error) {
 
 func (r *rig) keep() KeptInfo {
 	r.t.Helper()
-	k, _, err := r.f.Keep(context.Background(), testKey)
+	k, _, err := r.f.Keep(context.Background(), keptKey(r.t))
 	if err != nil {
 		r.t.Fatal(err)
 	}
@@ -55,7 +57,7 @@ func TestKeptNameAndTempNameNeverOverlap(t *testing.T) {
 func TestKeepCreatesOneAppAndAdoptsItNextTime(t *testing.T) {
 	r := newRig(t)
 	r.f.MemoryMB = 1024 // the temp-node setting must not leak into the kept node
-	k, created, err := r.f.Keep(context.Background(), testKey)
+	k, created, err := r.f.Keep(context.Background(), keptKey(t))
 	if err != nil || !created {
 		t.Fatalf("keep: %v created=%v", err, created)
 	}
@@ -75,7 +77,7 @@ func TestKeepCreatesOneAppAndAdoptsItNextTime(t *testing.T) {
 		t.Errorf("Kept() = %+v, want %+v", got, k)
 	}
 
-	k2, created2, err := r.f.Keep(context.Background(), testKey)
+	k2, created2, err := r.f.Keep(context.Background(), keptKey(t))
 	if err != nil || created2 || k2 != k {
 		t.Fatalf("second keep: %+v created=%v err=%v", k2, created2, err)
 	}
@@ -92,7 +94,7 @@ func TestKeepRegionAutoOrPinned(t *testing.T) {
 	}
 	r2 := newRig(t)
 	r2.f.KeptRegion = "Tokyo"
-	if _, _, err := r2.f.Keep(context.Background(), testKey); err == nil || r2.count("apps create") != 0 {
+	if _, _, err := r2.f.Keep(context.Background(), keptKey(t)); err == nil || r2.count("apps create") != 0 {
 		t.Errorf("a bad region code must be refused before any app is made: %v", err)
 	}
 }
@@ -105,14 +107,14 @@ func TestKeepAdoptsOwnedAndRefusesForeign(t *testing.T) {
 	if err := os.Remove(filepath.Join(r.f.dir(), "kept-app")); err != nil {
 		t.Fatal(err)
 	}
-	k2, created, err := r.f.Keep(context.Background(), testKey)
+	k2, created, err := r.f.Keep(context.Background(), keptKey(t))
 	if err != nil || created || k2.App != k.App || r.count("apps create") != 1 {
 		t.Fatalf("lost pointer: %+v created=%v err=%v creates=%d", k2, created, err, r.count("apps create"))
 	}
 
 	r3 := newRig(t)
 	os.WriteFile(filepath.Join(r3.fake, "apps"), []byte("satmux-kept-sjc-aaaaaa\n"), 0o600)
-	if _, _, err := r3.f.Keep(context.Background(), testKey); err == nil || !strings.Contains(err.Error(), "did not make") {
+	if _, _, err := r3.f.Keep(context.Background(), keptKey(t)); err == nil || !strings.Contains(err.Error(), "did not make") {
 		t.Errorf("a foreign kept app must be refused: %v", err)
 	}
 	if r3.count("apps create") != 0 || r3.count("apps destroy") != 0 || len(r3.apps()) != 1 {
@@ -155,8 +157,8 @@ func TestOffDelayedDeleteReaperAndLeftoversSkipKeptNode(t *testing.T) {
 	due := time.Now().Add(-time.Hour).Unix()
 	r.f.writeFile("destroy-at", strings.Join([]string{itoa(due), k.App}, " "))
 	r.now = time.Now()
-	if pending, err := r.f.Reap(ctx); pending || err != nil {
-		t.Errorf("reap: pending=%v err=%v", pending, err)
+	if _, err := r.f.Reap(ctx); err != nil { // pending: the node's own expiry is still ahead
+		t.Errorf("reap: %v", err)
 	}
 	stillThere("Reap")
 	if _, err := os.Stat(filepath.Join(r.f.dir(), "destroy-at")); !os.IsNotExist(err) {
@@ -216,7 +218,7 @@ func TestUpReusesKeptNodeOnlyWhenKeyMatches(t *testing.T) {
 	r := newRig(t)
 	k := r.keep()
 	before := len(r.calls())
-	ep, err := r.f.Up(context.Background(), testKey)
+	ep, err := r.f.Up(context.Background(), keptKey(t))
 	if err != nil || ep.ID != k.App || ep.Host != k.Host || ep.Port != k.Port || ep.Created {
 		t.Fatalf("up with the kept node's key: %+v %v", ep, err)
 	}
@@ -227,7 +229,7 @@ func TestUpReusesKeptNodeOnlyWhenKeyMatches(t *testing.T) {
 	}
 
 	r.f.Temp = true
-	tmp, err := r.f.Up(context.Background(), testKey)
+	tmp, err := r.f.Up(context.Background(), keptKey(t))
 	if err != nil || !NameRE.MatchString(tmp.ID) || !tmp.Created {
 		t.Fatalf("up --temp: %+v %v", tmp, err)
 	}
@@ -235,7 +237,7 @@ func TestUpReusesKeptNodeOnlyWhenKeyMatches(t *testing.T) {
 
 	r2 := newRig(t)
 	k2 := r2.keep()
-	other, err := r2.f.Up(context.Background(), testKey+"-other")
+	other, err := r2.f.Up(context.Background(), keptKey(t)+"-other")
 	if err != nil || !NameRE.MatchString(other.ID) || other.ID == k2.App {
 		t.Fatalf("up with another key: %+v %v", other, err)
 	}
@@ -247,7 +249,7 @@ func TestUpReusesKeptNodeOnlyWhenKeyMatches(t *testing.T) {
 // Intent (captain): with no kept node nothing changes: up makes the temp node exactly as before.
 func TestUpWithNoKeptNodeStillMakesATempNode(t *testing.T) {
 	r := newRig(t)
-	ep, err := r.f.Up(context.Background(), testKey)
+	ep, err := r.f.Up(context.Background(), keptKey(t))
 	if err != nil || !NameRE.MatchString(ep.ID) || r.f.Kept() != nil {
 		t.Fatalf("%+v %v", ep, err)
 	}
@@ -258,7 +260,7 @@ func TestUpFallsBackToTempWhenKeptNodeIsGone(t *testing.T) {
 	r := newRig(t)
 	k := r.keep()
 	os.WriteFile(filepath.Join(r.fake, "apps"), nil, 0o600)
-	ep, err := r.f.Up(context.Background(), testKey)
+	ep, err := r.f.Up(context.Background(), keptKey(t))
 	if err != nil || !NameRE.MatchString(ep.ID) {
 		t.Fatalf("%+v %v", ep, err)
 	}
@@ -272,7 +274,7 @@ func TestUpFallsBackToTempWhenKeptNodeIsGone(t *testing.T) {
 func TestBundleIsWrittenWithMode0600(t *testing.T) {
 	old := syscall.Umask(0)
 	defer syscall.Umask(old)
-	b := Bundle{Version: 1, App: "satmux-kept-lhr-0a1b2c", ID: "i", Address: "203.0.113.7", Port: 8443, Token: "tok", Pin: "pin", Key: "key"}
+	b := Bundle{Version: 2, App: "satmux-kept-lhr-0a1b2c", ID: "i", Address: "203.0.113.7", Port: 8443, Token: "tok", Pin: "pin", Cert: "cert"}
 	path := filepath.Join(t.TempDir(), "bundle.json")
 	if err := WriteBundle(path, b, false); err != nil {
 		t.Fatal(err)
@@ -305,7 +307,7 @@ func TestBundleIsWrittenWithMode0600(t *testing.T) {
 // Intent (review): a forced export never truncates the old file in place. A handle opened on the old file
 // keeps seeing the old bytes, so the new credentials are never readable through it.
 func TestForcedBundleReplacesTheFileAtomically(t *testing.T) {
-	b := Bundle{Version: 1, App: "satmux-kept-lhr-0a1b2c", ID: "i", Address: "203.0.113.7", Port: 8443, Token: "tok", Pin: "pin", Key: "key"}
+	b := Bundle{Version: 2, App: "satmux-kept-lhr-0a1b2c", ID: "i", Address: "203.0.113.7", Port: 8443, Token: "tok", Pin: "pin", Cert: "cert"}
 	path := filepath.Join(t.TempDir(), "bundle.json")
 	os.WriteFile(path, []byte("old\n"), 0o644)
 	old, _ := os.Open(path)
@@ -358,12 +360,12 @@ func TestImportKeptLetsASecondMacReuseTheNode(t *testing.T) {
 	_, id := a.f.KeptID()
 	b := newRig(t)
 	sharedAccount(t, a, b)
-	bundle := Bundle{Version: 1, App: k.App, ID: id, Address: k.Host, Port: k.Port, Token: "t", Pin: "p", Key: testKey}
+	bundle := bundleFor(t, k, id, k.Host)
 	if err := b.f.ImportKept(context.Background(), bundle, noInstall); err != nil {
 		t.Fatal(err)
 	}
 	before := len(b.calls())
-	ep, err := b.f.Up(context.Background(), testKey)
+	ep, err := b.f.Up(context.Background(), keptKey(t))
 	if err != nil || ep.ID != k.App || ep.Created {
 		t.Fatalf("second Mac up: %+v %v", ep, err)
 	}
@@ -386,7 +388,7 @@ func TestImportKeptRefusesAReplacementApp(t *testing.T) {
 	a := newRig(t)
 	k := a.keep()
 	_, id := a.f.KeptID()
-	bundle := Bundle{Version: 1, App: k.App, ID: id, Address: k.Host, Port: k.Port, Token: "t", Pin: "p", Key: testKey}
+	bundle := bundleFor(t, k, id, k.Host)
 	t.Setenv("FAKE_ID_SUFFIX", "-replaced")
 	b := newRig(t)
 	sharedAccount(t, a, b)
@@ -418,7 +420,7 @@ func TestImportKeptRestoresTheKeyWhenRecordingFails(t *testing.T) {
 	a := newRig(t)
 	k := a.keep()
 	_, id := a.f.KeptID()
-	bundle := Bundle{Version: 1, App: k.App, ID: id, Address: k.Host, Port: k.Port, Token: "t", Pin: "p", Key: testKey}
+	bundle := bundleFor(t, k, id, k.Host)
 	b := newRig(t)
 	sharedAccount(t, a, b)
 	lockedPointer(t, b, k.App)
@@ -457,7 +459,7 @@ func TestImportKeptStopsOnAnUnreadableRecord(t *testing.T) {
 	a := newRig(t)
 	k := a.keep()
 	_, id := a.f.KeptID()
-	bundle := Bundle{Version: 1, App: k.App, ID: id, Address: k.Host, Port: k.Port, Token: "t", Pin: "p", Key: testKey}
+	bundle := bundleFor(t, k, id, k.Host)
 	b := newRig(t)
 	sharedAccount(t, a, b)
 	os.MkdirAll(b.f.dir(), 0o700)
@@ -474,7 +476,7 @@ func TestImportKeptRecordsTheAddressFlyShows(t *testing.T) {
 	a := newRig(t)
 	k := a.keep()
 	_, id := a.f.KeptID()
-	bundle := Bundle{Version: 1, App: k.App, ID: id, Address: "198.51.100.9", Port: k.Port, Token: "t", Pin: "p", Key: testKey}
+	bundle := bundleFor(t, k, id, "198.51.100.9")
 	b := newRig(t)
 	sharedAccount(t, a, b)
 	if err := b.f.ImportKept(context.Background(), bundle, noInstall); err != nil {
@@ -494,12 +496,12 @@ func TestKeptNodeAlwaysUsesPort8443(t *testing.T) {
 	if k.Port != 8443 || !strings.Contains(string(toml), "internal_port = 8443") {
 		t.Errorf("kept %+v\n%s", k, toml)
 	}
-	ep, err := r.f.Up(context.Background(), testKey)
+	ep, err := r.f.Up(context.Background(), keptKey(t))
 	if err != nil || ep.Port != 8443 || ep.ID != k.App {
 		t.Errorf("reuse: %+v %v", ep, err)
 	}
 	r.f.Temp = true
-	tmp, err := r.f.Up(context.Background(), testKey)
+	tmp, err := r.f.Up(context.Background(), keptKey(t))
 	if err != nil || tmp.Port != 9000 {
 		t.Errorf("temp node must keep the configured port: %+v %v", tmp, err)
 	}
@@ -513,7 +515,7 @@ func TestUpReuseNeverAllocatesOrDeploys(t *testing.T) {
 		k := r.keep()
 		os.Remove(filepath.Join(r.fake, remove+k.App))
 		before := len(r.calls())
-		_, err := r.f.Up(context.Background(), testKey)
+		_, err := r.f.Up(context.Background(), keptKey(t))
 		if err == nil || !strings.Contains(err.Error(), "node keep") {
 			t.Errorf("%s gone: %v", name, err)
 		}
@@ -530,11 +532,11 @@ func TestUpReuseNeverAllocatesOrDeploys(t *testing.T) {
 func TestKeptProposalDoesNotHoldTempNodes(t *testing.T) {
 	r := newRig(t)
 	r.f.writeFile(keptProposal, "satmux-kept-lhr-aaaaaa "+itoa(r.now.Unix()))
-	if _, _, err := r.f.Keep(context.Background(), testKey); err == nil || r.count("apps create") != 0 {
+	if _, _, err := r.f.Keep(context.Background(), keptKey(t)); err == nil || r.count("apps create") != 0 {
 		t.Fatalf("keep must wait on its own proposal: %v", err)
 	}
 	r.f.Temp = true
-	ep, err := r.f.Up(context.Background(), testKey)
+	ep, err := r.f.Up(context.Background(), keptKey(t))
 	if err != nil || !NameRE.MatchString(ep.ID) {
 		t.Fatalf("a kept proposal blocked up --temp: %+v %v", ep, err)
 	}
@@ -547,7 +549,7 @@ func TestKeptProposalDoesNotHoldTempNodes(t *testing.T) {
 func TestInterruptedKeptCreateWritesTheKeptProposal(t *testing.T) {
 	r := newRig(t)
 	t.Setenv("FAKE_CREATE_AMBIG", "1")
-	if _, _, err := r.f.Keep(context.Background(), testKey); err == nil {
+	if _, _, err := r.f.Keep(context.Background(), keptKey(t)); err == nil {
 		t.Fatal("expected the ambiguous create to fail")
 	}
 	if r.f.readFile(keptProposal) == "" || r.f.readFile("create-proposal") != "" {
@@ -596,7 +598,7 @@ func TestFailedImportRestoresEveryOverwrittenRecord(t *testing.T) {
 	a := newRig(t)
 	k := a.keep()
 	_, id := a.f.KeptID()
-	bundle := Bundle{Version: 1, App: k.App, ID: id, Address: k.Host, Port: k.Port, Token: "t", Pin: "p", Key: testKey}
+	bundle := bundleFor(t, k, id, k.Host)
 	b := newRig(t)
 	sharedAccount(t, a, b)
 	lockedPointer(t, b, k.App)
@@ -622,7 +624,7 @@ func TestKeepSettlesAProposalForAnAppItVerifiedAsItsOwn(t *testing.T) {
 	os.Remove(filepath.Join(r.f.dir(), "owned-apps")) // the create failed between recording the id and ownership
 	r.f.writeFile(keptProposal, k.App+" "+itoa(r.now.Unix()))
 	before := r.count("apps create")
-	got, _, err := r.f.Keep(context.Background(), testKey)
+	got, _, err := r.f.Keep(context.Background(), keptKey(t))
 	if err != nil || got.App != k.App || r.count("apps create") != before {
 		t.Fatalf("keep: %+v %v (creates %d -> %d)", got, err, before, r.count("apps create"))
 	}
@@ -673,7 +675,7 @@ func TestUpRefreshesTheCachedKeptAddress(t *testing.T) {
 	r := newRig(t)
 	k := r.keep()
 	r.f.writeFile("kept-endpoint", "198.51.100.7 8443")
-	ep, err := r.f.Up(context.Background(), testKey)
+	ep, err := r.f.Up(context.Background(), keptKey(t))
 	if err != nil || ep.Host != k.Host {
 		t.Fatalf("up: %+v %v", ep, err)
 	}
@@ -690,7 +692,7 @@ func TestRenewKeptFailsWhenTheNodeIsGone(t *testing.T) {
 	os.WriteFile(filepath.Join(r.fake, "apps"), nil, 0o600)
 	r.f.RenewKept = k.App
 	before := r.count("apps create")
-	if _, err := r.f.Up(context.Background(), testKey); err == nil || r.count("apps create") != before {
+	if _, err := r.f.Up(context.Background(), keptKey(t)); err == nil || r.count("apps create") != before {
 		t.Errorf("renewal moved on: err=%v", err)
 	}
 }
@@ -707,7 +709,160 @@ func TestUpFailsWhenTheNewKeptAddressCannotBeRecorded(t *testing.T) {
 	if os.WriteFile(p, nil, 0o600) == nil {
 		t.Skip("the file mode does not stop writes here")
 	}
-	if _, err := r.f.Up(context.Background(), testKey); err == nil {
+	if _, err := r.f.Up(context.Background(), keptKey(t)); err == nil {
 		t.Error("up succeeded without recording the address it used")
+	}
+}
+
+// bundleFor is the client bundle of the node k, as export writes it for the key the rig's computers share.
+func bundleFor(t *testing.T, k KeptInfo, id, address string) Bundle {
+	kk, _ := keys.Decode(keptKey(t))
+	pin, _ := kk.Pin()
+	return Bundle{Version: 2, App: k.App, ID: id, Address: address, Port: k.Port, Token: kk.Token, Pin: pin, Cert: kk.Cert}
+}
+
+var (
+	realKeyOnce sync.Once
+	realKey     string
+)
+
+// keptKey is a real relay key (certificate, private key and token), since a kept node's record and a client
+// bundle are about the key's identity.
+func keptKey(t *testing.T) string {
+	t.Helper()
+	realKeyOnce.Do(func() {
+		k, err := keys.Generate()
+		if err != nil {
+			t.Fatal(err)
+		}
+		realKey = k.Encode()
+	})
+	return realKey
+}
+
+// Intent (captain): the kept node does not run for ever: it gets an expiry when made, and extending it moves the
+// expiry to a fresh period from now.
+func TestKeepSetsAnExpiryAndExtendMovesIt(t *testing.T) {
+	r := newRig(t)
+	k := r.keep()
+	if want := r.now.Add(DefaultKeptTTL); !k.Expires.Equal(time.Unix(want.Unix(), 0)) || !k.Maker {
+		t.Errorf("expires %v maker %v, want %v", k.Expires, k.Maker, want)
+	}
+	r.now = r.now.Add(48 * time.Hour)
+	at, err := r.f.ExtendKept(24 * time.Hour)
+	if want := time.Unix(r.now.Add(24*time.Hour).Unix(), 0); err != nil || !at.Equal(want) || !r.f.Kept().Expires.Equal(want) {
+		t.Errorf("extend: %v %v, want %v", at, err, want)
+	}
+	if got := r.f.Kept().Expires; got.Before(r.now) {
+		t.Errorf("expiry %v is already past", got)
+	}
+}
+
+// Intent (captain): at its expiry the computer that made the kept node deletes it; before then, and on any
+// other computer, nothing is deleted.
+func TestReapDeletesTheKeptNodeOnlyAtItsExpiryOnTheMaker(t *testing.T) {
+	r := newRig(t)
+	k := r.keep()
+	ctx := context.Background()
+	if pending, err := r.f.Reap(ctx); !pending || err != nil || r.count("apps destroy") != 0 {
+		t.Fatalf("before expiry: pending=%v err=%v destroys=%d", pending, err, r.count("apps destroy"))
+	}
+	r.now = r.now.Add(DefaultKeptTTL + time.Minute)
+	other := newRig(t)
+	sharedAccount(t, r, other)
+	b := bundleFor(t, k, "id-"+k.App, k.Host)
+	b.Expires = r.f.Kept().Expires.Unix()
+	if err := other.f.ImportKept(ctx, b, noInstall); err != nil {
+		t.Fatal(err)
+	}
+	other.now = r.now
+	if pending, err := other.f.Reap(ctx); pending || err != nil || other.count("apps destroy") != 0 {
+		t.Errorf("an importer deleted the node: pending=%v err=%v", pending, err)
+	}
+	if pending, err := r.f.Reap(ctx); pending || err != nil || r.count("apps destroy") != 1 || r.f.Kept() != nil {
+		t.Errorf("the maker at expiry: pending=%v err=%v destroys=%d kept=%v", pending, err, r.count("apps destroy"), r.f.Kept())
+	}
+}
+
+// Intent (captain): an expired kept node is not used, so up does not quietly run through a node that is due to be
+// deleted, and extending it makes it usable again.
+func TestUpRefusesAnExpiredKeptNodeUntilExtended(t *testing.T) {
+	r := newRig(t)
+	k := r.keep()
+	r.now = r.now.Add(DefaultKeptTTL + time.Hour)
+	before := len(r.calls())
+	if _, err := r.f.Up(context.Background(), keptKey(t)); err == nil || !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("up through an expired node: %v", err)
+	}
+	for _, c := range r.calls()[before:] {
+		if strings.HasPrefix(c, "apps create") || strings.HasPrefix(c, "deploy") {
+			t.Errorf("expired reuse ran %q", c)
+		}
+	}
+	if _, err := r.f.ExtendKept(time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if ep, err := r.f.Up(context.Background(), keptKey(t)); err != nil || ep.ID != k.App {
+		t.Errorf("after extending: %+v %v", ep, err)
+	}
+}
+
+// Intent (captain): a list that does not show the kept app does not authorise forgetting it. Keep and drop keep the
+// record, and make no second app, unless the same login that made the node sees no such app or the person says
+// to forget it.
+func TestAMissingKeptAppIsRetainedUnlessTheMakersLoginSeesItGone(t *testing.T) {
+	for name, damage := range map[string]func(r *rig){
+		"another login sees no app": func(r *rig) {
+			os.WriteFile(filepath.Join(r.fake, "apps"), nil, 0o600)
+			t.Setenv("FAKE_ACCOUNT", "someone-else@example.com")
+		},
+		"a different app has the name": func(r *rig) { t.Setenv("FAKE_ID_SUFFIX", "-replaced") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			k := r.keep()
+			damage(r)
+			creates := r.count("apps create")
+			if _, _, err := r.f.Keep(context.Background(), keptKey(t)); err == nil || r.count("apps create") != creates || r.f.Kept() == nil {
+				t.Errorf("keep: err=%v kept=%v creates %d -> %d", err, r.f.Kept(), creates, r.count("apps create"))
+			}
+			if _, err := r.drop(); err == nil || r.f.Kept() == nil || r.count("apps destroy") != 0 {
+				t.Errorf("drop: err=%v kept=%v destroys=%d", err, r.f.Kept(), r.count("apps destroy"))
+			}
+			app, id := r.f.KeptID()
+			if err := r.f.ForgetKept(app, id); err != nil || r.f.Kept() != nil || r.count("apps destroy") != 0 {
+				t.Errorf("forget: %v kept=%v destroys=%d (node %s)", err, r.f.Kept(), r.count("apps destroy"), k.App)
+			}
+		})
+	}
+}
+
+// Intent (captain): the router and a second computer get only what a client checks. The bundle on disk has the
+// certificate, token and pin and never the private key; a computer that imports it can use the node but cannot
+// set it up.
+func TestBundleHasNoPrivateKeyAndAClientOnlyKeyCannotSetUpTheNode(t *testing.T) {
+	a := newRig(t)
+	k := a.keep()
+	path := filepath.Join(t.TempDir(), "b.json")
+	if err := WriteBundle(path, bundleFor(t, k, "id-"+k.App, k.Host), false); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(path)
+	full, _ := keys.Decode(keptKey(t))
+	if strings.Contains(string(raw), "PRIVATE KEY") || strings.Contains(string(raw), strings.TrimSpace(full.Key)) {
+		t.Errorf("the bundle holds the private key:\n%s", raw)
+	}
+	b2 := newRig(t)
+	sharedAccount(t, a, b2)
+	clientKey := full.ClientOnly().Encode()
+	if err := b2.f.ImportKept(context.Background(), bundleFor(t, k, "id-"+k.App, k.Host), noInstall); err != nil {
+		t.Fatal(err)
+	}
+	if ep, err := b2.f.Up(context.Background(), clientKey); err != nil || ep.ID != k.App {
+		t.Fatalf("a client-only computer could not use the node: %+v %v", ep, err)
+	}
+	creates, deploys := b2.count("apps create"), b2.count("deploy")
+	if _, _, err := b2.f.Keep(context.Background(), clientKey); err == nil || b2.count("deploy") != deploys || b2.count("apps create") != creates {
+		t.Errorf("a client-only key set up the node: %v", err)
 	}
 }

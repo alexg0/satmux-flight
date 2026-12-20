@@ -40,13 +40,14 @@ type Key struct {
 var Keys = []Key{
 	{"backend", String, "fly", "fly | ssh | manual | the name of a satmux-flight-backend-<name> plugin"},
 	{"duration", String, "5h", "auto-off after this long, e.g. 90m, 5h, 2h30m"},
-	{"delete_after", String, "30m", "delete a throwaway node this long after `off`; 0 deletes at once; a kept node is never deleted"},
+	{"delete_after", String, "30m", "delete a throwaway node this long after `off`; 0 deletes at once; a kept node is deleted only at its own expiry (fly.kept_for)"},
 	{"port", Int, "8443", "port the relay listens on"},
 	{"carriers", Int, "4", "parallel connections to the relay"},
 	{"http_port", Int, "8118", "local HTTP proxy port"},
 	{"socks_port", Int, "1080", "local SOCKS5 port"},
 	{"fly.region", String, "auto", "auto, or one of iad sjc lhr fra sin nrt; auto picks the one nearest the internet exit"},
 	{"fly.kept_region", String, "auto", "region of the kept node `node keep` makes: auto, or a code such as lhr; used only when it is created"},
+	{"fly.kept_for", String, "168h", "how long a new kept node lives before it is deleted unless extended with `node extend`, e.g. 72h or 168h; at most 720h"},
 	{"fly.org", String, "personal", "Fly organization that owns the node"},
 	{"fly.image", String, "", "relay image; empty uses the release image for this version, \"build\" builds one from SATMUX_FLIGHT_LINUX_BINARY"},
 	{"fly.memory_mb", Int, "256", "machine memory in MB"},
@@ -183,7 +184,7 @@ func validate(k Key, s string) (string, error) {
 			return "", fmt.Errorf("%q must be true or false", s)
 		}
 	case String:
-		if k.Name == "duration" || k.Name == "delete_after" {
+		if k.Name == "duration" || k.Name == "delete_after" || k.Name == "fly.kept_for" {
 			if _, err := duration.Parse(s, k.Name == "delete_after"); err != nil {
 				return "", err
 			}

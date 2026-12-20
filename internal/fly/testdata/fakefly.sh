@@ -10,7 +10,7 @@ if [ -n "${FAKE_FAIL:-}" ] && [ "$1 $2" = "$FAKE_FAIL" ]; then echo "Error: simu
 case "$1 $2" in
   "auth whoami")
     case "${FAKE_WHOAMI:-ok}" in
-      ok) echo "me@example.com" ;;
+      ok) echo "${FAKE_ACCOUNT:-me@example.com}" ;;
       notoken) echo "Error: no access token available. Please login with 'flyctl auth login'" >&2; exit 1 ;;
       rejected) echo "Error: You must be authenticated to view this." >&2; exit 1 ;;
       proxy) echo 'Error: Post "https://api.fly.io/graphql": proxyconnect tcp: dial tcp 127.0.0.1:8118: connect: connection refused' >&2; exit 1 ;;
