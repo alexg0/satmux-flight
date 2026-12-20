@@ -1110,8 +1110,11 @@ func TestGhScratchIdentityIsCheckedByInodeNotContents(t *testing.T) {
 		os.MkdirAll(filepath.Join(f.Path, "inner"), 0o755)
 		ghInterrupt = func(stage string) {
 			if stage == "before-rename" {
-				os.Remove(f.Scratch)
-				os.WriteFile(f.Scratch, []byte("a: b\n"), 0o600) // identical bytes, another file
+				// Made while the original still exists: after os.Remove, Linux filesystems hand the freed inode number
+				// to the next new file, which would make "another file" indistinguishable by identity.
+				other := f.Scratch + ".other"
+				os.WriteFile(other, []byte("a: b\n"), 0o600) // identical bytes, another file
+				os.Rename(other, f.Scratch)
 			}
 		}
 		t.Cleanup(func() { ghInterrupt = func(string) {} })
@@ -1677,8 +1680,11 @@ func TestGhMadeDirsAreRemovedOnlyWhileTheyAreVerified(t *testing.T) {
 		t.Error("directories this attempt made were left behind")
 	}
 	f = make2()
+	// Built beside the original so it cannot reuse the original's inode number, as a remove-then-mkdir may on Linux.
+	other := filepath.Join(top, "gh.other")
+	os.Mkdir(other, 0o755)
 	os.Remove(leaf)
-	os.Mkdir(leaf, 0o755) // a different directory now sits at the recorded path
+	os.Rename(other, leaf) // a different directory now sits at the recorded path
 	removeNewDirs(f)
 	if _, err := os.Lstat(leaf); err != nil {
 		t.Errorf("a directory with another identity was removed: %v", err)

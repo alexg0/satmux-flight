@@ -1,0 +1,77 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [master, main]
+
+permissions:
+  contents: read
+
+# Everything runs on Linux: the tests drive stand-ins for networksetup, launchctl, fly, ssh and gh, so no Mac runner is needed.
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test -race ./...
+      - name: Cross-compile macOS builds
+        run: |
+          GOOS=darwin GOARCH=arm64 go build ./...
+          GOOS=darwin GOARCH=amd64 go build ./...
+
+  installer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: shellcheck
+        run: shellcheck -s sh install.sh scripts/stage-npm.sh scripts/test-install.sh
+      - name: install.sh against a local fake release
+        run: scripts/test-install.sh
+
+  npm-pack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build the four binaries into the package
+        run: VERSION="$(node -p "require('./package.json').version")" scripts/stage-npm.sh build
+      - name: Check the package file list
+        run: node scripts/check-npm-pack.js
+      - name: Run the packed package the way npx does
+        run: |
+          npm pack --pack-destination "$RUNNER_TEMP"
+          tgz="$(ls "$RUNNER_TEMP"/satmux-flight-*.tgz)"
+          want="$(node -p "require('./package.json').version")"
+          got="$(npx --yes --package "$tgz" -- satmux-flight --version)"
+          [ "$got" = "$want" ] || { echo "::error::npx printed '$got', want '$want'"; exit 1; }
+          # doctor exits 1 on a failed check; the runner has no flyctl, so 1 is expected and anything else is a launcher fault.
+          rc=0
+          npx --yes --package "$tgz" -- satmux-flight doctor --offline || rc=$?
+          [ "$rc" -le 1 ] || { echo "::error::doctor exited $rc"; exit 1; }
+
+  goreleaser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: goreleaser/goreleaser-action@v6
+        with:
+          version: "~> v2"
+          args: check

@@ -51,15 +51,27 @@ and by the day.
 
 You need a [Fly.io](https://fly.io) account with a payment method, and `flyctl` (`brew install flyctl`).
 
-| Channel | Command | Needs |
+Pick one:
+
+```
+brew install alexg0/tap/satmux-flight                                                       # Homebrew (also installs flyctl)
+npm i -g satmux-flight                                                                      # npm; or try it first: npx satmux-flight doctor
+curl -fsSL https://raw.githubusercontent.com/alexg0/satmux-flight/main/install.sh | sh     # no Node or Homebrew needed
+```
+
+| Channel | What you get | Needs |
 | --- | --- | --- |
-| Homebrew | `brew install alexg0/tap/satmux-flight` | Homebrew (installs `flyctl` too) |
-| npm | `npm i -g satmux-flight`, or try it with `npx satmux-flight doctor` | Node |
-| curl | `curl -fsSL https://raw.githubusercontent.com/alexg0/satmux-flight/main/install.sh \| sh` | nothing |
+| Homebrew | the release binary | Homebrew |
+| npm | a small Node launcher and the binaries for macOS and Linux (arm64, x64); it runs no install scripts | Node 18 or later |
+| curl | the release binary linked at `~/.local/bin/satmux-flight`; it checks the download's SHA-256 against the release's `checksums.txt`, never uses `sudo`, and tells you how to get `flyctl` if it is missing | `curl` or `wget` |
+
+`install.sh` reads `SATMUX_FLIGHT_VERSION` (a version such as `0.1.0`, default the latest release) and
+`SATMUX_FLIGHT_BIN_DIR` (default `~/.local/bin`). It puts the binary in `~/.local/share/satmux-flight/<version>/`. To
+remove it, delete that folder and the link.
 
 Install before you board. `npx` checks the npm registry every time it runs, and cabin Wi-Fi is the wrong place for that.
-Each channel is published as its own release step, so a channel works only once it has been published; the README does
-not promise one until then.
+A channel works only once its release step has run: Homebrew after the tap formula is merged, npm after the first
+publish.
 
 ### The `satmux` alias
 
@@ -289,10 +301,26 @@ Start with `satmux-flight doctor`. Common cases:
 make build     # bin/satmux-flight
 make test      # go test -race ./...
 make linux     # a Linux build, for the ssh backend or a Fly image
+scripts/test-install.sh                      # install.sh against a local fake release
+scripts/stage-npm.sh build && node scripts/check-npm-pack.js   # the npm package's file list
 ```
 
 The tests run against stand-ins for `fly`, `ssh`, `networksetup` and `gh`; none touches a real network setting or a real
-Fly account.
+Fly account. CI runs on Linux only.
+
+### Releasing
+
+1. Set `version` in `package.json` to the new version and merge it.
+2. Push a tag `vX.Y.Z` that matches it. The `release` workflow then runs GoReleaser, which builds macOS and Linux
+   binaries (arm64 and x64), creates the GitHub release with the archives and `checksums.txt`, and pushes the relay
+   image `ghcr.io/alexg0/satmux-flight:vX.Y.Z`.
+3. The same workflow builds `satmux-flight-X.Y.Z.tgz` from those binaries, attaches it and its SHA-256 to the release,
+   and runs `npm publish --provenance` through npm trusted publishing. Until trusted publishing is on it prints a notice
+   and skips the publish.
+
+One-time setup: make the `ghcr.io/alexg0/satmux-flight` package public (Fly pulls it without a login); publish the
+first npm release by hand with `npm publish satmux-flight-X.Y.Z.tgz`; then add this repository and `release.yml` as a
+trusted publisher for the package on npmjs.com and set the repository variable `NPM_TRUSTED_PUBLISHING` to `true`.
 
 ## Credits and license
 
