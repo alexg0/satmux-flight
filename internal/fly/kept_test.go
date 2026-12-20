@@ -866,3 +866,33 @@ func TestBundleHasNoPrivateKeyAndAClientOnlyKeyCannotSetUpTheNode(t *testing.T) 
 		t.Errorf("a client-only key set up the node: %v", err)
 	}
 }
+
+// Intent (captain): a record is kept until removal is verified. With no recorded login to compare, an empty
+// list proves nothing; forgetting names the app and Fly id the person was shown, and refuses any other.
+func TestRetainedRecordNeedsARecordedLoginAndForgetNamesWhatWasShown(t *testing.T) {
+	r := newRig(t)
+	k := r.keep()
+	os.Remove(filepath.Join(r.f.dir(), "kept-account"))
+	os.WriteFile(filepath.Join(r.fake, "apps"), nil, 0o600)
+	if _, err := r.drop(); err == nil || r.f.Kept() == nil {
+		t.Errorf("a record with no recorded login was dropped as gone: %v", err)
+	}
+	if err := r.f.ForgetKept(k.App, "some-other-id"); err == nil || r.f.Kept() == nil {
+		t.Errorf("forget accepted an id that was not shown: %v", err)
+	}
+	if err := r.f.ForgetKept("satmux-kept-sjc-aaaaaa", "id-"+k.App); err == nil || r.f.Kept() == nil {
+		t.Errorf("forget accepted an app that was not shown: %v", err)
+	}
+}
+
+// Intent (captain): a kept app whose owned-apps entry is missing was not made by this computer, so keep
+// refuses it rather than adopting it.
+func TestKeepDoesNotAdoptAKeptAppThisComputerDoesNotListAsOwned(t *testing.T) {
+	r := newRig(t)
+	k := r.keep()
+	os.Remove(filepath.Join(r.f.dir(), "kept-app"))
+	os.Remove(filepath.Join(r.f.dir(), "owned-apps"))
+	if _, created, err := r.f.Keep(context.Background(), keptKey(t)); err == nil || created {
+		t.Errorf("adopted %s without an owned record: created=%v err=%v", k.App, created, err)
+	}
+}
