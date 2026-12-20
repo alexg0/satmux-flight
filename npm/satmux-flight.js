@@ -28,7 +28,7 @@ function main() {
   } catch (err) {
     const why = err.code ? `the binary is missing or not executable at ${bin}` : err.message;
     console.error(`satmux-flight: ${why}`);
-    console.error("Reinstall the package, or use: curl -fsSL https://raw.githubusercontent.com/alexg0/satmux-flight/main/install.sh | sh");
+    console.error("Reinstall the package, or use: curl -fsSL https://raw.githubusercontent.com/alexg0/satmux-flight/master/install.sh | sh");
     process.exit(1);
   }
 
