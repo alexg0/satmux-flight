@@ -73,13 +73,6 @@ Install before you board. `npx` checks the npm registry every time it runs, and 
 A channel works only once its release step has run: Homebrew after the tap formula is merged, npm after the first
 publish.
 
-### The `satmux` alias
-
-satmux-flight is the only command name. A shorter `satmux` alias is **left out**: voska/satmux, whose code we use,
-installs a command named `satmux` (its README says `brew install voska/tap/satmux`), so an alias here would collide for
-anyone who has both. Nothing else conflicts today: there is no `satmux` formula in Homebrew, no `satmux` package on npm,
-and no `satmux` on a stock PATH. If you want it anyway: `alias satmux=satmux-flight`.
-
 ## Before you board
 
 ```
