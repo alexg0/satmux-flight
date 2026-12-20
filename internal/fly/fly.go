@@ -46,12 +46,15 @@ type Fly struct {
 	// KeptRegion is the region of a new kept node: "auto" or a code (fly.kept_region).
 	KeptRegion string
 	// Temp makes Up ignore a kept node and make a throwaway one (up --temp).
-	Temp     bool
-	Image    string // "" means the release image for Version; "build" builds one from LinuxBinary
-	Version  string
-	MemoryMB int
-	Port     int
-	StateDir string // the backend keeps its files under StateDir/fly
+	Temp bool
+	// RenewKept names the kept app a running client already uses. Up then renews exactly that app and fails
+	// rather than make or reach any other node.
+	RenewKept string
+	Image     string // "" means the release image for Version; "build" builds one from LinuxBinary
+	Version   string
+	MemoryMB  int
+	Port      int
+	StateDir  string // the backend keeps its files under StateDir/fly
 	// LinuxBinary is copied into the image when Image is "build".
 	LinuxBinary string
 	// Held reports that the caller holds the node for review, so a delayed delete must leave it alone.
@@ -316,22 +319,36 @@ func (f *Fly) reconcileFile(rows [][2]string, file string) (open string, appeare
 	return p, false
 }
 
-// ExpiredProposal names an unconfirmed create that Fly's list still does not show after settleWindow, or "".
+// ExpiredProposal names an unconfirmed create (of a temp node, or of the kept node) that Fly's list still does
+// not show after settleWindow, or "".
 func (f *Fly) ExpiredProposal(ctx context.Context) (string, error) {
-	p, at := f.stamped("create-proposal")
-	if p == "" || f.now().Sub(at) < settleWindow {
-		return "", nil
-	}
-	rows, err := f.appRows(ctx)
-	if err != nil {
-		return "", err
-	}
-	for _, r := range rows {
-		if r[0] == p {
-			return "", nil // it exists now: it is listed as a leftover, and deleting it settles the proposal
+	_, name, err := f.expired(ctx)
+	return name, err
+}
+
+func (f *Fly) expired(ctx context.Context) (file, name string, err error) {
+	var rows [][2]string
+	read := false
+	for _, file := range []string{"create-proposal", keptProposal} {
+		p, at := f.stamped(file)
+		if p == "" || f.now().Sub(at) < settleWindow {
+			continue
+		}
+		if !read {
+			if rows, err = f.appRows(ctx); err != nil {
+				return "", "", err
+			}
+			read = true
+		}
+		listed := false
+		for _, r := range rows {
+			listed = listed || r[0] == p
+		}
+		if !listed { // a listed one is a leftover: deleting it settles the proposal
+			return file, p, nil
 		}
 	}
-	return p, nil
+	return "", "", nil
 }
 
 // ForgetUnconfirmed drops the proposal ExpiredProposal named, once the person has confirmed it. No automatic
@@ -342,13 +359,14 @@ func (f *Fly) ForgetUnconfirmed(ctx context.Context, name string) error {
 		return err
 	}
 	defer unlock()
-	if cur, err := f.ExpiredProposal(ctx); err != nil || cur == "" || cur != name {
+	file, cur, err := f.expired(ctx)
+	if err != nil || cur == "" || cur != name {
 		if err == nil {
 			err = fmt.Errorf("the unconfirmed create of %s is no longer expired and unseen", name)
 		}
 		return err
 	}
-	if err := os.Remove(filepath.Join(f.dir(), "create-proposal")); err != nil {
+	if err := os.Remove(filepath.Join(f.dir(), file)); err != nil {
 		return fmt.Errorf("could not forget the unconfirmed create of %s: %w", name, err)
 	}
 	return nil
@@ -677,7 +695,14 @@ func (f *Fly) up(ctx context.Context, key string, created *bool) (backend.Endpoi
 		return backend.Endpoint{}, err // cannot see Fly: never guess "none" and create a duplicate
 	}
 	if !f.Temp {
-		if ep, ok, err := f.upKept(ctx, rows, key); ok || err != nil {
+		ep, ok, err := f.upKept(ctx, rows, key)
+		if f.RenewKept != "" && err == nil && (!ok || ep.ID != f.RenewKept) {
+			e := backend.Errf(backend.ExitBackend, "run `satmux-flight off`, then `satmux-flight up`",
+				"the running client uses the kept node %s, which can no longer be reused (it is gone, replaced or keyed differently); nothing was changed", f.RenewKept)
+			e.Untouched = true
+			return backend.Endpoint{}, e
+		}
+		if ok || err != nil {
 			return ep, err
 		}
 	}
@@ -814,6 +839,12 @@ func (f *Fly) destroyApp(ctx context.Context, app, shownID string, explicit bool
 }
 
 func (f *Fly) Status(ctx context.Context) (string, error) {
+	return f.StatusFrom(ctx, f.appRows)
+}
+
+// StatusFrom is Status reading the app list through rowsOf, so a caller that already has the list does not read
+// it again. rowsOf is called only when the status needs it.
+func (f *Fly) StatusFrom(ctx context.Context, rowsOf func(context.Context) ([][2]string, error)) (string, error) {
 	app := f.Current()
 	var sb strings.Builder
 	if app == "" {
@@ -821,7 +852,7 @@ func (f *Fly) Status(ctx context.Context) (string, error) {
 		// With no current-app pointer, a listed app from the ownership journal whose id cannot be compared
 		// still blocks a new one (see Up): say so rather than "none".
 		if f.readFile("owned-apps") != "" {
-			rows, err := f.appRows(ctx)
+			rows, err := rowsOf(ctx)
 			if err != nil {
 				return "", err
 			}
@@ -832,7 +863,7 @@ func (f *Fly) Status(ctx context.Context) (string, error) {
 			}
 		}
 	} else {
-		rows, err := f.appRows(ctx)
+		rows, err := rowsOf(ctx)
 		if err != nil {
 			return "", err
 		}
@@ -986,7 +1017,16 @@ func (f *Fly) Overview(ctx context.Context) ([]Node, KeptState, error) {
 	if err != nil {
 		return nil, KeptState{}, err
 	}
-	return f.nodesFrom(rows), f.keptStateFrom(rows), nil
+	n, k := f.OverviewFrom(rows)
+	return n, k, nil
+}
+
+// Apps reads Fly's app list as {name, id} rows.
+func (f *Fly) Apps(ctx context.Context) ([][2]string, error) { return f.appRows(ctx) }
+
+// OverviewFrom is Overview for a list already read.
+func (f *Fly) OverviewFrom(rows [][2]string) ([]Node, KeptState) {
+	return f.nodesFrom(rows), f.keptStateFrom(rows)
 }
 
 func (f *Fly) nodesFrom(rows [][2]string) []Node {

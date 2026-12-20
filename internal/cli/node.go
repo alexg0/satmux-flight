@@ -67,6 +67,11 @@ func (n *NodeKeepCmd) Run(a *App) error {
 	if err := a.ensureLogin(ctx, cfg, f); err != nil {
 		return err
 	}
+	unlock, err := lockState(cfg)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	key, made, err := keys.LoadOrCreate(cfg.Paths.Key)
 	if err != nil {
 		return fmt.Errorf("key file %s: %w", cfg.Paths.Key, err)
@@ -143,10 +148,17 @@ func (n *NodeExportCmd) Run(a *App) error {
 	if err != nil {
 		return err
 	}
-	k := f.Kept()
-	if k == nil || k.Host == "" {
-		return usageErr("no kept node is recorded on this computer; run `satmux-flight node keep` first")
+	unlock, err := lockState(cfg)
+	if err != nil {
+		return err
 	}
+	defer unlock()
+	// Name, address and Fly id are read together, so the bundle never mixes two nodes' records.
+	snap, id, err := f.KeptSnapshot()
+	if err != nil {
+		return usageErr("%v", err)
+	}
+	k := &snap
 	key, _, err := keys.LoadOrCreate(cfg.Paths.Key)
 	if err != nil {
 		return fmt.Errorf("key file %s: %w", cfg.Paths.Key, err)
@@ -162,7 +174,6 @@ func (n *NodeExportCmd) Run(a *App) error {
 	if path == "" {
 		path = "satmux-kept.json"
 	}
-	_, id := f.KeptID()
 	b := fly.Bundle{Version: 1, App: k.App, ID: id, Address: k.Host, Port: k.Port, Token: key.Token, Pin: pin, Key: key.Encode()}
 	if err := fly.WriteBundle(path, b, n.Force); err != nil {
 		if errors.Is(err, os.ErrExist) {
@@ -202,6 +213,11 @@ func (n *NodeImportCmd) Run(a *App) error {
 	if err := a.ensureLogin(ctx, cfg, f); err != nil {
 		return err
 	}
+	unlock, err := lockState(cfg)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	// install runs under the kept node's lock once Fly has confirmed the app and its id. A key file that cannot
 	// be read is never taken for an absent one.
 	install := func() (func() error, error) {

@@ -531,3 +531,113 @@ func TestDropKeptRefusesAnUnconfirmedTarget(t *testing.T) {
 		t.Errorf("an unconfirmed target was deleted; apps=%v", r.apps())
 	}
 }
+
+// Intent (review): a failed import puts back every record it overwrote, so a Mac that already had a kept node
+// keeps that one rather than ending up with a half-written mix.
+func TestFailedImportRestoresEveryOverwrittenRecord(t *testing.T) {
+	a := newRig(t)
+	k := a.keep()
+	_, id := a.f.KeptID()
+	bundle := Bundle{Version: 1, App: k.App, ID: id, Address: k.Host, Port: k.Port, Token: "t", Pin: "p", Key: testKey}
+	b := newRig(t)
+	sharedAccount(t, a, b)
+	os.MkdirAll(b.f.dir(), 0o700)
+	const old = "satmux-kept-sjc-aaaaaa"
+	b.f.writeFile("kept-app", old)
+	b.f.writeFile("kept-endpoint", "198.51.100.7 8443")
+	b.f.writeFile("id-"+old, "id-"+old)
+	os.Mkdir(filepath.Join(b.f.dir(), "owned-apps"), 0o700) // recording the app as ours fails last
+	if err := b.f.ImportKept(context.Background(), bundle, noInstall); err == nil {
+		t.Fatal("the import was expected to fail")
+	}
+	if got := b.f.readFile("kept-app"); got != old {
+		t.Errorf("kept-app = %q, want %q", got, old)
+	}
+	if got := b.f.readFile("kept-endpoint"); got != "198.51.100.7 8443" {
+		t.Errorf("kept-endpoint = %q", got)
+	}
+	if b.f.readFile("id-"+k.App) != "" {
+		t.Error("the new node's id stayed recorded")
+	}
+}
+
+// Intent (review): a kept create whose app Fly now shows with the id this tool recorded is settled by the
+// next keep: no second create, and the proposal that held it is gone.
+func TestKeepSettlesAProposalForAnAppItVerifiedAsItsOwn(t *testing.T) {
+	r := newRig(t)
+	k := r.keep()
+	os.Remove(filepath.Join(r.f.dir(), "kept-app"))
+	r.f.writeFile(keptProposal, k.App+" "+itoa(r.now.Unix()))
+	before := r.count("apps create")
+	got, _, err := r.f.Keep(context.Background(), testKey)
+	if err != nil || got.App != k.App || r.count("apps create") != before {
+		t.Fatalf("keep: %+v %v (creates %d -> %d)", got, err, before, r.count("apps create"))
+	}
+	if r.f.readFile(keptProposal) != "" || r.f.readFile("kept-app") != k.App {
+		t.Errorf("proposal=%q kept-app=%q", r.f.readFile(keptProposal), r.f.readFile("kept-app"))
+	}
+}
+
+// Intent (review): an unconfirmed kept create is forgotten only through the person's confirmation, after the
+// settle window, like a throwaway one.
+func TestForgetUnconfirmedClearsAKeptProposalOnlyWhenExpired(t *testing.T) {
+	r := newRig(t)
+	const ghost = "satmux-kept-lhr-aaaaaa"
+	r.f.writeFile(keptProposal, ghost+" "+itoa(r.now.Unix()))
+	if name, err := r.f.ExpiredProposal(context.Background()); err != nil || name != "" {
+		t.Fatalf("a fresh proposal is expired: %q %v", name, err)
+	}
+	r.now = r.now.Add(settleWindow + time.Minute)
+	name, err := r.f.ExpiredProposal(context.Background())
+	if err != nil || name != ghost {
+		t.Fatalf("expired = %q %v", name, err)
+	}
+	if err := r.f.ForgetUnconfirmed(context.Background(), name); err != nil || r.f.readFile(keptProposal) != "" {
+		t.Errorf("forget: %v, proposal=%q", err, r.f.readFile(keptProposal))
+	}
+}
+
+// Intent (review): the export reads name, address and id together and refuses a record missing either.
+func TestKeptSnapshotRefusesAnIncompleteRecord(t *testing.T) {
+	r := newRig(t)
+	if _, _, err := r.f.KeptSnapshot(); err == nil {
+		t.Error("a snapshot of no kept node")
+	}
+	k := r.keep()
+	got, id, err := r.f.KeptSnapshot()
+	if err != nil || got.App != k.App || got.Host != k.Host || id != "id-"+k.App {
+		t.Fatalf("snapshot %+v %q %v", got, id, err)
+	}
+	os.Remove(filepath.Join(r.f.dir(), "id-"+k.App))
+	if _, _, err := r.f.KeptSnapshot(); err == nil {
+		t.Error("a snapshot without a Fly id")
+	}
+}
+
+// Intent (review): when Fly shows a different address than the cached one, up uses Fly's and updates the cache
+// that export reads.
+func TestUpRefreshesTheCachedKeptAddress(t *testing.T) {
+	r := newRig(t)
+	k := r.keep()
+	r.f.writeFile("kept-endpoint", "198.51.100.7 8443")
+	ep, err := r.f.Up(context.Background(), testKey)
+	if err != nil || ep.Host != k.Host {
+		t.Fatalf("up: %+v %v", ep, err)
+	}
+	if got := r.f.Kept(); got == nil || got.Host != k.Host {
+		t.Errorf("cached address %+v, want %s", got, k.Host)
+	}
+}
+
+// Intent (review): a renewal pinned to one kept node fails, changing nothing, when that node is gone, rather
+// than moving to a throwaway node.
+func TestRenewKeptFailsWhenTheNodeIsGone(t *testing.T) {
+	r := newRig(t)
+	k := r.keep()
+	os.WriteFile(filepath.Join(r.fake, "apps"), nil, 0o600)
+	r.f.RenewKept = k.App
+	before := r.count("apps create")
+	if _, err := r.f.Up(context.Background(), testKey); err == nil || r.count("apps create") != before {
+		t.Errorf("renewal moved on: err=%v", err)
+	}
+}

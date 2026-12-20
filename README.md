@@ -137,11 +137,11 @@ up with a different relay key is left untouched; `up` says so and tells you to r
 Before the Mac is routed, `up` checks that the client it started holds the proxy ports (using `lsof`); where `lsof` is
 missing it still starts the client for `--env` and `--no-route`, but refuses to route the Mac. Without `lsof`, `status` (main line `UNVERIFIED`) and `doctor` show that an answer on the client port could not be confirmed as this tool's client (neither down nor ready), `bench` and `doctor --fetch` fetch nothing through it, and the background supervisor neither counts it as a restart nor turns the session off because of it. A Fly app or address
 request whose result is not yet visible stays pending: later `up` runs wait instead of making a second one, and
-only `nodes --delete` forgets an unconfirmed create of a throwaway node, after ten minutes (an interrupted `node keep` is tracked separately and never holds throwaway nodes) and on its own yes/no question (`--yes` answers it); an app that later appears under a proposed name is never adopted, only offered for deletion. Fly apps are deleted only while they still have the
+only `nodes --delete` forgets an unconfirmed create, of a throwaway node or of the kept node, after ten minutes and on its own yes/no question (`--yes` answers it); an interrupted `node keep` is tracked separately and never holds throwaway nodes. A kept create that Fly later confirms is settled by the next `node keep`; an app that appears under a proposed name without this tool's recorded id is never adopted or deleted automatically. Fly apps are deleted only while they still have the
 id recorded when this tool created them.
 
 Join the Wi-Fi and pass its sign-in page first. Running `up` again in the air reuses the node and cancels a pending
-delete. `satmux-flight status` shows the client, the node, the proxies and the time left.
+delete of a throwaway node (the kept node has none). `satmux-flight status` shows the client, the node, the proxies and the time left.
 
 ```
 satmux-flight off          # restore settings, stop the client, delete a throwaway node in 30 minutes
@@ -167,7 +167,7 @@ When you have dealt with the node, `satmux-flight off --release` clears the hold
 | Command | What it does |
 | --- | --- |
 | `up [duration]` | Get a node, start the client, test, route the Mac. `--env` prints export lines instead of changing settings; `--no-route` starts the client only. |
-| `off [delay]` | Undo `up`. `--now` or a delay of `0` deletes the node at once. |
+| `off [delay]` | Undo `up`. `--now` or a delay of `0` deletes a throwaway node at once; a kept node stays. |
 | `status [--json]` | Client carriers, node state, proxies, auto-off time. |
 | `doctor` | Checks and fixes, as above. |
 | `config [show\|init\|set\|unset\|path\|edit\|key]` | See below. |
@@ -269,8 +269,8 @@ Every backend answers five verbs: `check`, `up` (prints `ENDPOINT <host> <port> 
 `destroy`. The relay key goes to `up` on stdin, never in arguments or logs.
 
 - **fly** (default): one `shared-cpu-1x` machine with 256 MB that stops when idle, one dedicated IPv4, an app named
-  `satmux-temp-<region>-<6 hex>`, or a kept node (see above). Never a second app while one exists. Only apps this tool
-  created are deleted automatically, and never the kept node. `fly.region = "auto"` picks the nearest of Fly's provisionable regions to your internet exit. Fly's own
+  `satmux-temp-<region>-<6 hex>`, or a kept node (see above). At most one throwaway node and one kept node exist at a
+  time. Only throwaway apps this tool created are deleted automatically, and never the kept node. `fly.region = "auto"` picks the nearest of Fly's provisionable regions to your internet exit. Fly's own
   error text is shown, with a hint when the account has no payment method.
 - **ssh**: a Linux server you already have. It copies the relay and key over ssh, starts the relay with `nohup`, checks the
   port, and `off` only stops it. It never deletes or reboots the host. If your laptop is not Linux, set `ssh.binary` to a

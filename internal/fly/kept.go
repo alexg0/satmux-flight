@@ -130,6 +130,10 @@ func (f *Fly) upKept(ctx context.Context, rows [][2]string, key string) (ep back
 	if !healthy(states) {
 		return missing("no runnable machine")
 	}
+	if ip != k.Host {
+		// Only the local copy of what Fly just showed: exports read this copy.
+		_ = f.writeKeptEndpoint(ip, keptPort)
+	}
 	return backend.Endpoint{Host: ip, Port: keptPort, ID: k.App}, true, nil
 }
 
@@ -145,6 +149,15 @@ func (f *Fly) Keep(ctx context.Context, key string) (k KeptInfo, created bool, e
 	rows, err := f.appRows(ctx)
 	if err != nil {
 		return k, false, err // cannot see Fly: never guess "none" and create a duplicate
+	}
+	if p, _ := f.stamped(keptProposal); p != "" && f.owned(p) && f.sameApp(rows, p) {
+		// The create finished (its id is recorded as ours) and only the cleanup of the hold was interrupted.
+		if f.Kept() == nil {
+			if err := f.writeFile("kept-app", p); err != nil {
+				return k, false, err
+			}
+		}
+		_ = os.Remove(filepath.Join(f.dir(), keptProposal))
 	}
 	if open, appeared := f.reconcileFile(rows, keptProposal); open != "" {
 		return k, false, keptUnverified(open, appeared)
@@ -263,10 +276,10 @@ func (f *Fly) KeptID() (app, id string) {
 // keptUnverified is the error for an open kept proposal. Nothing here deletes an app this tool cannot prove it made.
 func keptUnverified(open string, appeared bool) error {
 	if appeared {
-		return backend.Errf(backend.ExitBackend, "if that app is yours, import its bundle with `satmux-flight node import`, or delete it with `fly apps destroy "+open+"`, and remove the file kept-create-proposal from the fly folder of the state directory",
+		return backend.Errf(backend.ExitBackend, "if that app is yours, share it with `satmux-flight node import <bundle>`; if you delete it yourself with `fly apps destroy "+open+"`, `satmux-flight nodes --delete` clears this hold after ten minutes",
 			"an app named %s exists, but this tool cannot prove it made it, so it is neither used nor deleted", open)
 	}
-	return backend.Errf(backend.ExitBackend, "wait a few minutes and run `satmux-flight node keep` again; if the app never appears, remove the file kept-create-proposal from the fly folder of the state directory after ten minutes",
+	return backend.Errf(backend.ExitBackend, "wait a few minutes and run `satmux-flight node keep` again; if the app never appears, `satmux-flight nodes --delete` asks before clearing this hold after ten minutes",
 		"an earlier create of %s was not confirmed; no second kept app is made until it is", open)
 }
 
@@ -311,13 +324,12 @@ func (f *Fly) ImportKept(ctx context.Context, b Bundle, install func() (restore 
 	if err != nil {
 		return err
 	}
+	undoRecords := f.snapshot("id-"+b.App, "owned-apps", "key-"+b.App, "kept-endpoint", "kept-app")
 	defer func() {
 		if err == nil {
 			return
 		}
-		if rec == nil {
-			f.forgetKept(b.App)
-		}
+		undoRecords()
 		if rerr := restore(); rerr != nil {
 			err = fmt.Errorf("%w; and the earlier relay key could not be put back: %v", err, rerr)
 		}
@@ -469,4 +481,48 @@ func ReadBundle(path string) (Bundle, error) {
 // KeyMatches reports whether key is the relay key the kept node was set up with.
 func (f *Fly) KeyMatches(app, key string) bool {
 	return f.readFile("key-"+app) == keyHash(key)
+}
+
+// snapshot remembers the named state files and returns a function that puts each back exactly as it was, or
+// removes it if it did not exist, so a failed multi-file update leaves the old record intact.
+func (f *Fly) snapshot(names ...string) func() {
+	type saved struct {
+		name string
+		data []byte
+		had  bool
+	}
+	var all []saved
+	for _, n := range names {
+		d, err := os.ReadFile(filepath.Join(f.dir(), n))
+		all = append(all, saved{n, d, err == nil})
+	}
+	return func() {
+		for _, sv := range all {
+			p := filepath.Join(f.dir(), sv.name)
+			if sv.had {
+				_ = os.WriteFile(p, sv.data, 0o600)
+			} else {
+				_ = os.Remove(p)
+			}
+		}
+	}
+}
+
+// KeptSnapshot reads the recorded kept node's name, address and Fly id together under the node lock, so no
+// writer is half way through. It refuses an incomplete record, which is not worth publishing.
+func (f *Fly) KeptSnapshot() (KeptInfo, string, error) {
+	unlock, err := f.lock()
+	if err != nil {
+		return KeptInfo{}, "", err
+	}
+	defer unlock()
+	k := f.Kept()
+	if k == nil {
+		return KeptInfo{}, "", errors.New("no kept node is recorded on this computer")
+	}
+	id := f.readFile("id-" + k.App)
+	if id == "" || k.Host == "" {
+		return *k, id, fmt.Errorf("the record of %s is incomplete (no address or Fly id); run `satmux-flight node keep` to repair it", k.App)
+	}
+	return *k, id, nil
 }

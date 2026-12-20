@@ -58,6 +58,13 @@ func (u *UpCmd) Run(a *App) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// The state lock comes first so a concurrent `node import` or `node keep` cannot swap the key between this
+	// read and the node it is checked against.
+	unlock, err := lockState(cfg)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	key, created, err := keys.LoadOrCreate(cfg.Paths.Key)
 	if err != nil {
 		return fmt.Errorf("key file %s: %w", cfg.Paths.Key, err)
@@ -68,11 +75,6 @@ func (u *UpCmd) Run(a *App) error {
 	if p, ok := be.(*backend.Plugin); ok {
 		p.Secret = key.Encode() // the key may be new, so the sanitizer built from the key file could be empty
 	}
-	unlock, err := lockState(cfg)
-	if err != nil {
-		return err
-	}
-	defer unlock()
 
 	routing := !u.Env && !u.NoRoute && runtime.GOOS == "darwin"
 	pins := pinsOf(cfg)
@@ -151,6 +153,9 @@ func (u *UpCmd) Run(a *App) error {
 		// After a hold, an overdue scheduled delete is not run: the app is reused or left for review.
 		f.KeepOverdue = old != nil && old.Keep
 		f.Temp = useTemp
+		if working && fly.KeptNameRE.MatchString(old.ID) {
+			f.RenewKept = old.ID // a renewal never moves a running client to another node
+		}
 	}
 	a.say(cfg, "getting a relay node (%s)...", be.Name())
 	ep, err := be.Up(ctx, key.Encode())

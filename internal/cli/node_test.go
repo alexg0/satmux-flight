@@ -5,10 +5,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/alexg0/satmux-flight/internal/doctor"
 	"github.com/alexg0/satmux-flight/internal/fly"
@@ -301,9 +303,9 @@ func TestSecondMacReusesTheNodeAfterCLIImport(t *testing.T) {
 	}
 }
 
-// Intent (captain): up --temp makes a throwaway node through the same backend selection, and a client that is
-// already running keeps its own kind of node; switching to the other kind is refused before any backend work.
-func TestUpModeSelection(t *testing.T) {
+// Intent (captain): up --temp makes a throwaway node, and a client that is already running against a kept node
+// refuses to switch to the other kind before any backend work.
+func TestUpTempMakesAThrowawayNodeAndKeptSessionRefusesIt(t *testing.T) {
 	_, app := keepNode(t)
 	cfg, _ := testApp().load(nil)
 	be, _ := testApp().buildBackend(cfg)
@@ -333,6 +335,128 @@ func TestUpModeSelection(t *testing.T) {
 		if (err != nil) != c.refused || (err == nil && got != c.want) {
 			t.Errorf("%s: upMode = %v, %v", name, got, err)
 		}
+	}
+}
+
+// runningKeptClient fakes a client that is running against the kept node, as `up` left it.
+func runningKeptClient(t *testing.T, home, app string) (endpointFile string) {
+	t.Helper()
+	cfg, _ := testApp().load(nil)
+	st := stateDir(home)
+	addr := strings.TrimSpace(strings.Join(strings.Fields(readTestFile(t, filepath.Join(st, "fly", "kept-endpoint"))), ":"))
+	if err := writeSession(st, &session{Pins: pinsOf(cfg), Addr: addr, ID: app}); err != nil {
+		t.Fatal(err)
+	}
+	c := exec.Command("bash", "-c", `exec -a "$0" sleep 60`, "satmux-flight _daemon --addr "+addr+" --http "+httpAddr(cfg))
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go c.Wait()
+	t.Cleanup(func() { c.Process.Kill() })
+	time.Sleep(300 * time.Millisecond)
+	if err := writePIDFile(filepath.Join(st, "client.pid"), c.Process.Pid); err != nil {
+		t.Fatal(err)
+	}
+	key, _, _ := keys.LoadOrCreate(cfg.Paths.Key)
+	ident := strings.Join([]string{addr, key.Fingerprint(), httpAddr(cfg), socksAddr(cfg), cfg.Get("carriers"), ""}, "|")
+	endpointFile = filepath.Join(st, "client.endpoint")
+	os.WriteFile(endpointFile, []byte(ident+"\n"), 0o600)
+	return endpointFile
+}
+
+func readTestFile(t *testing.T, p string) string {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// Intent (review): renewing a running kept client never makes or reaches another node. When the kept node it
+// uses is gone or replaced, `up` stops before any create or deploy and leaves the client's record as it was.
+func TestUpRenewalOfAKeptClientNeverMovesToAnotherNode(t *testing.T) {
+	for name, damage := range map[string]func(t *testing.T, app string){
+		"deleted on Fly": func(t *testing.T, app string) {
+			os.WriteFile(filepath.Join(os.Getenv("FAKE_DIR"), "apps"), nil, 0o600)
+		},
+		"replaced by another app of the same name": func(t *testing.T, app string) { t.Setenv("FAKE_ID_SUFFIX", "-replaced") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			home, app := keepNode(t)
+			endpoint := runningKeptClient(t, home, app)
+			before := readTestFile(t, endpoint)
+			os.Remove(filepath.Join(os.Getenv("FAKE_DIR"), "calls.log")) // only what `up` does counts
+			damage(t, app)
+			code, _, errOut := run("up", "--no-route")
+			if code == 0 {
+				t.Fatalf("up succeeded against a missing kept node:\n%s", errOut)
+			}
+			calls := readTestFile(t, filepath.Join(os.Getenv("FAKE_DIR"), "calls.log"))
+			if strings.Contains(calls, "apps create") || strings.Contains(calls, "deploy") {
+				t.Errorf("up made or deployed a node:\n%s", calls)
+			}
+			if got := readTestFile(t, endpoint); got != before {
+				t.Errorf("the running client's record changed: %q -> %q", before, got)
+			}
+			if s := readSession(stateDir(home)); s == nil || s.ID != app {
+				t.Errorf("the session record changed: %+v", s)
+			}
+		})
+	}
+}
+
+// Intent (review): ending a session that used the kept node leaves an unrelated throwaway node's scheduled
+// delete exactly as it was, and the kept node stays.
+func TestOffOfAKeptSessionLeavesTheThrowawayNodeAlone(t *testing.T) {
+	home, app := keepNode(t)
+	cfg, _ := testApp().load(nil)
+	st := stateDir(home)
+	if err := writeSession(st, &session{Pins: pinsOf(cfg), Addr: "203.0.113.5:8443", ID: app}); err != nil {
+		t.Fatal(err)
+	}
+	const temp = "satmux-temp-lax-abcdef"
+	fa, _ := os.OpenFile(filepath.Join(os.Getenv("FAKE_DIR"), "apps"), os.O_APPEND|os.O_WRONLY, 0o600)
+	fa.WriteString(temp + "\n")
+	fa.Close()
+	os.WriteFile(filepath.Join(st, "fly", "current-app"), []byte(temp), 0o600)
+	os.WriteFile(filepath.Join(st, "fly", "destroy-at"), []byte("4102444800 "+temp), 0o600)
+	code, _, errOut := run("off", "0")
+	if code != 0 || !strings.Contains(errOut, "kept node "+app+" stays") {
+		t.Fatalf("off: %d\n%s", code, errOut)
+	}
+	if apps := fakeApps(t); !strings.Contains(apps, temp) || !strings.Contains(apps, app) {
+		t.Errorf("off deleted a node:\n%s", apps)
+	}
+	if got := readTestFile(t, filepath.Join(st, "fly", "destroy-at")); got != "4102444800 "+temp {
+		t.Errorf("the throwaway node's scheduled delete changed: %q", got)
+	}
+}
+
+// Intent (captain): the --region flag beats fly.kept_region for a new kept node.
+func TestNodeKeepRegionFlagBeatsConfig(t *testing.T) {
+	setup(t)
+	fakeFly(t, "ok")
+	run("config", "set", "fly.kept_region", "nrt")
+	if code, _, errOut := run("node", "keep", "--region", "lhr"); code != 0 {
+		t.Fatal(errOut)
+	}
+	if !strings.Contains(fakeApps(t), "satmux-kept-lhr-") {
+		t.Errorf("apps: %s", fakeApps(t))
+	}
+}
+
+// Intent (review): export publishes the recorded node's own address and Fly id, and refuses a record without
+// them instead of writing a bundle that import would reject.
+func TestNodeExportRefusesAnIncompleteRecord(t *testing.T) {
+	home, _ := keepNode(t)
+	os.Remove(filepath.Join(stateDir(home), "fly", "kept-endpoint"))
+	bundle := filepath.Join(t.TempDir(), "b.json")
+	if code, _, errOut := run("node", "export", bundle); code == 0 || !strings.Contains(errOut, "incomplete") {
+		t.Errorf("export of an incomplete record: %d %s", code, errOut)
+	}
+	if _, err := os.Stat(bundle); err == nil {
+		t.Error("a bundle was written")
 	}
 }
 
@@ -407,4 +531,24 @@ func TestNodeImportKeepsTheOwnKeyWhenItFails(t *testing.T) {
 		t.Errorf("an unreadable key was treated as absent: %d %s", code, errOut)
 	}
 	os.Chmod(filepath.Join(cfgDir, "psk"), 0o600)
+}
+
+// Intent (review): one failing read does not hide the rest of the node report; the temporary-node status and
+// leftovers still show when the kept node's machine cannot be read.
+func TestDoctorShowsLeftoversAlongsideAKeptNodeWhoseMachineFails(t *testing.T) {
+	keepNode(t)
+	f, _ := os.OpenFile(filepath.Join(os.Getenv("FAKE_DIR"), "apps"), os.O_APPEND|os.O_WRONLY, 0o600)
+	f.WriteString("satmux-temp-lax-abcdef\n")
+	f.Close()
+	t.Setenv("FAKE_FAIL", "machine list")
+	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("Success")) }))
+	defer web.Close()
+	t.Setenv("SATMUX_FLIGHT_CAPTIVE_URL", web.URL)
+	t.Setenv("SATMUX_FLIGHT_IPINFO_URL", web.URL)
+	_, out, _ := run("doctor")
+	for _, want := range []string{"leftover nodes", "kept node"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("doctor lacks %q:\n%s", want, out)
+		}
+	}
 }

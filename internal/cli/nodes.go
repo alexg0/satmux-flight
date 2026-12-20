@@ -48,7 +48,11 @@ func (n *NodesCmd) Run(a *App) error {
 			// Lifting the hold that stops a second create is its own confirmation, never implied by deleting leftovers.
 			ok := n.Yes
 			if !ok {
-				fmt.Fprintf(a.Err, "Fly never showed %s, which an earlier `up` tried to create. Forget it, so `up` may create a new app? [y/N] ", name)
+				again := "`up`"
+				if fly.KeptNameRE.MatchString(name) {
+					again = "`node keep`"
+				}
+				fmt.Fprintf(a.Err, "Fly never showed %s, which an earlier create tried to make. Forget it, so %s may create a new app? [y/N] ", name, again)
 				ok = yes()
 			}
 			if ok {

@@ -295,12 +295,34 @@ func (a *App) checkNode(cfg *config.Config, be backend.Backend, berr, login erro
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
-	st, err := be.Status(ctx)
+	// A Fly list is read once and shared; the temporary node's status, the leftovers and the kept node each
+	// report on their own, so one failing read hides none of the others.
+	f, isFly := be.(*fly.Fly)
+	var rows [][2]string
+	var rowsErr error
+	read := false
+	rowsOf := func(ctx context.Context) ([][2]string, error) {
+		if !read {
+			rows, rowsErr = f.Apps(ctx)
+			read = true
+		}
+		return rows, rowsErr
+	}
+	var st string
+	var err error
+	if isFly {
+		st, err = f.StatusFrom(ctx, rowsOf)
+	} else {
+		st, err = be.Status(ctx)
+	}
 	if err != nil {
 		addRaw(doctor.Warn, "node", err.Error(), "")
-		return
+		if !isFly {
+			return
+		}
+	} else {
+		addRaw(doctor.OK, "node", strings.ReplaceAll(st, "\n", "; "), "")
 	}
-	addRaw(doctor.OK, "node", strings.ReplaceAll(st, "\n", "; "), "")
 	// Dialing the relay port wakes a stopped Fly machine, so it runs only when asked for (--fetch) and only
 	// for the session whose client is running against that very address; a failed attempt leaves an address
 	// behind that nothing uses.
@@ -314,20 +336,25 @@ func (a *App) checkNode(cfg *config.Config, be backend.Backend, berr, login erro
 			add(doctor.OK, "relay port", sess.Addr+" open", "")
 		}
 	}
-	if f, ok := be.(*fly.Fly); ok {
-		nodes, kept, err := f.Overview(ctx)
-		if err == nil {
-			left := 0
-			for _, n := range nodes {
-				if n.Leftover {
-					left++
-				}
+	if isFly {
+		r, rerr := rowsOf(ctx)
+		if rerr != nil {
+			if err == nil { // the status line did not show the failure
+				addRaw(doctor.Warn, "nodes", "could not list the satmux apps on Fly: "+rerr.Error(), "")
 			}
-			if left > 0 {
-				add(doctor.Warn, "leftover nodes", fmt.Sprintf("%d old satmux node(s) on Fly; a forgotten node costs up to about $4 a month", left), "satmux-flight nodes --delete")
-			}
-			a.checkKept(ctx, f, kept, add, addRaw)
+			return
 		}
+		nodes, kept := f.OverviewFrom(r)
+		left := 0
+		for _, n := range nodes {
+			if n.Leftover {
+				left++
+			}
+		}
+		if left > 0 {
+			add(doctor.Warn, "leftover nodes", fmt.Sprintf("%d old satmux node(s) on Fly; a forgotten node costs up to about $4 a month", left), "satmux-flight nodes --delete")
+		}
+		a.checkKept(ctx, f, kept, add, addRaw)
 	}
 }
 
