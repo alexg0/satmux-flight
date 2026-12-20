@@ -613,7 +613,7 @@ func TestGhFirstWriteCreatingTheFileAndDirectoryIsUndone(t *testing.T) {
 		t.Fatal(err)
 	}
 	saved, err := r.load()
-	if err != nil || saved.GhFile.PostSum == "" || saved.GhFile.NewDir != filepath.Join(root, "new") {
+	if err != nil || saved.GhFile.PostSum == "" || len(saved.GhFile.MadeDirs) != 2 || saved.GhFile.MadeDirs[0].Path != filepath.Join(root, "new") {
 		t.Fatalf("record %+v %v", saved.GhFile, err)
 	}
 	if err := r.Restore(); err != nil {
@@ -1277,7 +1277,7 @@ func TestGhConcurrentEditIsKeptAndTheUnrecordedWindowIsRefusedPlainly(t *testing
 		ghInterrupt = func(stage string) {
 			if stage == "before-read" {
 				b, _ := os.ReadFile(e.gh)
-				os.WriteFile(e.gh, append(b, []byte("http_unix_socket: /ext.sock\n")...), 0o600)
+				os.WriteFile(e.gh, append(b, []byte("http_unix_socket:\n")...), 0o600) // an empty value
 				os.Chmod(dir, 0o500)
 			}
 		}
@@ -1288,8 +1288,119 @@ func TestGhConcurrentEditIsKeptAndTheUnrecordedWindowIsRefusedPlainly(t *testing
 		}
 		ghInterrupt = func(string) {}
 		os.Chmod(dir, 0o700)
-		if err := r.Restore(); err != nil || e.ghBytes() != "editor: vim\nhttp_unix_socket: /ext.sock\n" {
+		if saved, lerr := r.load(); lerr != nil || saved.GhFile == nil || saved.GhFile.OurLine != "" {
+			t.Errorf("the record that nothing was decided on did not survive the failed update: %+v %v", saved, lerr)
+		}
+		if err := r.Restore(); err != nil || e.ghBytes() != "editor: vim\nhttp_unix_socket:\n" {
 			t.Errorf("rollback: %v %q", err, e.ghBytes())
+		}
+	})
+	t.Run("staged contents or mode that changed before publication are not published", func(t *testing.T) {
+		for name, tamper := range map[string]func(string){
+			"contents": func(p string) { os.WriteFile(p, []byte("evil: yes\n"), 0o600) },
+			"mode":     func(p string) { os.Chmod(p, 0o666) },
+		} {
+			e := newEnv(t)
+			e.services("Wi-Fi")
+			e.gh1("editor: vim\n")
+			ghInterrupt = func(stage string) {
+				if stage == "before-rename" {
+					saved, _ := (&Router{SavedPath: e.saved}).load()
+					tamper(saved.GhFile.Scratch)
+				}
+			}
+			r := &Router{SavedPath: e.saved}
+			if err := r.Enable(Options{Gh: true}, target); err == nil {
+				t.Errorf("%s: a staged file that was changed was published", name)
+			}
+			ghInterrupt = func(string) {}
+			if e.ghBytes() != "editor: vim\n" {
+				t.Errorf("%s: gh's config was replaced: %q", name, e.ghBytes())
+			}
+		}
+	})
+	t.Run("a permission change made during the session is kept on restore", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		e.gh1("editor: vim\n")
+		r := &Router{SavedPath: e.saved}
+		if err := r.Enable(Options{Gh: true}, target); err != nil {
+			t.Fatal(err)
+		}
+		os.Chmod(e.gh, 0o400)
+		if err := r.Restore(); err != nil || e.ghBytes() != "editor: vim\n" {
+			t.Fatalf("restore: %v %q", err, e.ghBytes())
+		}
+		if fi, _ := os.Stat(e.gh); fi.Mode().Perm() != 0o400 {
+			t.Errorf("the permission change was reverted: %v", fi.Mode().Perm())
+		}
+	})
+	t.Run("a failure partway through making the directories leaves a directory that appeared meanwhile and what holds it", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		root := t.TempDir()
+		top := filepath.Join(root, "a")
+		t.Setenv("GH_CONFIG_DIR", filepath.Join(top, "b", "c"))
+		ghInterrupt = func(stage string) {
+			if stage == "after-mkdir" {
+				os.Mkdir(filepath.Join(top, "b"), 0o755) // appears before routing makes it
+			}
+		}
+		t.Cleanup(func() { ghInterrupt = func(string) {} })
+		r := &Router{SavedPath: e.saved}
+		if err := r.Enable(Options{Gh: true}, target); err == nil {
+			t.Fatal("enable went on over a directory it did not make")
+		}
+		ghInterrupt = func(string) {}
+		if _, err := os.Lstat(filepath.Join(top, "b")); err != nil {
+			t.Error("a directory that appeared meanwhile was removed")
+		}
+		if _, err := os.Lstat(top); err != nil {
+			t.Error("the directory holding it was removed")
+		}
+	})
+	t.Run("a socket key written in another YAML form is refused, not mistaken", func(t *testing.T) {
+		for name, text := range map[string]string{
+			"quoted key":     "editor: vim\n\"http_unix_socket\": /x.sock\n",
+			"flow style":     "editor: vim\nsettings: {http_unix_socket: /x.sock}\n",
+			"inline comment": "editor: vim\nhttp_unix_socket: /x.sock # mine\nhttp_unix_socket: /y.sock\n",
+		} {
+			e := newEnv(t)
+			e.services("Wi-Fi")
+			e.gh1(text)
+			r := &Router{SavedPath: e.saved}
+			if err := r.Enable(Options{Gh: true}, target); err == nil {
+				t.Errorf("%s: routing went on over a file it cannot edit exactly", name)
+			}
+			if e.ghBytes() != text {
+				t.Errorf("%s: the file changed: %q", name, e.ghBytes())
+			}
+		}
+	})
+	t.Run("a socket key that picked up a comment after routing is still routing's and is put back", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		e.gh1("editor: vim\n")
+		r := &Router{SavedPath: e.saved}
+		if err := r.Enable(Options{Gh: true}, target); err != nil {
+			t.Fatal(err)
+		}
+		os.WriteFile(e.gh, []byte("editor: vim\nhttp_unix_socket: "+target.GhSocket+" # kept\n"), 0o600)
+		if err := r.Restore(); err != nil || e.ghBytes() != "editor: vim\n" {
+			t.Errorf("restore: %v %q", err, e.ghBytes())
+		}
+	})
+	t.Run("a socket key rewritten into a form restore cannot read keeps the record", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		e.gh1("editor: vim\n")
+		r := &Router{SavedPath: e.saved}
+		if err := r.Enable(Options{Gh: true}, target); err != nil {
+			t.Fatal(err)
+		}
+		os.WriteFile(e.gh, []byte("editor: vim\n\"http_unix_socket\": "+target.GhSocket+"\n"), 0o600)
+		if err := r.Restore(); err == nil || !r.Active() {
+			t.Errorf("restore reported success or dropped the record while the socket is still set: %v", err)
 		}
 	})
 	t.Run("a file removed by someone else is not recreated on restore", func(t *testing.T) {
@@ -1466,31 +1577,44 @@ func TestGhRemovalNeverUnlinksADestinationKnownAbsent(t *testing.T) {
 	}
 }
 
-// Intent (review: unknown entries stay untouched): a directory this attempt never made is not removed, and a
-// plain file at the proposed directory path is not unlinked.
-func TestGhNewDirCleanupRemovesOnlyAVerifiedDirectory(t *testing.T) {
+// Intent (review: unknown entries stay untouched): only directories recorded as made, still the same directory
+// and empty, are removed; a file or another directory at a recorded path stays, and so does everything above it.
+func TestGhMadeDirsAreRemovedOnlyWhileTheyAreVerified(t *testing.T) {
 	base := t.TempDir()
-	f := &ghFile{Path: filepath.Join(base, "cfg", "config.yml"), NewDir: filepath.Join(base, "cfg")}
-	os.WriteFile(f.NewDir, []byte("a file, not a directory"), 0o600)
-	removeNewDirs(f) // no identity was recorded: the make failed
-	if _, err := os.Lstat(f.NewDir); err != nil {
-		t.Fatalf("an entry that was never a directory made here was removed: %v", err)
+	top, leaf := filepath.Join(base, "cfg"), filepath.Join(base, "cfg", "gh")
+	make2 := func() *ghFile {
+		os.Mkdir(top, 0o755)
+		os.Mkdir(leaf, 0o755)
+		a, _ := dirID(top)
+		b, _ := dirID(leaf)
+		return &ghFile{Path: filepath.Join(leaf, "config.yml"), MadeDirs: []madeDir{{top, a}, {leaf, b}}}
 	}
-	os.Remove(f.NewDir)
-	os.Mkdir(f.NewDir, 0o755)
-	removeNewDirs(f) // an empty directory whose creation was never recorded is not ours to remove
-	if _, err := os.Lstat(f.NewDir); err != nil {
-		t.Fatalf("a directory with no recorded identity was removed: %v", err)
-	}
-	f.DirID, _ = dirID(f.NewDir)
+	f := make2()
 	removeNewDirs(f)
-	if _, err := os.Lstat(f.NewDir); err == nil {
-		t.Error("a verified empty directory this attempt made was left behind")
+	if _, err := os.Lstat(top); err == nil {
+		t.Error("directories this attempt made were left behind")
 	}
-	os.Mkdir(f.NewDir, 0o755)
-	removeNewDirs(f) // a different directory now sits at the path
-	if _, err := os.Lstat(f.NewDir); err != nil {
+	f = make2()
+	os.Remove(leaf)
+	os.Mkdir(leaf, 0o755) // a different directory now sits at the recorded path
+	removeNewDirs(f)
+	if _, err := os.Lstat(leaf); err != nil {
 		t.Errorf("a directory with another identity was removed: %v", err)
+	}
+	if _, err := os.Lstat(top); err != nil {
+		t.Errorf("its parent was removed on the leaf's say-so: %v", err)
+	}
+	os.RemoveAll(top)
+	os.Mkdir(top, 0o755)
+	os.WriteFile(leaf, []byte("a file"), 0o600)
+	f = &ghFile{Path: filepath.Join(leaf, "config.yml"), MadeDirs: []madeDir{{leaf, "x"}}}
+	removeNewDirs(f)
+	if _, err := os.Lstat(leaf); err != nil {
+		t.Errorf("a file at a recorded path was removed: %v", err)
+	}
+	removeNewDirs(&ghFile{Path: filepath.Join(top, "gh", "config.yml")}) // nothing recorded: nothing removed
+	if _, err := os.Lstat(top); err != nil {
+		t.Errorf("an unrecorded directory was removed: %v", err)
 	}
 }
 

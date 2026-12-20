@@ -155,6 +155,11 @@ func gitGet() (Value, error) {
 	return Value{Set: true, Value: vals[0]}, nil
 }
 
+type madeDir struct {
+	Path string `json:"path"`
+	ID   string `json:"id"`
+}
+
 // ghFile is gh's config file as it was before routing. gh answers "" both for an unset key and for one set to
 // empty, and writes a whole default file when none exists, so exact restoration works on the file: it keeps the
 // original bytes, and PostSum identifies the file as gh left it after routing wrote the socket.
@@ -175,8 +180,9 @@ type ghFile struct {
 	// PostSum is the checksum of the bytes routing writes, recorded before the write, so a file that matches it
 	// is known to be ours and a file that does not has been edited since.
 	PostSum string `json:"post_sum,omitempty"`
-	// NewDir is the highest directory routing had to create for a file that did not exist.
-	NewDir string `json:"new_dir,omitempty"`
+	// MadeDirs are the directories this attempt made for a file that did not exist, highest first, each with
+	// the identity it had right after it was made. Only these are ever removed.
+	MadeDirs []madeDir `json:"made_dirs,omitempty"`
 	// RealDir is the config directory with every symbolic link resolved, as it was when routing started. A path
 	// that resolves elsewhere later, or a leaf that has become a link, is not the file that was saved.
 	RealDir string `json:"real_dir,omitempty"`
@@ -233,13 +239,25 @@ func ghKeyLines(lines []string) []int {
 	return idx
 }
 
-// ghValue is the value a key line holds, without quotes.
+// ghValue is the value a key line holds: without quotes and without a trailing comment.
 func ghValue(line string) string {
 	v := strings.TrimSpace(strings.TrimPrefix(line, "http_unix_socket:"))
-	if len(v) >= 2 && (v[0] == '"' || v[0] == '\'') && v[len(v)-1] == v[0] {
-		v = v[1 : len(v)-1]
+	if v != "" && (v[0] == '"' || v[0] == '\'') {
+		if end := strings.IndexByte(v[1:], v[0]); end >= 0 {
+			return v[1 : 1+end]
+		}
+		return v
+	}
+	if i := strings.Index(v, " #"); i >= 0 {
+		v = strings.TrimSpace(v[:i])
 	}
 	return v
+}
+
+// ghAmbiguous is true when the key's name appears in the text in any form other than the plain top-level line
+// that ghKeyLines finds (a quoted key, flow style, a nested copy): such a file cannot be edited exactly.
+func ghAmbiguous(text string) bool {
+	return strings.Count(text, "http_unix_socket") != len(ghKeyLines(strings.Split(text, "\n")))
 }
 
 // runGh runs gh against one named config directory, so the file that was saved is the file that is changed
@@ -282,6 +300,9 @@ func ghGet() (Value, *ghFile, error) {
 	}
 	if !was.missing {
 		f.Existed, f.Bytes, text, f.FileID, f.Mode = true, b, string(b), was.id, was.mode
+	}
+	if ghAmbiguous(text) {
+		return refuse("config file ambiguous", errors.New("http_unix_socket appears in a form other than one plain top-level line"))
 	}
 	lines := strings.Split(text, "\n")
 	idx := ghKeyLines(lines)
@@ -551,6 +572,9 @@ func socketLine(sock string) string {
 
 // withKeyLine returns config text with the http_unix_socket line set to line, or removed when line is "".
 func withKeyLine(text, line string) (string, error) {
+	if ghAmbiguous(text) {
+		return "", errors.New("http_unix_socket appears in a form other than one plain top-level line")
+	}
 	lines := strings.Split(text, "\n")
 	idx := ghKeyLines(lines)
 	if len(idx) > 1 {
@@ -637,7 +661,7 @@ func (d destState) check(path string) error {
 		return err
 	case d.missing && now.missing:
 		return nil
-	case d.missing || now.missing || d.id == "" || now.id != d.id || now.sum != d.sum:
+	case d.missing || now.missing || d.id == "" || now.id != d.id || now.sum != d.sum || now.mode != d.mode:
 		return changed
 	}
 	return nil
@@ -716,7 +740,11 @@ func replaceFile(f *ghFile, data []byte, mode os.FileMode, store func() error, w
 		return drop(err)
 	}
 	// The staged file is verified last, so the check and the rename are as close as the filesystem allows. Only
-	// the file this write created is published; a replacement at the staging name is left alone.
+	// the file this write created, still holding exactly what was written with the intended permissions, is
+	// published; anything else at the staging name is left alone.
+	if _, st, serr := readDest(f.Scratch); serr != nil || st.missing || st.id != f.ScratchID || st.sum != f.ScratchSum || st.mode != uint32(mode.Perm()) {
+		return drop(fmt.Errorf("%s no longer holds what this write staged, so gh's config was not replaced", f.Scratch))
+	}
 	if fi, lerr := os.Lstat(f.Scratch); lerr != nil || !fi.Mode().IsRegular() || fileID(fi) != f.ScratchID {
 		return drop(fmt.Errorf("%s is no longer the temporary file this write created, so gh's config was not replaced", f.Scratch))
 	}
@@ -813,31 +841,30 @@ func (r *Router) writeGhSocket(saved *Saved, sock string, fresh bool) error {
 			chain = append([]string{d}, chain...)
 		}
 		if len(chain) > 0 {
-			f.NewDir = chain[0]
-			if err := r.store(saved); err != nil {
-				return notPublished{err}
-			}
 			ghInterrupt("before-mkdir")
-			for i, d := range chain {
+			for _, d := range chain {
 				if err := os.Mkdir(d, 0o755); err != nil {
-					if i == 0 {
-						f.NewDir = ""
-					}
 					return notPublished{fmt.Errorf("cannot make gh's config directory %s: %w", d, err)}
 				}
+				id, err := dirID(d)
+				if err != nil {
+					return notPublished{err}
+				}
+				f.MadeDirs = append(f.MadeDirs, madeDir{Path: d, ID: id})
+				if err := r.store(saved); err != nil {
+					return notPublished{err}
+				}
+				ghInterrupt("after-mkdir")
 			}
-			var derr error
-			if f.DirID, derr = dirID(f.RealDir); derr != nil {
-				return notPublished{derr}
-			}
+			f.DirID = f.MadeDirs[len(f.MadeDirs)-1].ID
 		}
 	}
 	if err := r.store(saved); err != nil {
 		return notPublished{fmt.Errorf("cannot record gh's config change, so it was not made: %w", err)}
 	}
 	mode := os.FileMode(0o600)
-	if f.Existed {
-		mode = os.FileMode(f.Mode)
+	if !missing {
+		mode = os.FileMode(was.mode) // a permission change made meanwhile is kept
 	}
 	if err := replaceFile(f, []byte(next), mode, func() error { return r.store(saved) }, was); err != nil {
 		return err
@@ -894,6 +921,8 @@ func (r *Router) restoreGh(saved *Saved) error {
 	// quoting or spacing) is still ours; anything else was written by someone else and stays.
 	lines := strings.Split(string(cur), "\n")
 	switch idx := ghKeyLines(lines); {
+	case ghAmbiguous(string(cur)):
+		return errors.New("gh's config file now holds http_unix_socket in a form that cannot be told from routing's setting, so it was not restored; fix it by hand and run `satmux-flight off` again")
 	case len(idx) > 1:
 		return errors.New("gh's config file now holds http_unix_socket more than once, so it cannot be restored exactly; fix it by hand and run `satmux-flight off` again")
 	case len(idx) == 0 || ghValue(lines[idx[0]]) != ghValue(f.OurLine):
@@ -906,8 +935,8 @@ func (r *Router) restoreGh(saved *Saved) error {
 		return fmt.Errorf("gh's config file cannot be restored exactly (%v); fix it by hand and run `satmux-flight off` again", err)
 	}
 	mode := os.FileMode(0o600)
-	if f.Existed {
-		mode = os.FileMode(f.Mode)
+	if !missing {
+		mode = os.FileMode(was.mode)
 	}
 	return replaceFile(f, []byte(next), mode, func() error { return r.store(saved) }, was)
 }
@@ -927,22 +956,19 @@ func removeGhFile(f *ghFile, was destState) error {
 	return nil
 }
 
-// removeNewDirs takes away the config directory routing made for gh, and the ones it made above it, as far as
-// they are empty. Nothing is removed unless the directory's identity was recorded when it was made, and only
-// real directories are removed, never a link or a file at that path.
+// removeNewDirs takes away the directories this attempt recorded making, deepest first and only while each is
+// still a real directory with the identity it had when made and is empty. Anything else is left as it is.
 func removeNewDirs(f *ghFile) {
-	if f.NewDir == "" || f.DirID == "" {
-		return
-	}
-	if id, err := dirID(filepath.Dir(f.Path)); err != nil || id != f.DirID {
-		return
-	}
-	for d := filepath.Dir(f.Path); strings.HasPrefix(d, f.NewDir); d = filepath.Dir(d) {
-		if fi, err := os.Lstat(d); err != nil || !fi.IsDir() {
-			break
+	for i := len(f.MadeDirs) - 1; i >= 0; i-- {
+		d := f.MadeDirs[i]
+		if fi, err := os.Lstat(d.Path); err != nil || !fi.IsDir() {
+			return
 		}
-		if err := os.Remove(d); err != nil || d == f.NewDir {
-			break
+		if id, err := dirID(d.Path); err != nil || id != d.ID {
+			return
+		}
+		if os.Remove(d.Path) != nil {
+			return
 		}
 	}
 }
@@ -950,7 +976,11 @@ func removeNewDirs(f *ghFile) {
 // writeGhFile puts the original bytes and mode back in one atomic replacement.
 func writeGhFile(r *Router, saved *Saved, was destState) error {
 	f := saved.GhFile
-	return replaceFile(f, f.Bytes, os.FileMode(f.Mode), func() error { return r.store(saved) }, was)
+	mode := os.FileMode(f.Mode)
+	if !was.missing {
+		mode = os.FileMode(was.mode) // a permission change made during the session is kept
+	}
+	return replaceFile(f, f.Bytes, mode, func() error { return r.store(saved) }, was)
 }
 
 func haveTool(n string) bool { _, err := exec.LookPath(n); return err == nil }
