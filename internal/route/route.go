@@ -284,13 +284,27 @@ func ghAmbiguous(text string) bool {
 	return false
 }
 
+// ghTimeout bounds every gh call, so a gh that hangs cannot hold up off before the client and relay are
+// cleaned up; the call then fails and the record is kept for a retry.
+var ghTimeout = 10 * time.Second
+
+// ghCommand builds a gh run bound to one config directory and to ghTimeout. WaitDelay also bounds the wait for
+// output descriptors that a child of gh may still hold after gh itself has been killed.
+func ghCommand(dir string, args ...string) (*exec.Cmd, context.CancelFunc, *bytes.Buffer, *bytes.Buffer) {
+	ctx, cancel := context.WithTimeout(context.Background(), ghTimeout)
+	cmd := exec.CommandContext(ctx, "gh", args...)
+	cmd.Env = append(os.Environ(), "GH_CONFIG_DIR="+dir)
+	cmd.WaitDelay = time.Second
+	var o, e bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &o, &e
+	return cmd, cancel, &o, &e
+}
+
 // runGh runs gh against one named config directory, so the file that was saved is the file that is changed
 // whatever the environment says later.
 func runGh(dir string, args ...string) (string, error) {
-	cmd := exec.Command("gh", args...)
-	cmd.Env = append(os.Environ(), "GH_CONFIG_DIR="+dir)
-	var o, e bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &o, &e
+	cmd, cancel, o, e := ghCommand(dir, args...)
+	defer cancel()
 	if err := cmd.Run(); err != nil {
 		return o.String(), fmt.Errorf("gh %s: %s: %w", strings.Join(args, " "), strings.TrimSpace(e.String()), err)
 	}
@@ -997,15 +1011,13 @@ func (r *Router) restoreGh(saved *Saved) error {
 	return nil
 }
 
-// ghVerifyTimeout bounds the whole check, so a gh that never reads cannot hold up teardown.
-var ghVerifyTimeout = 10 * time.Second
-
 // ghReadsOriginal reports an error unless gh, reading text, sees the setting that keyLine held (an empty keyLine
 // means the key was absent). The text reaches gh through a named pipe in a scratch directory, so no copy of the
 // person's config is written to disk and nothing is left behind to find if the check is interrupted; the
 // directory holds only the empty pipe. The pipe is served once, then closed so gh sees end of file, and the
 // result counts only if gh consumed the candidate: comment padding after it is larger than the pipe's buffer,
-// so the writer can finish only after gh has read every byte of the candidate.
+// so the writer can finish only after gh has read every byte of the candidate. The writer is always stopped and
+// joined before this returns, so nothing still holds the candidate or the pipe afterwards.
 func ghReadsOriginal(text, keyLine string) error {
 	dir, err := os.MkdirTemp("", "satmux-gh-")
 	if err != nil {
@@ -1018,43 +1030,63 @@ func ghReadsOriginal(text, keyLine string) error {
 	}
 	ghInterrupt("verify-pipe")
 	payload := []byte(text + "\n# " + strings.Repeat("padding after the candidate\n# ", 1<<15) + "\n")
-	delivered := make(chan error, 1)
-	go func() {
-		w, err := os.OpenFile(pipe, os.O_WRONLY, 0)
-		if err != nil {
-			delivered <- err
-			return
-		}
-		defer w.Close()
-		_, err = w.Write(payload)
-		delivered <- err
-	}()
-	ctx, cancel := context.WithTimeout(context.Background(), ghVerifyTimeout)
+	stop, done := make(chan struct{}), make(chan error, 1)
+	go func() { done <- servePipe(pipe, payload, stop) }()
+	cmd, cancel, o, e := ghCommand(dir, "config", "get", "http_unix_socket")
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "gh", "config", "get", "http_unix_socket")
-	cmd.Env = append(os.Environ(), "GH_CONFIG_DIR="+dir)
-	var o, e bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &o, &e
 	runErr := cmd.Run()
-	// A writer still blocked in open, because gh never opened the pipe, is released by a reader that reads nothing.
-	if r, rerr := os.OpenFile(pipe, os.O_RDONLY|syscall.O_NONBLOCK, 0); rerr == nil {
-		r.Close()
-	}
+	close(stop)
+	werr := <-done
 	if runErr != nil {
 		return fmt.Errorf("gh config get: %s: %w", strings.TrimSpace(e.String()), runErr)
 	}
-	select {
-	case werr := <-delivered:
-		if werr != nil {
-			return fmt.Errorf("gh did not read the whole candidate config: %w", werr)
-		}
-	case <-time.After(2 * time.Second):
-		return errors.New("gh did not read the whole candidate config")
+	if werr != nil {
+		return fmt.Errorf("gh did not read the whole candidate config: %w", werr)
 	}
 	if want := ghValue(keyLine); strings.TrimSpace(o.String()) != want {
 		return fmt.Errorf("gh reads %q, expected %q", strings.TrimSpace(o.String()), want)
 	}
 	return nil
+}
+
+// servePipe writes payload to the pipe once, for the first reader that opens it, and returns when the write has
+// completed, failed, or stop is closed. The pipe is opened and written without blocking, and both are retried
+// every millisecond, because a blocking open or write cannot be cancelled when gh never reads.
+func servePipe(pipe string, payload []byte, stop <-chan struct{}) error {
+	var w *os.File
+	for off := 0; ; {
+		select {
+		case <-stop:
+			if w != nil {
+				w.Close()
+			}
+			return errors.New("gh did not finish reading the pipe")
+		default:
+		}
+		if w == nil {
+			f, err := os.OpenFile(pipe, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+			switch {
+			case err == nil:
+				w = f
+			case errors.Is(err, syscall.ENXIO):
+				time.Sleep(time.Millisecond)
+				continue
+			default:
+				return err
+			}
+		}
+		n, err := w.Write(payload[off:])
+		off += n
+		switch {
+		case off == len(payload):
+			return w.Close()
+		case err == nil || errors.Is(err, syscall.EAGAIN):
+			time.Sleep(time.Millisecond)
+		default:
+			w.Close()
+			return err
+		}
+	}
 }
 
 // removeGhFile deletes the file routing created and any directory it had to make, when they are empty.

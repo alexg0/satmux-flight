@@ -2135,9 +2135,9 @@ func TestGhVerificationNeedsGhToReadTheCandidateAndIsBounded(t *testing.T) {
 	})
 	t.Run("a gh that never finishes is stopped at the deadline", func(t *testing.T) {
 		fakeGh(t, "exec sleep 30")
-		old := ghVerifyTimeout
-		ghVerifyTimeout = 300 * time.Millisecond
-		t.Cleanup(func() { ghVerifyTimeout = old })
+		old := ghTimeout
+		ghTimeout = 300 * time.Millisecond
+		t.Cleanup(func() { ghTimeout = old })
 		start := time.Now()
 		if err := ghReadsOriginal("editor: vim\n", ""); err == nil || time.Since(start) > 5*time.Second {
 			t.Errorf("hung gh was not bounded: %v after %v", err, time.Since(start))
@@ -2149,4 +2149,53 @@ func TestGhVerificationNeedsGhToReadTheCandidateAndIsBounded(t *testing.T) {
 			t.Errorf("a complete read was refused: %v", err)
 		}
 	})
+}
+
+// goroutinesSettle reports whether the goroutine count returns to at most base within a second.
+func goroutinesSettle(base int) bool {
+	for i := 0; i < 200; i++ {
+		if runtime.NumGoroutine() <= base {
+			return true
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return false
+}
+
+// Intent (review: every gh wait is bounded and the pipe writer is joined): a gh that leaves a child holding its
+// output returns an error at the deadline on both the verification and the plain lookup used by restore, and
+// the writer that serves the candidate has exited whether gh hung, quit without opening the pipe, or read it.
+func TestGhWaitsAreBoundedAndTheWriterIsJoined(t *testing.T) {
+	old := ghTimeout
+	ghTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { ghTimeout = old })
+	t.Run("a child holding gh's output does not hold the lookup", func(t *testing.T) {
+		fakeGh(t, "sleep 8 &\nexit 0")
+		start := time.Now()
+		if _, err := runGh(t.TempDir(), "config", "get", "http_unix_socket"); err == nil || time.Since(start) > 5*time.Second {
+			t.Errorf("lookup was not bounded: %v after %v", err, time.Since(start))
+		}
+	})
+	t.Run("a child holding gh's output does not hold the verification", func(t *testing.T) {
+		fakeGh(t, "cat \"$GH_CONFIG_DIR/config.yml\" >/dev/null\nsleep 8 &\nexit 0")
+		start := time.Now()
+		if err := ghReadsOriginal("editor: vim\n", ""); err == nil || time.Since(start) > 5*time.Second {
+			t.Errorf("verification was not bounded: %v after %v", err, time.Since(start))
+		}
+	})
+	for name, body := range map[string]string{
+		"gh hangs without opening the pipe": "exec sleep 8",
+		"gh quits without opening the pipe": "exit 0",
+		"gh opens the pipe and never reads": "exec 3<\"$GH_CONFIG_DIR/config.yml\"\nexec sleep 8",
+		"gh reads everything":               "cat \"$GH_CONFIG_DIR/config.yml\" >/dev/null",
+	} {
+		t.Run("writer exits when "+name, func(t *testing.T) {
+			fakeGh(t, body)
+			base := runtime.NumGoroutine()
+			ghReadsOriginal("editor: vim\n", "")
+			if !goroutinesSettle(base) {
+				t.Errorf("a writer goroutine is still running: %d, was %d", runtime.NumGoroutine(), base)
+			}
+		})
+	}
 }
