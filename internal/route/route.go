@@ -169,6 +169,9 @@ type ghFile struct {
 	// OurLine is the line routing writes, recorded before the write: a restore puts the original line back only
 	// over this one, so a setting someone else wrote is left as it is, whether or not the write was recorded.
 	OurLine string `json:"our_line,omitempty"`
+	// FileID is the device and inode of the file that was saved; a later file with the same bytes and another
+	// identity is not the original.
+	FileID string `json:"file_id,omitempty"`
 	// PostSum is the checksum of the bytes routing writes, recorded before the write, so a file that matches it
 	// is known to be ours and a file that does not has been edited since.
 	PostSum string `json:"post_sum,omitempty"`
@@ -273,15 +276,12 @@ func ghGet() (Value, *ghFile, error) {
 		return refuse("config directory cannot be identified", err)
 	}
 	var text string
-	if b, rerr := os.ReadFile(path); rerr == nil {
-		f.Existed, f.Bytes, text = true, b, string(b)
-		fi, serr := os.Stat(path)
-		if serr != nil {
-			return refuse("config file metadata unreadable", serr)
-		}
-		f.Mode = uint32(fi.Mode().Perm())
-	} else if !errors.Is(rerr, os.ErrNotExist) {
+	b, was, rerr := readDest(path)
+	if rerr != nil {
 		return refuse("config file unreadable", rerr)
+	}
+	if !was.missing {
+		f.Existed, f.Bytes, text, f.FileID, f.Mode = true, b, string(b), was.id, was.mode
 	}
 	lines := strings.Split(text, "\n")
 	idx := ghKeyLines(lines)
@@ -596,6 +596,7 @@ func defaultScratchName(path string) string {
 type destState struct {
 	missing bool
 	id, sum string
+	mode    uint32
 }
 
 // readDest reads the config file and describes it from one open file: the bytes and the identity come from the
@@ -623,7 +624,7 @@ func readDest(path string) ([]byte, destState, error) {
 	if now, lerr := os.Lstat(path); lerr != nil || fileID(now) != fileID(fi) {
 		return nil, destState{}, changed
 	}
-	return b, destState{id: fileID(fi), sum: fileSum(b)}, nil
+	return b, destState{id: fileID(fi), sum: fileSum(b), mode: uint32(fi.Mode().Perm())}, nil
 }
 
 // check reads the destination again, by the same single-descriptor rule, and refuses anything but the state
@@ -710,14 +711,14 @@ func replaceFile(f *ghFile, data []byte, mode os.FileMode, store func() error, w
 		return drop(err)
 	}
 	ghInterrupt("before-rename")
-	// Only the file this write created is published as the config: a replacement at the staging name is left
-	// alone and nothing is renamed over the real file.
-	if fi, lerr := os.Lstat(f.Scratch); lerr != nil || !fi.Mode().IsRegular() || fileID(fi) != f.ScratchID {
-		return drop(fmt.Errorf("%s is no longer the temporary file this write created, so gh's config was not replaced", f.Scratch))
-	}
 	// A config edited since it was read is not replaced: that edit is not ours to lose.
 	if err := was.check(f.Path); err != nil {
 		return drop(err)
+	}
+	// The staged file is verified last, so the check and the rename are as close as the filesystem allows. Only
+	// the file this write created is published; a replacement at the staging name is left alone.
+	if fi, lerr := os.Lstat(f.Scratch); lerr != nil || !fi.Mode().IsRegular() || fileID(fi) != f.ScratchID {
+		return drop(fmt.Errorf("%s is no longer the temporary file this write created, so gh's config was not replaced", f.Scratch))
 	}
 	if err := os.Rename(f.Scratch, f.Path); err != nil {
 		return drop(err)
@@ -785,7 +786,7 @@ func (r *Router) writeGhSocket(saved *Saved, sock string, fresh bool) error {
 	missing := was.missing
 	// The first write is made only over the file that was saved: an edit since then would be replaced by the
 	// older snapshot when routing is undone.
-	if fresh && (missing == f.Existed || (!missing && !bytes.Equal(cur, f.Bytes))) {
+	if fresh && (missing == f.Existed || (!missing && (!bytes.Equal(cur, f.Bytes) || was.id != f.FileID || was.mode != f.Mode))) {
 		return notPublished{fmt.Errorf("gh's config file %s changed after its original was saved, so it was not changed; run `satmux-flight up` again", f.Path)}
 	}
 	f.OurLine = socketLine(sock)
@@ -802,22 +803,32 @@ func (r *Router) writeGhSocket(saved *Saved, sock string, fresh bool) error {
 		f.PostSum = fileSum([]byte(next))
 	}
 	if missing {
-		// gh would create the directory too; remember what to take away again.
+		// gh would create the directories too. Each is made here, one at a time and none that exists, so the
+		// ones recorded are exactly those this attempt made and a directory that appears meanwhile is not ours.
+		var chain []string
 		for d := filepath.Dir(f.Path); ; d = filepath.Dir(d) {
 			if _, serr := os.Stat(d); serr == nil || filepath.Dir(d) == d {
 				break
 			}
-			f.NewDir = d
+			chain = append([]string{d}, chain...)
 		}
-		if f.NewDir != "" {
+		if len(chain) > 0 {
+			f.NewDir = chain[0]
 			if err := r.store(saved); err != nil {
 				return notPublished{err}
 			}
-			if err := os.MkdirAll(filepath.Dir(f.Path), 0o755); err != nil {
-				return notPublished{err}
+			ghInterrupt("before-mkdir")
+			for i, d := range chain {
+				if err := os.Mkdir(d, 0o755); err != nil {
+					if i == 0 {
+						f.NewDir = ""
+					}
+					return notPublished{fmt.Errorf("cannot make gh's config directory %s: %w", d, err)}
+				}
 			}
-			if f.DirID, err = dirID(f.RealDir); err != nil {
-				return notPublished{err}
+			var derr error
+			if f.DirID, derr = dirID(f.RealDir); derr != nil {
+				return notPublished{derr}
 			}
 		}
 	}
@@ -846,6 +857,11 @@ func (r *Router) writeGhSocket(saved *Saved, sock string, fresh bool) error {
 // which keeps the saved record for a retry.
 func (r *Router) restoreGh(saved *Saved) error {
 	f := saved.GhFile
+	// No record of a write having been decided on means gh's file was never touched by routing, so there is
+	// nothing to undo and nothing of gh's to rewrite.
+	if f != nil && f.OurLine == "" {
+		return nil
+	}
 	if err := ghTarget(f); err != nil {
 		return err
 	}
@@ -864,15 +880,24 @@ func (r *Router) restoreGh(saved *Saved) error {
 	case !missing && f.Existed && bytes.Equal(cur, f.Bytes):
 		return nil // already as it was
 	case missing && f.Existed:
-		return writeGhFile(r, saved, was)
+		// The file routing wrote has been taken away by someone else; recreating it would be their
+		// setting overwritten, not ours restored.
+		r.logf("gh's config file is gone, so it was left as it is")
+		return nil
 	case f.PostSum != "" && fileSum(cur) == f.PostSum:
 		if !f.Existed {
 			return removeGhFile(f, was)
 		}
 		return writeGhFile(r, saved, was)
 	}
-	if idx := ghKeyLines(strings.Split(string(cur), "\n")); f.OurLine != "" && (len(idx) != 1 || strings.Split(string(cur), "\n")[idx[0]] != f.OurLine) {
-		r.logf("gh's http_unix_socket is not the line routing wrote, so it was left as it is")
+	// Only the setting routing wrote is put back. It is told by its effective value, so a reformatted line (other
+	// quoting or spacing) is still ours; anything else was written by someone else and stays.
+	lines := strings.Split(string(cur), "\n")
+	switch idx := ghKeyLines(lines); {
+	case len(idx) > 1:
+		return errors.New("gh's config file now holds http_unix_socket more than once, so it cannot be restored exactly; fix it by hand and run `satmux-flight off` again")
+	case len(idx) == 0 || ghValue(lines[idx[0]]) != ghValue(f.OurLine):
+		r.logf("gh's http_unix_socket is not the setting routing wrote, so it was left as it is")
 		return nil
 	}
 	r.logf("gh's config file changed during the session; only its http_unix_socket line was put back")

@@ -1246,6 +1246,104 @@ func TestGhConcurrentEditIsKeptAndTheUnrecordedWindowIsRefusedPlainly(t *testing
 			t.Errorf("restore: %v %q", err, e.ghBytes())
 		}
 	})
+	t.Run("a file swapped for another with the same bytes or a changed mode before the first write is refused", func(t *testing.T) {
+		for name, swap := range map[string]func(string){
+			"another inode": func(p string) { os.Remove(p); os.WriteFile(p, []byte("editor: vim\n"), 0o600) },
+			"another mode":  func(p string) { os.Chmod(p, 0o644) },
+		} {
+			e := newEnv(t)
+			e.services("Wi-Fi")
+			e.gh1("editor: vim\n")
+			ghInterrupt = func(stage string) {
+				if stage == "before-read" {
+					swap(e.gh)
+				}
+			}
+			r := &Router{SavedPath: e.saved}
+			if err := r.Enable(Options{Gh: true}, target); err == nil {
+				t.Errorf("%s: enable wrote over a file that is not the one that was saved", name)
+			}
+			ghInterrupt = func(string) {}
+			if err := r.Restore(); err != nil || e.ghBytes() != "editor: vim\n" {
+				t.Errorf("%s: restore: %v %q", name, err, e.ghBytes())
+			}
+		}
+	})
+	t.Run("a refusal before any write was decided, with the record unwritable, leaves gh's file alone on rollback", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		e.gh1("editor: vim\n")
+		dir := filepath.Dir(e.saved)
+		ghInterrupt = func(stage string) {
+			if stage == "before-read" {
+				b, _ := os.ReadFile(e.gh)
+				os.WriteFile(e.gh, append(b, []byte("http_unix_socket: /ext.sock\n")...), 0o600)
+				os.Chmod(dir, 0o500)
+			}
+		}
+		t.Cleanup(func() { ghInterrupt = func(string) {}; os.Chmod(dir, 0o700) })
+		r := &Router{SavedPath: e.saved}
+		if err := r.Enable(Options{Gh: true}, target); err == nil {
+			t.Fatal("enable wrote over an edited file")
+		}
+		ghInterrupt = func(string) {}
+		os.Chmod(dir, 0o700)
+		if err := r.Restore(); err != nil || e.ghBytes() != "editor: vim\nhttp_unix_socket: /ext.sock\n" {
+			t.Errorf("rollback: %v %q", err, e.ghBytes())
+		}
+	})
+	t.Run("a file removed by someone else is not recreated on restore", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		e.gh1("editor: vim\n")
+		r := &Router{SavedPath: e.saved}
+		if err := r.Enable(Options{Gh: true}, target); err != nil {
+			t.Fatal(err)
+		}
+		os.Remove(e.gh)
+		if err := r.Restore(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(e.gh); err == nil {
+			t.Error("restore recreated a file someone else removed")
+		}
+	})
+	t.Run("a reformatted socket line is still routing's and is put back", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		e.gh1("editor: vim\n")
+		r := &Router{SavedPath: e.saved}
+		if err := r.Enable(Options{Gh: true}, target); err != nil {
+			t.Fatal(err)
+		}
+		os.WriteFile(e.gh, []byte("editor: vim\nhttp_unix_socket:   \""+target.GhSocket+"\"\npager: less\n"), 0o600)
+		if err := r.Restore(); err != nil || e.ghBytes() != "editor: vim\npager: less\n" {
+			t.Errorf("restore: %v %q", err, e.ghBytes())
+		}
+	})
+	t.Run("a directory that appears before routing makes it is not ours and is never removed", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		base := filepath.Join(filepath.Dir(e.gh), "a")
+		t.Setenv("GH_CONFIG_DIR", filepath.Join(base, "b"))
+		ghInterrupt = func(stage string) {
+			if stage == "before-mkdir" {
+				os.Mkdir(base, 0o755)
+			}
+		}
+		t.Cleanup(func() { ghInterrupt = func(string) {} })
+		r := &Router{SavedPath: e.saved}
+		if err := r.Enable(Options{Gh: true}, target); err == nil {
+			t.Fatal("enable went on over a directory it did not make")
+		}
+		ghInterrupt = func(string) {}
+		if err := r.Restore(); err != nil {
+			t.Fatal(err)
+		}
+		if fi, err := os.Lstat(base); err != nil || !fi.IsDir() {
+			t.Errorf("the directory that appeared was removed: %v", err)
+		}
+	})
 	t.Run("a replacement holding the same bytes is not overwritten", func(t *testing.T) {
 		e := newEnv(t)
 		e.services("Wi-Fi")
