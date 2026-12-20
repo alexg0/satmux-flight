@@ -8,6 +8,7 @@ package route
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -996,10 +997,15 @@ func (r *Router) restoreGh(saved *Saved) error {
 	return nil
 }
 
+// ghVerifyTimeout bounds the whole check, so a gh that never reads cannot hold up teardown.
+var ghVerifyTimeout = 10 * time.Second
+
 // ghReadsOriginal reports an error unless gh, reading text, sees the setting that keyLine held (an empty keyLine
 // means the key was absent). The text reaches gh through a named pipe in a scratch directory, so no copy of the
-// person's config is ever written to disk and nothing is left behind to find if the check is interrupted; the
-// directory holds only the empty pipe.
+// person's config is written to disk and nothing is left behind to find if the check is interrupted; the
+// directory holds only the empty pipe. The pipe is served once, then closed so gh sees end of file, and the
+// result counts only if gh consumed the candidate: comment padding after it is larger than the pipe's buffer,
+// so the writer can finish only after gh has read every byte of the candidate.
 func ghReadsOriginal(text, keyLine string) error {
 	dir, err := os.MkdirTemp("", "satmux-gh-")
 	if err != nil {
@@ -1011,43 +1017,42 @@ func ghReadsOriginal(text, keyLine string) error {
 		return err
 	}
 	ghInterrupt("verify-pipe")
-	stop, done := make(chan struct{}), make(chan struct{})
-	// gh may read its config more than once, so the text is served until gh has exited.
+	payload := []byte(text + "\n# " + strings.Repeat("padding after the candidate\n# ", 1<<15) + "\n")
+	delivered := make(chan error, 1)
 	go func() {
-		defer close(done)
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			w, err := os.OpenFile(pipe, os.O_WRONLY, 0)
-			if err != nil {
-				return
-			}
-			w.WriteString(text)
-			w.Close()
+		w, err := os.OpenFile(pipe, os.O_WRONLY, 0)
+		if err != nil {
+			delivered <- err
+			return
 		}
+		defer w.Close()
+		_, err = w.Write(payload)
+		delivered <- err
 	}()
-	eff, err := runGh(dir, "config", "get", "http_unix_socket")
-	close(stop)
-	// A writer blocked in open for a reader that will not come is released by a reader that reads nothing.
-	for released := false; !released; {
-		select {
-		case <-done:
-			released = true
-		default:
-			if r, rerr := os.OpenFile(pipe, os.O_RDONLY|syscall.O_NONBLOCK, 0); rerr == nil {
-				r.Close()
-			}
-			time.Sleep(time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), ghVerifyTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "gh", "config", "get", "http_unix_socket")
+	cmd.Env = append(os.Environ(), "GH_CONFIG_DIR="+dir)
+	var o, e bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &o, &e
+	runErr := cmd.Run()
+	// A writer still blocked in open, because gh never opened the pipe, is released by a reader that reads nothing.
+	if r, rerr := os.OpenFile(pipe, os.O_RDONLY|syscall.O_NONBLOCK, 0); rerr == nil {
+		r.Close()
+	}
+	if runErr != nil {
+		return fmt.Errorf("gh config get: %s: %w", strings.TrimSpace(e.String()), runErr)
+	}
+	select {
+	case werr := <-delivered:
+		if werr != nil {
+			return fmt.Errorf("gh did not read the whole candidate config: %w", werr)
 		}
+	case <-time.After(2 * time.Second):
+		return errors.New("gh did not read the whole candidate config")
 	}
-	if err != nil {
-		return err
-	}
-	if want := ghValue(keyLine); strings.TrimSpace(eff) != want {
-		return fmt.Errorf("gh reads %q, expected %q", strings.TrimSpace(eff), want)
+	if want := ghValue(keyLine); strings.TrimSpace(o.String()) != want {
+		return fmt.Errorf("gh reads %q, expected %q", strings.TrimSpace(o.String()), want)
 	}
 	return nil
 }

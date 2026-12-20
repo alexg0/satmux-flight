@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 type env struct {
@@ -2104,4 +2105,48 @@ func TestGhRefusedOneKeyRestoreDoesNotAnnounceSuccess(t *testing.T) {
 	if strings.Contains(log.String(), "was put back") {
 		t.Errorf("a refused restore announced success: %q", log.String())
 	}
+}
+
+// fakeGh puts a gh with the given shell body first in PATH.
+func fakeGh(t *testing.T, body string) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// Intent (review: the verification is bounded and needs evidence gh read the candidate): a gh that exits
+// successfully with an empty answer without opening the config is not taken for "the setting is absent", and a
+// gh that never finishes is stopped at the deadline, each with an error so the restore keeps its record.
+func TestGhVerificationNeedsGhToReadTheCandidateAndIsBounded(t *testing.T) {
+	t.Run("an empty answer from a gh that read nothing is refused", func(t *testing.T) {
+		fakeGh(t, "exit 0")
+		if err := ghReadsOriginal("editor: vim\n", ""); err == nil {
+			t.Error("an empty answer without reading the candidate was accepted")
+		}
+	})
+	t.Run("a gh that reads only part of the candidate is refused", func(t *testing.T) {
+		fakeGh(t, "head -c 10 \"$GH_CONFIG_DIR/config.yml\" >/dev/null; exit 0")
+		if err := ghReadsOriginal("editor: vim\n", ""); err == nil {
+			t.Error("a partial read was accepted")
+		}
+	})
+	t.Run("a gh that never finishes is stopped at the deadline", func(t *testing.T) {
+		fakeGh(t, "exec sleep 30")
+		old := ghVerifyTimeout
+		ghVerifyTimeout = 300 * time.Millisecond
+		t.Cleanup(func() { ghVerifyTimeout = old })
+		start := time.Now()
+		if err := ghReadsOriginal("editor: vim\n", ""); err == nil || time.Since(start) > 5*time.Second {
+			t.Errorf("hung gh was not bounded: %v after %v", err, time.Since(start))
+		}
+	})
+	t.Run("a gh that reads everything and answers is accepted", func(t *testing.T) {
+		fakeGh(t, "cat \"$GH_CONFIG_DIR/config.yml\" >/dev/null; exit 0")
+		if err := ghReadsOriginal("editor: vim\n", ""); err != nil {
+			t.Errorf("a complete read was refused: %v", err)
+		}
+	})
 }
