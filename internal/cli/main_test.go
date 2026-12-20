@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"os/exec"
@@ -12,34 +14,39 @@ import (
 )
 
 // TestMain points the background-process start at a stand-in program, so no test starts the test binary as a
-// background process. The stand-in exits at once when any argument is the reaper's (global flags can come first);
-// otherwise it shows the command line it was given, which is all the tests read of it, and sleeps. It is a
-// bash script because only bash can set the name a process shows (`exec -a`). It records its pid, and the run
-// ends whatever is still alive, so a failed test leaves no stray process behind.
+// background process. The stand-in shows the command line it was given, which is all the tests read of it, and
+// sleeps; the reaper stand-in stays alive too, because the code that starts it records its start time and treats
+// one that has already exited as a failed start. It is a bash script because only bash can set the name a
+// process shows (`exec -a`). Every command line carries a token made for this run, and the run ends exactly the
+// processes still showing it, so a reused pid or another satmux-flight process is never signaled.
 func TestMain(m *testing.M) {
 	dir, err := os.MkdirTemp("", "satmux-flight-self")
 	if err != nil {
 		panic(err)
 	}
+	tokenBytes := make([]byte, 8)
+	if _, err := rand.Read(tokenBytes); err != nil {
+		panic(err)
+	}
+	token := "standin-" + hex.EncodeToString(tokenBytes)
 	stub := filepath.Join(dir, "satmux-flight")
 	pids := filepath.Join(dir, "pids")
 	script := "#!/usr/bin/env bash\n" +
-		"for a in \"$@\"; do [ \"$a\" = _reap ] && exit 0; done\n" +
 		"echo $$ >> '" + pids + "'\n" +
-		"exec -a \"satmux-flight $*\" sleep 120\n"
+		"exec -a \"satmux-flight " + token + " $*\" sleep 120\n"
 	if err := os.WriteFile(stub, []byte(script), 0o700); err != nil {
 		panic(err)
 	}
 	executable = func() (string, error) { return stub, nil }
 	code := m.Run()
-	endStandIns(pids)
+	endStandIns(pids, token)
 	os.RemoveAll(dir)
 	os.Exit(code)
 }
 
-// endStandIns kills the stand-ins listed in the file, each only while its command line is still the one the
-// stand-in set, so a pid reused by an unrelated program is never signaled.
-func endStandIns(path string) {
+// endStandIns kills the stand-ins listed in the file, each only while its command line still carries this run's
+// token.
+func endStandIns(path, token string) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return
@@ -49,7 +56,7 @@ func endStandIns(path string) {
 		if err != nil || pid <= 1 {
 			continue
 		}
-		if out, err := exec.Command("ps", "-p", fmt.Sprint(pid), "-o", "command=").Output(); err == nil && strings.HasPrefix(strings.TrimSpace(string(out)), "satmux-flight ") {
+		if out, err := exec.Command("ps", "-p", fmt.Sprint(pid), "-o", "command=").Output(); err == nil && strings.Contains(string(out), token) {
 			syscall.Kill(pid, syscall.SIGKILL)
 		}
 	}

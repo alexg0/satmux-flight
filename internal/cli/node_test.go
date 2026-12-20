@@ -965,7 +965,7 @@ func TestImportedClientKeyReusesButCannotKeepAndOwnBundleStoresNoCopy(t *testing
 	if code, _, errOut := run("node", "import", bundle); code != 0 {
 		t.Fatal(errOut)
 	}
-	if code, _, errOut := run("node", "keep"); code == 0 || !strings.Contains(errOut, "different relay key") {
+	if code, _, errOut := run("node", "keep"); code == 0 || !strings.Contains(errOut, "not made by this computer") {
 		t.Errorf("node keep on a Mac that only has the client key: %d %s", code, errOut)
 	}
 	if strings.Contains(fakeApps(t), "satmux-kept-lhr-") && strings.Count(fakeApps(t), "satmux-kept") != 1 {
@@ -1235,5 +1235,37 @@ func TestReaperRetiresItsPidRecordInsideTheLockedPass(t *testing.T) {
 	}
 	if _, err := os.Stat(pidFile); !os.IsNotExist(err) {
 		t.Errorf("the reaper left its pid record after deciding to stop: %v", err)
+	}
+}
+
+// Intent (reviewer finding): a lifecycle record that names another Fly id makes the kept node's expiry
+// unknown. nodes and doctor say so, and neither the commands that use the node nor export treat it as having
+// no expiry; `up --temp` and the explicit forget stay available.
+func TestAKeptNodeWithAnUntrustedLifecycleIsNotUsedOrExported(t *testing.T) {
+	home, app := keepNode(t)
+	rec := keptDeadlines(t, home)
+	rec.ID = "another"
+	b, _ := json.Marshal(rec)
+	if err := os.WriteFile(filepath.Join(stateDir(home), "fly", "kept-lifecycle"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, errOut := run("nodes"); code != 0 || !strings.Contains(out+errOut, "expiry unknown") {
+		t.Errorf("nodes: %d\n%s%s", code, out, errOut)
+	}
+	if _, out, errOut := run("doctor"); !strings.Contains(out+errOut, "cannot be trusted") {
+		t.Errorf("doctor did not warn:\n%s%s", out, errOut)
+	}
+	bundle := filepath.Join(t.TempDir(), "b.json")
+	if code, _, errOut := run("node", "export", bundle); code == 0 || !strings.Contains(errOut, "nothing is exported") {
+		t.Errorf("export: %d %s", code, errOut)
+	}
+	if _, err := os.Stat(bundle); err == nil {
+		t.Error("a bundle was written")
+	}
+	if code, _, errOut := run("up", "--no-route"); code == 0 || !strings.Contains(errOut, "cannot be trusted") {
+		t.Errorf("up used the node: %d %s", code, errOut)
+	}
+	if code, _, errOut := run("node", "drop", "--forget", "--yes"); code != 0 {
+		t.Errorf("forget: %d %s (node %s)", code, errOut, app)
 	}
 }

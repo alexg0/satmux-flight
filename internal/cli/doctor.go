@@ -110,7 +110,7 @@ func (d *DoctorCmd) Run(a *App) error {
 	a.checkProxies(cfg, cs, add)
 	checkTailscale(add)
 	if d.Fetch {
-		checkFetch(ctx, cfg, cs, d.Offline, keptSessionExpired(cfg, be), add, addRaw)
+		checkFetch(ctx, cfg, cs, d.Offline, keptSessionUnusable(cfg, be), add, addRaw)
 	}
 
 	if d.Fix && d.Offline {
@@ -233,16 +233,17 @@ func shortErr(err error) string {
 	return err.Error()
 }
 
-// keptSessionExpired is true when the active session runs on the recorded kept node and that node is past its
-// expiry. Nothing then dials its address: a connection would wake a machine that is no longer used.
-func keptSessionExpired(cfg *config.Config, be backend.Backend) bool {
+// keptSessionUnusable is true when the active session runs on the recorded kept node and that node is past its
+// expiry, or its expiry is unknown because its lifecycle record cannot be trusted. Nothing then dials its
+// address: a connection would wake a machine that is no longer used.
+func keptSessionUnusable(cfg *config.Config, be backend.Backend) bool {
 	f, ok := be.(*fly.Fly)
 	if !ok {
 		return false
 	}
 	sess := readSession(cfg.Paths.State)
 	k := f.Kept()
-	return keptFlySession(sess) && k != nil && sess.ID == k.App && k.Expired(time.Now())
+	return keptFlySession(sess) && k != nil && sess.ID == k.App && (k.Damaged != nil || k.Expired(time.Now()))
 }
 
 // checkFetch fetches a page through the relay only where the client is confirmed as this session's.
@@ -340,7 +341,7 @@ func (a *App) checkNode(cfg *config.Config, be backend.Backend, berr, login erro
 	// Dialing the relay port wakes a stopped Fly machine, so it runs only when asked for (--fetch) and only
 	// for the session whose client is running against that very address; a failed attempt leaves an address
 	// behind that nothing uses.
-	if sess := readSession(cfg.Paths.State); probe && !keptSessionExpired(cfg, be) && sess != nil && sess.Addr != "" && daemonPID(cfg) != 0 &&
+	if sess := readSession(cfg.Paths.State); probe && !keptSessionUnusable(cfg, be) && sess != nil && sess.Addr != "" && daemonPID(cfg) != 0 &&
 		strings.HasPrefix(strings.TrimSpace(readFile(stPath(cfg, "client.endpoint"))), sess.Addr+"|") {
 		c, err := net.DialTimeout("tcp", sess.Addr, 6*time.Second)
 		if err != nil {
@@ -470,6 +471,10 @@ func (a *App) checkKept(ctx context.Context, f *fly.Fly, st fly.KeptState, add, 
 		return
 	case !st.OnFly:
 		addRaw(doctor.Warn, "kept node", k.App+" is recorded here but not in this login's list; a different login can hide an app that still bills", "satmux-flight node drop --forget")
+		return
+	}
+	if k.Damaged != nil {
+		addRaw(doctor.Warn, "kept node", fmt.Sprintf("%s has a lifecycle record that cannot be trusted, so its expiry is unknown and it is not used or probed: %v", k.App, k.Damaged), "satmux-flight node drop --forget")
 		return
 	}
 	if k.Expired(time.Now()) {

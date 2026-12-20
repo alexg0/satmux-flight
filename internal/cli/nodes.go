@@ -132,9 +132,14 @@ func printKept(a *App, f *fly.Fly, ctx context.Context, k fly.KeptState) bool {
 			state = "recorded here but not in this login's list (log in to the account that made it, or `satmux-flight node drop --forget` to forget the record)"
 		}
 		fmt.Fprintf(a.Out, "kept node:\n%s  %s\n", k.Recorded.App, state)
+		if k.Recorded.Damaged != nil {
+			fmt.Fprintf(a.Out, "  expiry unknown: its lifecycle record cannot be trusted (%v); it is not used or exported until `satmux-flight node drop --forget` clears it\n", k.Recorded.Damaged)
+		}
 		if k.OnFly {
 			end := "expires " + expiryText(k.Recorded.Expires)
-			if k.Recorded.Expired(time.Now()) {
+			if k.Recorded.Damaged != nil {
+				end = "expiry unknown"
+			} else if k.Recorded.Expired(time.Now()) {
 				end = "EXPIRED at " + expiryText(k.Recorded.Expires) + " and no longer used"
 			}
 			fmt.Fprintf(a.Out, "  %s port %d, machine %s; %s; %s; `satmux-flight node drop` deletes it now\n", k.Recorded.Host, k.Recorded.Port, f.KeptMachine(ctx, k.Recorded.App), fly.KeptIdleCost, end)

@@ -953,15 +953,23 @@ func TestForgetKeepsThePointerWhileTheIdCannotBeRemoved(t *testing.T) {
 // so a retry grants that authority instead of provisioning an app nothing will delete.
 func TestInterruptedCreateKeepsItsProposalUntilTheMakerIsArmed(t *testing.T) {
 	r := newRig(t)
-	maker := filepath.Join(r.f.dir(), lifecycleFile)
-	os.MkdirAll(filepath.Join(maker, "x"), 0o700)
+	// The state folder becomes read-only as soon as the create's id is recorded, which is just before the maker
+	// record is written (the first clock read after the create).
+	r.f.Now = func() time.Time {
+		if m, _ := filepath.Glob(filepath.Join(r.f.dir(), "id-satmux-kept-*")); len(m) > 0 {
+			os.Chmod(r.f.dir(), 0o500)
+		}
+		return r.now
+	}
+	t.Cleanup(func() { os.Chmod(r.f.dir(), 0o700) })
 	if _, _, err := r.f.Keep(context.Background(), keptKey(t)); err == nil {
 		t.Fatal("keep succeeded though the maker record could not be written")
 	}
+	os.Chmod(r.f.dir(), 0o700)
+	r.f.Now = func() time.Time { return r.now }
 	if p, _ := r.f.stamped(keptProposal); p == "" {
 		t.Fatal("the proposal was cleared before the maker record was written")
 	}
-	os.RemoveAll(maker)
 	k, _, err := r.f.Keep(context.Background(), keptKey(t))
 	if err != nil || !k.Maker || k.Expires.IsZero() {
 		t.Fatalf("retry: %+v %v", k, err)
@@ -978,6 +986,8 @@ func TestKeepDoesNotAdoptAKeptAppThisComputerDoesNotListAsOwned(t *testing.T) {
 	k := r.keep()
 	os.Remove(filepath.Join(r.f.dir(), "kept-app"))
 	os.Remove(filepath.Join(r.f.dir(), "owned-apps"))
+	os.Remove(filepath.Join(r.f.dir(), lifecycleFile)) // an app this computer made always has its record; a foreign one has none
+	os.Remove(filepath.Join(r.f.dir(), "id-"+k.App))
 	if _, created, err := r.f.Keep(context.Background(), keptKey(t)); err == nil || created {
 		t.Errorf("adopted %s without an owned record: created=%v err=%v", k.App, created, err)
 	}
@@ -1017,7 +1027,7 @@ func TestMakerAuthorityIsBoundToTheFlyId(t *testing.T) {
 	r.keep()
 	r.now = r.now.Add(DefaultKeptTTL + time.Minute)
 	t.Setenv("FAKE_ID_SUFFIX", "-replaced")
-	if pending, err := r.f.Reap(context.Background()); err != nil || r.count("apps destroy") != 0 {
+	if pending, err := r.f.Reap(context.Background()); r.count("apps destroy") != 0 {
 		t.Errorf("reap deleted an app it did not make: pending=%v err=%v", pending, err)
 	}
 	os.WriteFile(filepath.Join(r.f.dir(), "id-"+r.f.Kept().App), []byte("another\n"), 0o600)
@@ -1359,5 +1369,92 @@ func TestAnUnreadableLifecycleIsNeverTreatedAsAbsent(t *testing.T) {
 	}
 	if pending, err := r.f.Reap(context.Background()); err != nil || pending || r.count("apps destroy") != 1 {
 		t.Errorf("once readable the deletion was not done: pending=%v err=%v destroys=%d", pending, err, r.count("apps destroy"))
+	}
+}
+
+// Intent (reviewer finding): losing only the pointer must not let keep make a second app or overwrite the first
+// app's maker record, whether Fly's list shows the original app or hides it.
+func TestKeepAfterLosingOnlyThePointerNeverMakesASecondApp(t *testing.T) {
+	for name, hide := range map[string]bool{"app visible": false, "app hidden from this login": true} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			k := r.keep()
+			before := r.f.readFile(lifecycleFile)
+			if err := os.Remove(filepath.Join(r.f.dir(), "kept-app")); err != nil {
+				t.Fatal(err)
+			}
+			if hide {
+				os.WriteFile(filepath.Join(r.fake, "apps"), nil, 0o600)
+			}
+			spawned := r.spawn
+			got, created, err := r.f.Keep(context.Background(), keptKey(t))
+			if r.count("apps create") != 1 {
+				t.Fatalf("a second app was made:\n%s", strings.Join(r.calls(), "\n"))
+			}
+			if r.f.readFile(lifecycleFile) != before {
+				t.Error("the first app's lifecycle record was overwritten")
+			}
+			if r.f.Kept() == nil || r.f.Kept().App != k.App || !r.f.Kept().Maker {
+				t.Errorf("the pointer was not restored to the maker's node: %+v", r.f.Kept())
+			}
+			if r.spawn == spawned {
+				t.Error("the deletion owed was not scheduled again")
+			}
+			if hide && err == nil || !hide && (err != nil || created || got.App != k.App) {
+				t.Errorf("keep: %+v created=%v err=%v", got, created, err)
+			}
+			r.now = r.now.Add(DefaultKeptTTL + time.Minute)
+			pending, rerr := r.f.Reap(context.Background())
+			if hide && (!pending || rerr != nil || r.count("apps destroy") != 0) || !hide && (pending || r.count("apps destroy") != 1) {
+				t.Errorf("reap: pending=%v err=%v destroys=%d", pending, rerr, r.count("apps destroy"))
+			}
+		})
+	}
+}
+
+// Intent (captain: only the maker changes the deadline): a computer that imported the node and also holds the
+// same full relay key cannot move the node's deadline or provision it.
+func TestAnImporterWithTheSameFullKeyCannotKeepOrMoveTheDeadline(t *testing.T) {
+	a := newRig(t)
+	k := a.keep()
+	_, id := a.f.KeptID()
+	b := newRig(t)
+	sharedAccount(t, a, b)
+	if err := importWith(b.f, bundleFor(t, k, id, k.Host), keptKey(t)); err != nil {
+		t.Fatal(err)
+	}
+	before, calls := b.f.readFile(lifecycleFile), len(b.calls())
+	b.f.KeptFor = 24 * time.Hour
+	if _, _, err := b.f.Keep(context.Background(), keptKey(t)); err == nil || !strings.Contains(err.Error(), "not made by this computer") {
+		t.Errorf("an importer changed the node: %v", err)
+	}
+	if b.f.readFile(lifecycleFile) != before {
+		t.Error("the importer's record changed")
+	}
+	for _, c := range b.calls()[calls:] {
+		if strings.HasPrefix(c, "secrets import") || strings.HasPrefix(c, "deploy") || strings.HasPrefix(c, "ips allocate") {
+			t.Errorf("the importer ran %q", c)
+		}
+	}
+}
+
+// Intent (reviewer finding): a lifecycle record that names another app or Fly id, like an unreadable one, makes
+// the expiry unknown: the node is not used or exported on it, and an explicit forget stays available.
+func TestAConflictingLifecycleMakesTheExpiryUnknown(t *testing.T) {
+	r := newRig(t)
+	k := r.keep()
+	os.WriteFile(filepath.Join(r.f.dir(), lifecycleFile), []byte(`{"app":"`+k.App+`","id":"another","serving":1,"cleanup":1}`), 0o600)
+	if got := r.f.Kept(); got == nil || got.Damaged == nil || !got.Expires.IsZero() {
+		t.Fatalf("a conflicting record was not reported as unknown: %+v", got)
+	}
+	if _, err := r.f.Up(context.Background(), keptKey(t)); err == nil || !strings.Contains(err.Error(), "cannot be trusted") {
+		t.Errorf("up used a node whose expiry is unknown: %v", err)
+	}
+	if _, _, err := r.f.KeptSnapshot(); err == nil || !strings.Contains(err.Error(), "nothing is exported") {
+		t.Errorf("a bundle could be exported: %v", err)
+	}
+	app, id := r.f.KeptID()
+	if err := r.f.ForgetKept(app, id); err != nil || r.f.Kept() != nil {
+		t.Errorf("forget: %v", err)
 	}
 }
