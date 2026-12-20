@@ -15,8 +15,8 @@ import (
 
 // OffCmd undoes `up`.
 type OffCmd struct {
-	Delay string `arg:"" optional:"" help:"Delete the node after this long (default from config delete_after: 30m); 0 deletes now."`
-	Now   bool   `help:"Delete the node immediately."`
+	Delay string `arg:"" optional:"" help:"Delete a throwaway node after this long (default from config delete_after: 30m); 0 deletes now. A kept node is never deleted."`
+	Now   bool   `help:"Delete a throwaway node immediately."`
 	// Release clears the hold a failed start leaves on a node it did not confirm making, once you have dealt with it.
 	Release bool `help:"Clear the hold on a node a failed start kept for review, without ending it."`
 }

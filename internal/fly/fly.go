@@ -300,7 +300,11 @@ func (f *Fly) stamp(file, name string) error {
 // meanwhile. One that does not show yet also stays open; only the person's confirmation (ForgetUnconfirmed)
 // ends it, so an automatic retry can never repeat a create that may have happened.
 func (f *Fly) reconcile(rows [][2]string) (open string, appeared bool) {
-	p, _ := f.stamped("create-proposal")
+	return f.reconcileFile(rows, "create-proposal")
+}
+
+func (f *Fly) reconcileFile(rows [][2]string, file string) (open string, appeared bool) {
+	p, _ := f.stamped(file)
 	if p == "" {
 		return "", false
 	}
@@ -605,7 +609,7 @@ func (f *Fly) deploy(ctx context.Context, app, region string) error {
 		return err
 	}
 	build := f.Image == "build"
-	r := strings.NewReplacer("@APP@", app, "@REGION@", region, "@PORT@", strconv.Itoa(f.Port), "@MEM@", strconv.Itoa(f.memoryFor(app)))
+	r := strings.NewReplacer("@APP@", app, "@REGION@", region, "@PORT@", strconv.Itoa(f.portFor(app)), "@MEM@", strconv.Itoa(f.memoryFor(app)))
 	toml := r.Replace(tomlTmpl)
 	args := []string{"deploy", "-a", app, "--config", "fly.toml", "--ha=false", "--yes", "--regions", region}
 	if build {
@@ -623,7 +627,7 @@ func (f *Fly) deploy(ctx context.Context, app, region string) error {
 		if err := os.WriteFile(filepath.Join(bdir, "satmux-flight"), bin, 0o700); err != nil {
 			return err
 		}
-		if err := os.WriteFile(filepath.Join(bdir, "Dockerfile"), []byte(strings.ReplaceAll(dockerfile, "@PORT@", strconv.Itoa(f.Port))), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(bdir, "Dockerfile"), []byte(strings.ReplaceAll(dockerfile, "@PORT@", strconv.Itoa(f.portFor(app)))), 0o600); err != nil {
 			return err
 		}
 		toml += "\n[build]\n  dockerfile = \"Dockerfile\"\n"
@@ -972,6 +976,20 @@ func (f *Fly) Nodes(ctx context.Context) ([]Node, error) {
 	if err != nil {
 		return nil, err
 	}
+	return f.nodesFrom(rows), nil
+}
+
+// Overview lists the temp nodes and the kept node from one read of Fly's app list, so a failing second read can
+// never hide the temp nodes.
+func (f *Fly) Overview(ctx context.Context) ([]Node, KeptState, error) {
+	rows, err := f.appRows(ctx)
+	if err != nil {
+		return nil, KeptState{}, err
+	}
+	return f.nodesFrom(rows), f.keptStateFrom(rows), nil
+}
+
+func (f *Fly) nodesFrom(rows [][2]string) []Node {
 	cur := f.Current()
 	var out []Node
 	for _, r := range rows {
@@ -979,7 +997,7 @@ func (f *Fly) Nodes(ctx context.Context) ([]Node, error) {
 			out = append(out, Node{App: n, ID: r[1], Unverified: (f.owned(n) || n == cur) && f.idUnreadable(rows, n), Current: n == cur && f.sameApp(rows, n), Owned: f.owned(n) && f.sameApp(rows, n), Leftover: !(n == cur && f.sameApp(rows, n))})
 		}
 	}
-	return out, nil
+	return out
 }
 
 // DeleteLeftovers deletes the nodes the user confirmed, and only those. The caller lists leftovers, the user
@@ -1028,7 +1046,11 @@ func (f *Fly) createApp(ctx context.Context, existing []string, prefix, region, 
 	// The name is only a proposal until the create is confirmed: if flyctl dies after Fly made the app, the
 	// next up or off finds the proposal open and refuses to create another (see reconcile). A proposal
 	// never makes any app ours.
-	if err := f.stamp("create-proposal", app); err != nil {
+	proposal := "create-proposal"
+	if prefix == "satmux-kept" {
+		proposal = keptProposal // an interrupted kept create must never hold the temp lifecycle
+	}
+	if err := f.stamp(proposal, app); err != nil {
 		return "", err
 	}
 	if r := f.run(ctx, quick, "", "apps", "create", app, "--org", f.Org); r.err != nil {
@@ -1059,7 +1081,7 @@ func (f *Fly) createApp(ctx context.Context, existing []string, prefix, region, 
 	if err := f.writeFile(pointer, app); err != nil {
 		return "", err
 	}
-	_ = os.Remove(filepath.Join(f.dir(), "create-proposal"))
+	_ = os.Remove(filepath.Join(f.dir(), proposal))
 	return app, nil
 }
 

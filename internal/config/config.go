@@ -40,7 +40,7 @@ type Key struct {
 var Keys = []Key{
 	{"backend", String, "fly", "fly | ssh | manual | the name of a satmux-flight-backend-<name> plugin"},
 	{"duration", String, "5h", "auto-off after this long, e.g. 90m, 5h, 2h30m"},
-	{"delete_after", String, "30m", "delete the node this long after `off`; 0 deletes at once"},
+	{"delete_after", String, "30m", "delete a throwaway node this long after `off`; 0 deletes at once; a kept node is never deleted"},
 	{"port", Int, "8443", "port the relay listens on"},
 	{"carriers", Int, "4", "parallel connections to the relay"},
 	{"http_port", Int, "8118", "local HTTP proxy port"},

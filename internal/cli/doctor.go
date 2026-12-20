@@ -315,8 +315,8 @@ func (a *App) checkNode(cfg *config.Config, be backend.Backend, berr, login erro
 		}
 	}
 	if f, ok := be.(*fly.Fly); ok {
-		a.checkKept(ctx, f, add, addRaw)
-		if nodes, err := f.Nodes(ctx); err == nil {
+		nodes, kept, err := f.Overview(ctx)
+		if err == nil {
 			left := 0
 			for _, n := range nodes {
 				if n.Leftover {
@@ -326,6 +326,7 @@ func (a *App) checkNode(cfg *config.Config, be backend.Backend, berr, login erro
 			if left > 0 {
 				add(doctor.Warn, "leftover nodes", fmt.Sprintf("%d old satmux node(s) on Fly; a forgotten node costs up to about $4 a month", left), "satmux-flight nodes --delete")
 			}
+			a.checkKept(ctx, f, kept, add, addRaw)
 		}
 	}
 }
@@ -404,12 +405,7 @@ func (a *App) offerFixes(rep doctor.Report) {
 
 // checkKept reports the kept node, whether its port answers, and what it costs idle. Dialing the port wakes a
 // stopped machine for a few seconds, which is the point: it shows the node answers a first connection.
-func (a *App) checkKept(ctx context.Context, f *fly.Fly, add, addRaw adder) {
-	st, err := f.KeptState(ctx)
-	if err != nil {
-		addRaw(doctor.Warn, "kept node", err.Error(), "")
-		return
-	}
+func (a *App) checkKept(ctx context.Context, f *fly.Fly, st fly.KeptState, add, addRaw adder) {
 	for _, o := range st.Others {
 		add(doctor.Warn, "kept node elsewhere", o+" is in this Fly account but was not made by this computer; this tool never deletes it", "satmux-flight node import <bundle>")
 	}
@@ -425,7 +421,7 @@ func (a *App) checkKept(ctx context.Context, f *fly.Fly, add, addRaw adder) {
 		addRaw(doctor.Warn, "kept node", k.App+" is recorded here but missing on Fly", "satmux-flight node drop")
 		return
 	}
-	addRaw(doctor.OK, "kept node", fmt.Sprintf("%s %s port %d, machine %s; %s", k.App, k.Host, k.Port, st.Machine, fly.KeptIdleCost), "")
+	addRaw(doctor.OK, "kept node", fmt.Sprintf("%s %s port %d, machine %s; %s", k.App, k.Host, k.Port, f.KeptMachine(ctx, k.App), fly.KeptIdleCost), "")
 	pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if err := fly.ProbeKept(pctx, *k, 25*time.Second); err != nil {

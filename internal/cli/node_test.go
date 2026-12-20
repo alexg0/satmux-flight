@@ -2,9 +2,10 @@ package cli
 
 import (
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -82,7 +83,7 @@ func TestNodeExportImportRoundTripAndModes(t *testing.T) {
 		t.Errorf("export replaced a file: %d %s", code, errOut)
 	}
 	b, err := fly.ReadBundle(bundle)
-	if err != nil || b.App != app || b.Port != 8443 || !strings.HasPrefix(b.Address, "203.0.113.") || b.Token == "" || b.Pin == "" {
+	if err != nil || b.App != app || b.ID == "" || b.Port != 8443 || !strings.HasPrefix(b.Address, "203.0.113.") || b.Token == "" || b.Pin == "" {
 		t.Fatalf("bundle %+v %v", b, err)
 	}
 
@@ -177,22 +178,22 @@ func TestNodesListsKeptNodeApartAndDeleteSkipsIt(t *testing.T) {
 // Intent (captain): doctor shows the kept node, whether its port answers, and its idle cost.
 func TestDoctorShowsKeptNodePortAndCost(t *testing.T) {
 	home, app := keepNode(t)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	// The kept port is fixed, so the stand-in relay must hold 127.0.0.1:8443.
+	ln, err := net.Listen("tcp", "127.0.0.1:8443")
 	if err != nil {
-		t.Fatal(err)
+		t.Skipf("127.0.0.1:8443 is in use: %v", err)
 	}
 	defer ln.Close()
-	port := ln.Addr().(*net.TCPAddr).Port
 	ep := filepath.Join(stateDir(home), "fly", "kept-endpoint")
-	os.WriteFile(ep, []byte("127.0.0.1 "+strconv.Itoa(port)+"\n"), 0o600)
+	os.WriteFile(ep, []byte("127.0.0.1 8443\n"), 0o600)
 
 	cfg, _ := testApp().load(nil)
 	be, _ := testApp().buildBackend(cfg)
+	f := be.(*fly.Fly)
 	var got []doctor.Result
 	add := func(l doctor.Level, name, detail, fix string, _ ...string) {
 		got = append(got, doctor.Result{Level: l, Name: name, Detail: detail, Fix: fix})
 	}
-	testApp().checkKept(t.Context(), be.(*fly.Fly), add, add)
 	find := func(name string) doctor.Result {
 		for _, r := range got {
 			if r.Name == name {
@@ -202,18 +203,136 @@ func TestDoctorShowsKeptNodePortAndCost(t *testing.T) {
 		t.Fatalf("no %q result in %+v", name, got)
 		return doctor.Result{}
 	}
+	check := func() {
+		got = nil
+		_, st, err := f.Overview(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		testApp().checkKept(t.Context(), f, st, add, add)
+	}
+	check()
 	if r := find("kept node"); r.Level != doctor.OK || !strings.Contains(r.Detail, app) || !strings.Contains(r.Detail, "$2.30 a month") {
 		t.Errorf("kept node: %+v", r)
 	}
 	if r := find("kept node port"); r.Level != doctor.OK || !strings.Contains(r.Detail, "answers") {
 		t.Errorf("open port: %+v", r)
 	}
-
 	ln.Close() // the port stops answering
-	got = nil
-	testApp().checkKept(t.Context(), be.(*fly.Fly), add, add)
+	check()
 	if r := find("kept node port"); r.Level != doctor.Warn || !strings.Contains(r.Detail, "does not answer") {
 		t.Errorf("closed port: %+v", r)
+	}
+}
+
+// Intent (review): the doctor command itself shows the kept node and its port, and its shareable report leaves
+// no kept app name behind, for this computer's kept node or one made elsewhere.
+func TestDoctorCommandShowsKeptNodeAndRedactsItsNames(t *testing.T) {
+	home, app := keepNode(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:8443")
+	if err != nil {
+		t.Skipf("127.0.0.1:8443 is in use: %v", err)
+	}
+	defer ln.Close()
+	os.WriteFile(filepath.Join(stateDir(home), "fly", "kept-endpoint"), []byte("127.0.0.1 8443\n"), 0o600)
+	f, _ := os.OpenFile(filepath.Join(os.Getenv("FAKE_DIR"), "apps"), os.O_APPEND|os.O_WRONLY, 0o600)
+	f.WriteString("satmux-kept-sjc-aaaaaa\n")
+	f.Close()
+	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Write([]byte("Success"))
+	}))
+	defer web.Close()
+	t.Setenv("SATMUX_FLIGHT_CAPTIVE_URL", web.URL)
+	t.Setenv("SATMUX_FLIGHT_IPINFO_URL", web.URL)
+	_, out, _ := run("doctor")
+	for _, want := range []string{"kept node", app, "answers", "$2.30 a month", "satmux-kept-sjc-aaaaaa"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("doctor lacks %q:\n%s", want, out)
+		}
+	}
+	_, shared, _ := run("doctor", "--report")
+	for _, bad := range []string{app, "satmux-kept-sjc-aaaaaa", "127.0.0.1 "} {
+		if strings.Contains(shared, bad) {
+			t.Errorf("--report leaked %q:\n%s", bad, shared)
+		}
+	}
+	if !strings.Contains(shared, "kept node elsewhere") {
+		t.Errorf("--report lost the diagnostic:\n%s", shared)
+	}
+}
+
+// Intent (captain): a second Mac that imports the CLI-exported bundle reuses the node through the same backend
+// selection `up` uses, with no create, deploy or address request.
+func TestSecondMacReusesTheNodeAfterCLIImport(t *testing.T) {
+	_, app := keepNode(t)
+	bundle := filepath.Join(t.TempDir(), "b.json")
+	if code, _, errOut := run("node", "export", bundle); code != 0 {
+		t.Fatal(errOut)
+	}
+	home2 := setup(t)
+	if code, _, errOut := run("node", "import", bundle); code != 0 {
+		t.Fatal(errOut)
+	}
+	calls := filepath.Join(os.Getenv("FAKE_DIR"), "calls.log")
+	before, _ := os.ReadFile(calls)
+	cfg, err := testApp().load(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	be, _ := testApp().buildBackend(cfg)
+	key, _, err := keys.LoadOrCreate(cfg.Paths.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	temp, _ := upMode(false, false, nil)
+	be.(*fly.Fly).Temp = temp
+	ep, err := be.Up(t.Context(), key.Encode())
+	if err != nil || ep.ID != app || ep.Created || ep.Port != 8443 {
+		t.Fatalf("second Mac up: %+v %v (home %s)", ep, err, home2)
+	}
+	after, _ := os.ReadFile(calls)
+	for _, c := range strings.Split(string(after[len(before):]), "\n") {
+		for _, bad := range []string{"apps create", "deploy", "ips allocate", "secrets import"} {
+			if strings.HasPrefix(c, bad) {
+				t.Errorf("second Mac ran %q", c)
+			}
+		}
+	}
+}
+
+// Intent (captain): up --temp makes a throwaway node through the same backend selection, and a client that is
+// already running keeps its own kind of node; switching to the other kind is refused before any backend work.
+func TestUpModeSelection(t *testing.T) {
+	_, app := keepNode(t)
+	cfg, _ := testApp().load(nil)
+	be, _ := testApp().buildBackend(cfg)
+	key, _, _ := keys.LoadOrCreate(cfg.Paths.Key)
+	temp, err := upMode(true, false, nil)
+	if err != nil || !temp {
+		t.Fatalf("upMode(--temp) = %v %v", temp, err)
+	}
+	be.(*fly.Fly).Temp = temp
+	ep, err := be.Up(t.Context(), key.Encode())
+	if err != nil || !fly.NameRE.MatchString(ep.ID) || ep.ID == app {
+		t.Fatalf("up --temp: %+v %v", ep, err)
+	}
+	for name, c := range map[string]struct {
+		temp, working bool
+		old           *session
+		want          bool
+		refused       bool
+	}{
+		"fresh start":                 {false, false, nil, false, false},
+		"renew kept":                  {false, true, &session{ID: app}, false, false},
+		"renew temp stays temp":       {false, true, &session{ID: "satmux-temp-lhr-0a1b2c"}, true, false},
+		"--temp renews a temp node":   {true, true, &session{ID: "satmux-temp-lhr-0a1b2c"}, true, false},
+		"--temp while kept is in use": {true, true, &session{ID: app}, false, true},
+	} {
+		got, err := upMode(c.temp, c.working, c.old)
+		if (err != nil) != c.refused || (err == nil && got != c.want) {
+			t.Errorf("%s: upMode = %v, %v", name, got, err)
+		}
 	}
 }
 
@@ -224,4 +343,68 @@ func TestUpHelpListsTemp(t *testing.T) {
 	if !strings.Contains(out, "--temp") {
 		t.Errorf("up --help:\n%s", out)
 	}
+}
+
+// Intent (review): with no kept node, nodes prints exactly the temp-only listing it always did, and a failing
+// machine query on a kept node never withholds the temp listing.
+func TestNodesWithoutKeptNodeKeepsTheOriginalListing(t *testing.T) {
+	setup(t)
+	fakeFly(t, "ok")
+	os.WriteFile(filepath.Join(os.Getenv("FAKE_DIR"), "apps"), []byte("satmux-temp-lax-abcdef\n"), 0o600)
+	_, out, errOut := run("nodes")
+	want := "satmux-temp-lax-abcdef  leftover (not made by this tool: an older script or another computer)\n"
+	if out != want {
+		t.Errorf("listing changed:\n%q\nwant\n%q", out, want)
+	}
+	if !strings.Contains(errOut, "1 leftover node(s)") {
+		t.Errorf("cost hint lost: %s", errOut)
+	}
+
+	keepNode(t)
+	f, _ := os.OpenFile(filepath.Join(os.Getenv("FAKE_DIR"), "apps"), os.O_APPEND|os.O_WRONLY, 0o600)
+	f.WriteString("satmux-temp-lax-abcdef\n")
+	f.Close()
+	t.Setenv("FAKE_FAIL", "machine list")
+	code, out, _ := run("nodes")
+	if code != 0 || !strings.Contains(out, "satmux-temp-lax-abcdef") || !strings.Contains(out, "machine unknown") {
+		t.Errorf("a failed machine query hid the listing: %d\n%s", code, out)
+	}
+}
+
+// Intent (review): node drop does not guess when the session record is unreadable, and deletes nothing.
+func TestNodeDropFailsClosedOnAnUnreadableSession(t *testing.T) {
+	home, app := keepNode(t)
+	os.WriteFile(filepath.Join(stateDir(home), "session.json"), []byte("{broken"), 0o600)
+	if code, _, _ := run("node", "drop", "--yes"); code == 0 || !strings.Contains(fakeApps(t), app) {
+		t.Errorf("drop went ahead past an unreadable session (exit %d)", code)
+	}
+}
+
+// Intent (review): a failed import keeps the Mac's own key, and an unreadable key file is not taken for none.
+func TestNodeImportKeepsTheOwnKeyWhenItFails(t *testing.T) {
+	_, app := keepNode(t)
+	bundle := filepath.Join(t.TempDir(), "b.json")
+	run("node", "export", bundle)
+	f, _ := os.OpenFile(filepath.Join(os.Getenv("FAKE_DIR"), "apps"), os.O_TRUNC|os.O_WRONLY, 0o600)
+	f.WriteString(strings.Replace(app, "kept", "kept", 1) + "\n") // same name, but Fly now gives it another id
+	f.Close()
+	t.Setenv("FAKE_ID_SUFFIX", "-replaced")
+
+	home := setup(t)
+	cfgDir := filepath.Join(home, ".config", "satmux-flight")
+	os.MkdirAll(cfgDir, 0o700)
+	own, _, _ := keys.LoadOrCreate(filepath.Join(cfgDir, "psk"))
+	if code, _, errOut := run("node", "import", "--force", bundle); code == 0 || !strings.Contains(errOut, "id differs") {
+		t.Errorf("a replaced app was imported: %d %s", code, errOut)
+	}
+	if again, _, err := keys.LoadOrCreate(filepath.Join(cfgDir, "psk")); err != nil || again.Token != own.Token {
+		t.Errorf("the Mac's key changed on a failed import: %v", err)
+	}
+
+	t.Setenv("FAKE_ID_SUFFIX", "")
+	os.Chmod(filepath.Join(cfgDir, "psk"), 0) // unreadable, not absent
+	if code, _, errOut := run("node", "import", "--force", bundle); code == 0 || !strings.Contains(errOut, "cannot read") {
+		t.Errorf("an unreadable key was treated as absent: %d %s", code, errOut)
+	}
+	os.Chmod(filepath.Join(cfgDir, "psk"), 0o600)
 }

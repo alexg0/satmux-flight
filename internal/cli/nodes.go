@@ -30,7 +30,7 @@ func (n *NodesCmd) Run(a *App) error {
 	if err := f.Check(ctx); err != nil {
 		return err
 	}
-	nodes, err := f.Nodes(ctx)
+	nodes, kept, err := f.Overview(ctx)
 	if err != nil {
 		return err
 	}
@@ -59,17 +59,16 @@ func (n *NodesCmd) Run(a *App) error {
 			}
 		}
 	}
-	kept, err := f.KeptState(ctx)
-	if err != nil {
-		return err
-	}
-	if hasKept := printKept(a, kept); len(nodes) == 0 {
+	hasKept := printKept(a, f, ctx, kept)
+	if len(nodes) == 0 {
 		if !hasKept {
 			fmt.Fprintln(a.Out, "no satmux nodes on this Fly account")
 		}
 		return nil
 	}
-	fmt.Fprintln(a.Out, "temporary and leftover nodes:")
+	if hasKept { // with no kept node the listing is exactly what it was before kept nodes existed
+		fmt.Fprintln(a.Out, "temporary and leftover nodes:")
+	}
 	var left []string
 	var leftNodes []fly.Node
 	for _, nd := range nodes {
@@ -115,7 +114,7 @@ func (n *NodesCmd) Run(a *App) error {
 
 // printKept prints the kept node apart from the temporary ones, and says whether there was anything to print.
 // No kept node is ever listed as a leftover, so `nodes --delete` cannot offer it.
-func printKept(a *App, k fly.KeptState) bool {
+func printKept(a *App, f *fly.Fly, ctx context.Context, k fly.KeptState) bool {
 	printed := false
 	if k.Recorded != nil {
 		printed = true
@@ -128,7 +127,7 @@ func printKept(a *App, k fly.KeptState) bool {
 		}
 		fmt.Fprintf(a.Out, "kept node:\n%s  %s\n", k.Recorded.App, state)
 		if k.OnFly {
-			fmt.Fprintf(a.Out, "  %s port %d, machine %s; %s; `satmux-flight node drop` deletes it\n", k.Recorded.Host, k.Recorded.Port, k.Machine, fly.KeptIdleCost)
+			fmt.Fprintf(a.Out, "  %s port %d, machine %s; %s; `satmux-flight node drop` deletes it\n", k.Recorded.Host, k.Recorded.Port, f.KeptMachine(ctx, k.Recorded.App), fly.KeptIdleCost)
 		}
 	}
 	for _, o := range k.Others {

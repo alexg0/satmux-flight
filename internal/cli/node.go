@@ -91,28 +91,39 @@ type NodeDropCmd struct {
 	Yes bool `short:"y" help:"Do not ask."`
 }
 
-// Run deletes the node after asking, unless a client is running against it.
+// Run deletes the node after asking. The name and Fly id shown to the person are the ones deleted: after the
+// answer, under the state lock that `up` also holds, the client is looked for on the ports its own session
+// pinned, and DropKept refuses if the recorded node is no longer that app.
 func (n *NodeDropCmd) Run(a *App) error {
 	cfg, f, err := a.flyFor(map[string]string{"backend": "fly"})
 	if err != nil {
 		return err
 	}
-	k := f.Kept()
-	if k == nil {
+	app, id := f.KeptID()
+	if app == "" {
 		return usageErr("no kept node is recorded on this computer (`satmux-flight nodes` lists what is on Fly)")
 	}
-	if sess := readSession(cfg.Paths.State); sess != nil && sess.ID == k.App && daemonPID(cfg) != 0 {
-		return usageErr("the client is running against %s; run `satmux-flight off` first", k.App)
-	}
-	if !n.Yes && !askYes(a.In, a.Err, fmt.Sprintf("Delete the kept node %s? It will have to be made again with `node keep`. [y/N] ", k.App)) {
+	if !n.Yes && !askYes(a.In, a.Err, fmt.Sprintf("Delete the kept node %s? It will have to be made again with `node keep`. [y/N] ", app)) {
 		return &exitError{backend.ExitUsage, errors.New("nothing deleted")}
+	}
+	unlock, err := lockState(cfg)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	sess, serr := readSessionStrict(cfg.Paths.State)
+	if serr != nil {
+		return backend.Errf(backend.ExitBackend, unreadableHint(cfg), "%v; whether a client uses the kept node is unknown, so nothing was deleted", serr)
+	}
+	if sess != nil && sess.ID == app && daemonPIDAt(cfg, "127.0.0.1:"+sess.Pins["http_port"]) != 0 {
+		return usageErr("the client is running against %s; run `satmux-flight off` first", app)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	if err := f.Check(ctx); err != nil {
 		return err
 	}
-	msg, err := f.DropKept(ctx)
+	msg, err := f.DropKept(ctx, app, id)
 	if err != nil {
 		return err
 	}
@@ -151,7 +162,8 @@ func (n *NodeExportCmd) Run(a *App) error {
 	if path == "" {
 		path = "satmux-kept.json"
 	}
-	b := fly.Bundle{Version: 1, App: k.App, Address: k.Host, Port: k.Port, Token: key.Token, Pin: pin, Key: key.Encode()}
+	_, id := f.KeptID()
+	b := fly.Bundle{Version: 1, App: k.App, ID: id, Address: k.Host, Port: k.Port, Token: key.Token, Pin: pin, Key: key.Encode()}
 	if err := fly.WriteBundle(path, b, n.Force); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return usageErr("%s exists; choose another path or add --force", path)
@@ -185,30 +197,36 @@ func (n *NodeImportCmd) Run(a *App) error {
 	if pin, perr := key.Pin(); perr != nil || pin != b.Pin || key.Token != b.Token {
 		return usageErr("the bundle's token or pin does not match its key; it was not imported")
 	}
-	if rec := f.Kept(); rec != nil && rec.App != b.App {
-		return usageErr("this computer already has the kept node %s; run `satmux-flight node drop` first", rec.App)
-	}
-	old, oldErr := os.ReadFile(cfg.Paths.Key)
-	if oldErr == nil && strings.TrimSpace(string(old)) != b.Key && !n.Force {
-		return usageErr("this Mac already has a different relay key at %s; add --force to replace it (a node made with it becomes a leftover)", cfg.Paths.Key)
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	if err := a.ensureLogin(ctx, cfg, f); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(cfg.Paths.Key), 0o700); err != nil {
-		return err
-	}
-	if err := writeFileAtomic(cfg.Paths.Key, []byte(b.Key+"\n")); err != nil {
-		return fmt.Errorf("could not install the key: %w", err)
-	}
-	if err := f.ImportKept(ctx, b, b.Key); err != nil {
-		if oldErr == nil {
-			_ = writeFileAtomic(cfg.Paths.Key, old) // the key file goes back to what it was
-		} else {
-			_ = os.Remove(cfg.Paths.Key)
+	// install runs under the kept node's lock once Fly has confirmed the app and its id. A key file that cannot
+	// be read is never taken for an absent one.
+	install := func() (func() error, error) {
+		old, rerr := os.ReadFile(cfg.Paths.Key)
+		if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			return nil, fmt.Errorf("cannot read this Mac's relay key %s, so it was not replaced: %w", cfg.Paths.Key, rerr)
 		}
+		had := rerr == nil
+		if had && strings.TrimSpace(string(old)) != b.Key && !n.Force {
+			return nil, usageErr("this Mac already has a different relay key at %s; add --force to replace it (a node made with it becomes a leftover)", cfg.Paths.Key)
+		}
+		if err := os.MkdirAll(filepath.Dir(cfg.Paths.Key), 0o700); err != nil {
+			return nil, err
+		}
+		if err := writeFileAtomic(cfg.Paths.Key, []byte(b.Key+"\n")); err != nil {
+			return nil, fmt.Errorf("could not install the key: %w", err)
+		}
+		return func() error {
+			if had {
+				return writeFileAtomic(cfg.Paths.Key, old)
+			}
+			return os.Remove(cfg.Paths.Key)
+		}, nil
+	}
+	if err := f.ImportKept(ctx, b, install); err != nil {
 		return err
 	}
 	a.say(cfg, "imported the kept node %s at %s; `satmux-flight up` now uses it.", b.App, relayAddr(b.Address, b.Port))

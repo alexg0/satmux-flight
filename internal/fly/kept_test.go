@@ -2,6 +2,7 @@ package fly
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -10,6 +11,12 @@ import (
 	"testing"
 	"time"
 )
+
+func (r *rig) drop() (string, error) {
+	r.t.Helper()
+	app, id := r.f.KeptID()
+	return r.f.DropKept(context.Background(), app, id)
+}
 
 func (r *rig) keep() KeptInfo {
 	r.t.Helper()
@@ -177,18 +184,18 @@ func TestDropKeptDeletesOnlyTheRecordedApp(t *testing.T) {
 	r := newRig(t)
 	k := r.keep()
 	t.Setenv("FAKE_ID_SUFFIX", "-replaced") // the name now belongs to a different app
-	if _, err := r.f.DropKept(context.Background()); err == nil || r.count("apps destroy") != 0 {
+	if _, err := r.drop(); err == nil || r.count("apps destroy") != 0 {
 		t.Fatalf("a replaced app was deleted: %v", err)
 	}
 	t.Setenv("FAKE_ID_SUFFIX", "")
-	msg, err := r.f.DropKept(context.Background())
+	msg, err := r.drop()
 	if err != nil || !strings.Contains(msg, "deleted "+k.App) {
 		t.Fatalf("drop: %q %v", msg, err)
 	}
 	if len(r.apps()) != 0 || r.f.Kept() != nil || r.f.owned(k.App) {
 		t.Errorf("apps=%v kept=%v owned=%v", r.apps(), r.f.Kept(), r.f.owned(k.App))
 	}
-	if _, err := r.f.DropKept(context.Background()); err == nil {
+	if _, err := r.drop(); err == nil {
 		t.Error("dropping with nothing recorded must say so")
 	}
 }
@@ -197,7 +204,7 @@ func TestDropKeptForgetsAnAppAlreadyGoneFromFly(t *testing.T) {
 	r := newRig(t)
 	k := r.keep()
 	os.WriteFile(filepath.Join(r.fake, "apps"), nil, 0o600)
-	msg, err := r.f.DropKept(context.Background())
+	msg, err := r.drop()
 	if err != nil || !strings.Contains(msg, "already gone") || r.f.Kept() != nil || r.count("apps destroy") != 0 {
 		t.Errorf("%q %v kept=%v (app %s)", msg, err, r.f.Kept(), k.App)
 	}
@@ -265,7 +272,7 @@ func TestUpFallsBackToTempWhenKeptNodeIsGone(t *testing.T) {
 func TestBundleIsWrittenWithMode0600(t *testing.T) {
 	old := syscall.Umask(0)
 	defer syscall.Umask(old)
-	b := Bundle{Version: 1, App: "satmux-kept-lhr-0a1b2c", Address: "203.0.113.7", Port: 8443, Token: "tok", Pin: "pin", Key: "key"}
+	b := Bundle{Version: 1, App: "satmux-kept-lhr-0a1b2c", ID: "i", Address: "203.0.113.7", Port: 8443, Token: "tok", Pin: "pin", Key: "key"}
 	path := filepath.Join(t.TempDir(), "bundle.json")
 	if err := WriteBundle(path, b, false); err != nil {
 		t.Fatal(err)
@@ -290,14 +297,41 @@ func TestBundleIsWrittenWithMode0600(t *testing.T) {
 	if err != nil || got != b {
 		t.Errorf("round trip: %+v %v", got, err)
 	}
+	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(path), ".kept-bundle-*")); len(left) != 0 {
+		t.Errorf("staging files left behind: %v", left)
+	}
+}
+
+// Intent (review): a forced export never truncates the old file in place. A handle opened on the old file
+// keeps seeing the old bytes, so the new credentials are never readable through it.
+func TestForcedBundleReplacesTheFileAtomically(t *testing.T) {
+	b := Bundle{Version: 1, App: "satmux-kept-lhr-0a1b2c", ID: "i", Address: "203.0.113.7", Port: 8443, Token: "tok", Pin: "pin", Key: "key"}
+	path := filepath.Join(t.TempDir(), "bundle.json")
+	os.WriteFile(path, []byte("old\n"), 0o644)
+	old, _ := os.Open(path)
+	defer old.Close()
+	if err := WriteBundle(path, b, true); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := io.ReadAll(old); string(got) != "old\n" {
+		t.Errorf("the old file was modified in place: %q", got)
+	}
+	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o600 {
+		t.Errorf("mode %04o", fi.Mode().Perm())
+	}
+	if _, err := ReadBundle(t.TempDir()); err == nil {
+		t.Error("a directory was read as a bundle")
+	}
 }
 
 func TestReadBundleRefusesIncompleteOrMisnamedBundles(t *testing.T) {
 	dir := t.TempDir()
 	for name, content := range map[string]string{
 		"empty.json":   `{}`,
-		"temp.json":    `{"version":1,"app":"satmux-temp-lhr-0a1b2c","address":"1.2.3.4","port":8443,"token":"t","pin":"p","key":"k"}`,
+		"temp.json":    `{"version":1,"id":"i","app":"satmux-temp-lhr-0a1b2c","address":"1.2.3.4","port":8443,"token":"t","pin":"p","key":"k"}`,
 		"garbage.json": `not json`,
+		"noid.json":    `{"version":1,"app":"satmux-kept-lhr-0a1b2c","address":"1.2.3.4","port":8443,"token":"t","pin":"p","key":"k"}`,
+		"port.json":    `{"version":1,"id":"i","app":"satmux-kept-lhr-0a1b2c","address":"1.2.3.4","port":9000,"token":"t","pin":"p","key":"k"}`,
 	} {
 		p := filepath.Join(dir, name)
 		os.WriteFile(p, []byte(content), 0o600)
@@ -307,16 +341,25 @@ func TestReadBundleRefusesIncompleteOrMisnamedBundles(t *testing.T) {
 	}
 }
 
+// sharedAccount points b at a's stand-in Fly account, as a second Mac signed in to the same account would be.
+func sharedAccount(t *testing.T, a, b *rig) {
+	t.Helper()
+	t.Setenv("FAKE_DIR", a.fake)
+	b.fake = a.fake
+}
+
+func noInstall() (func() error, error) { return func() error { return nil }, nil }
+
 // Intent (captain): a second Mac shares the node. After import, up reuses it with the same key and creates
 // nothing; a node that is not in the account is refused.
 func TestImportKeptLetsASecondMacReuseTheNode(t *testing.T) {
 	a := newRig(t)
 	k := a.keep()
+	_, id := a.f.KeptID()
 	b := newRig(t)
-	t.Setenv("FAKE_DIR", a.fake) // the same Fly account
-	b.fake = a.fake
-	bundle := Bundle{Version: 1, App: k.App, Address: k.Host, Port: k.Port, Token: "t", Pin: "p", Key: testKey}
-	if err := b.f.ImportKept(context.Background(), bundle, testKey); err != nil {
+	sharedAccount(t, a, b)
+	bundle := Bundle{Version: 1, App: k.App, ID: id, Address: k.Host, Port: k.Port, Token: "t", Pin: "p", Key: testKey}
+	if err := b.f.ImportKept(context.Background(), bundle, noInstall); err != nil {
 		t.Fatal(err)
 	}
 	before := len(b.calls())
@@ -331,8 +374,126 @@ func TestImportKeptLetsASecondMacReuseTheNode(t *testing.T) {
 	}
 
 	c := newRig(t)
-	if err := c.f.ImportKept(context.Background(), bundle, testKey); err == nil || c.f.Kept() != nil {
+	os.WriteFile(filepath.Join(c.fake, "apps"), nil, 0o600)
+	if err := c.f.ImportKept(context.Background(), bundle, noInstall); err == nil || c.f.Kept() != nil {
 		t.Errorf("a node outside this account was imported: %v", err)
+	}
+}
+
+// Intent (review): a stale bundle must not make a replacement app deletable. The id in the bundle must be the
+// id Fly shows now; on a mismatch nothing is installed or recorded.
+func TestImportKeptRefusesAReplacementApp(t *testing.T) {
+	a := newRig(t)
+	k := a.keep()
+	_, id := a.f.KeptID()
+	bundle := Bundle{Version: 1, App: k.App, ID: id, Address: k.Host, Port: k.Port, Token: "t", Pin: "p", Key: testKey}
+	t.Setenv("FAKE_ID_SUFFIX", "-replaced")
+	b := newRig(t)
+	sharedAccount(t, a, b)
+	installed := false
+	err := b.f.ImportKept(context.Background(), bundle, func() (func() error, error) { installed = true; return nil, nil })
+	if err == nil || !strings.Contains(err.Error(), "id differs") || installed || b.f.Kept() != nil || b.f.readFile("id-"+k.App) != "" {
+		t.Errorf("err=%v installed=%v kept=%v", err, installed, b.f.Kept())
+	}
+}
+
+// Intent (review): import keeps the Mac's own key unless the whole import succeeds, and says if it cannot put
+// it back.
+func TestImportKeptRestoresTheKeyWhenRecordingFails(t *testing.T) {
+	a := newRig(t)
+	k := a.keep()
+	_, id := a.f.KeptID()
+	bundle := Bundle{Version: 1, App: k.App, ID: id, Address: k.Host, Port: k.Port, Token: "t", Pin: "p", Key: testKey}
+	b := newRig(t)
+	sharedAccount(t, a, b)
+	restored := false
+	os.MkdirAll(b.f.dir(), 0o700)
+	os.Mkdir(filepath.Join(b.f.dir(), "owned-apps"), 0o700) // recording the app as ours fails
+	err := b.f.ImportKept(context.Background(), bundle, func() (func() error, error) {
+		return func() error { restored = true; return nil }, nil
+	})
+	if err == nil || !restored || b.f.Kept() != nil {
+		t.Errorf("err=%v restored=%v kept=%v", err, restored, b.f.Kept())
+	}
+	b2 := newRig(t)
+	sharedAccount(t, a, b2)
+	os.MkdirAll(b2.f.dir(), 0o700)
+	os.Mkdir(filepath.Join(b2.f.dir(), "owned-apps"), 0o700)
+	err = b2.f.ImportKept(context.Background(), bundle, func() (func() error, error) {
+		return func() error { return os.ErrPermission }, nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "could not be put back") {
+		t.Errorf("a failed restore must be reported: %v", err)
+	}
+}
+
+// Intent (review): the kept node's port is fixed at 8443 whatever the temp-node port setting says.
+func TestKeptNodeAlwaysUsesPort8443(t *testing.T) {
+	r := newRig(t)
+	r.f.Port = 9000
+	k := r.keep()
+	toml, _ := os.ReadFile(filepath.Join(r.f.dir(), "fly.toml"))
+	if k.Port != 8443 || !strings.Contains(string(toml), "internal_port = 8443") {
+		t.Errorf("kept %+v\n%s", k, toml)
+	}
+	ep, err := r.f.Up(context.Background(), testKey)
+	if err != nil || ep.Port != 8443 || ep.ID != k.App {
+		t.Errorf("reuse: %+v %v", ep, err)
+	}
+	r.f.Temp = true
+	tmp, err := r.f.Up(context.Background(), testKey)
+	if err != nil || tmp.Port != 9000 {
+		t.Errorf("temp node must keep the configured port: %+v %v", tmp, err)
+	}
+}
+
+// Intent (review): reuse only reads. A kept node that lost its address or machine is reported, never repaired
+// by allocating or deploying during up.
+func TestUpReuseNeverAllocatesOrDeploys(t *testing.T) {
+	for name, remove := range map[string]string{"address": "ips-", "machine": "machines-"} {
+		r := newRig(t)
+		k := r.keep()
+		os.Remove(filepath.Join(r.fake, remove+k.App))
+		before := len(r.calls())
+		_, err := r.f.Up(context.Background(), testKey)
+		if err == nil || !strings.Contains(err.Error(), "node keep") {
+			t.Errorf("%s gone: %v", name, err)
+		}
+		for _, c := range r.calls()[before:] {
+			if strings.HasPrefix(c, "ips allocate") || strings.HasPrefix(c, "deploy") || strings.HasPrefix(c, "apps create") {
+				t.Errorf("%s gone: reuse ran %q", name, c)
+			}
+		}
+	}
+}
+
+// Intent (review): an interrupted kept create holds only the kept node. The temp lifecycle (up --temp, off,
+// nodes cleanup) goes on, and keep refuses to make a second kept app.
+func TestKeptProposalDoesNotHoldTempNodes(t *testing.T) {
+	r := newRig(t)
+	r.f.writeFile(keptProposal, "satmux-kept-lhr-aaaaaa "+itoa(r.now.Unix()))
+	if _, _, err := r.f.Keep(context.Background(), testKey); err == nil || r.count("apps create") != 0 {
+		t.Fatalf("keep must wait on its own proposal: %v", err)
+	}
+	r.f.Temp = true
+	ep, err := r.f.Up(context.Background(), testKey)
+	if err != nil || !NameRE.MatchString(ep.ID) {
+		t.Fatalf("a kept proposal blocked up --temp: %+v %v", ep, err)
+	}
+	if _, err := r.f.Down(context.Background(), 0); err != nil {
+		t.Errorf("a kept proposal blocked off: %v", err)
+	}
+}
+
+// Intent (review): and the other way round, a temp proposal does not hold the kept node's recovery file.
+func TestInterruptedKeptCreateWritesTheKeptProposal(t *testing.T) {
+	r := newRig(t)
+	t.Setenv("FAKE_CREATE_AMBIG", "1")
+	if _, _, err := r.f.Keep(context.Background(), testKey); err == nil {
+		t.Fatal("expected the ambiguous create to fail")
+	}
+	if r.f.readFile(keptProposal) == "" || r.f.readFile("create-proposal") != "" {
+		t.Errorf("proposals: kept=%q temp=%q", r.f.readFile(keptProposal), r.f.readFile("create-proposal"))
 	}
 }
 
@@ -342,8 +503,31 @@ func TestKeptStateListsRecordedAndForeignNodesApart(t *testing.T) {
 	f, _ := os.OpenFile(filepath.Join(r.fake, "apps"), os.O_APPEND|os.O_WRONLY, 0o600)
 	f.WriteString("satmux-kept-sjc-aaaaaa\n")
 	f.Close()
-	st, err := r.f.KeptState(context.Background())
-	if err != nil || st.Recorded == nil || st.Recorded.App != k.App || !st.OnFly || st.Machine != "stopped" || len(st.Others) != 1 || st.Others[0] != "satmux-kept-sjc-aaaaaa" {
-		t.Errorf("%+v %v", st, err)
+	nodes, st, err := r.f.Overview(context.Background())
+	if err != nil || len(nodes) != 0 || st.Recorded == nil || st.Recorded.App != k.App || !st.OnFly || len(st.Others) != 1 || st.Others[0] != "satmux-kept-sjc-aaaaaa" {
+		t.Errorf("%+v %+v %v", nodes, st, err)
+	}
+	if m := r.f.KeptMachine(context.Background(), k.App); m != "stopped" {
+		t.Errorf("machine %q", m)
+	}
+	t.Setenv("FAKE_FAIL", "machine list") // a failed machine query must not hide anything else
+	if m := r.f.KeptMachine(context.Background(), k.App); m != "unknown" {
+		t.Errorf("machine %q", m)
+	}
+}
+
+// Intent (review): drop deletes only the app and id the person confirmed; if the record changed meanwhile,
+// nothing is deleted.
+func TestDropKeptRefusesAnUnconfirmedTarget(t *testing.T) {
+	r := newRig(t)
+	k := r.keep()
+	if _, err := r.f.DropKept(context.Background(), "satmux-kept-sjc-aaaaaa", "id-satmux-kept-sjc-aaaaaa"); err == nil {
+		t.Error("another name was dropped")
+	}
+	if _, err := r.f.DropKept(context.Background(), k.App, "id-other"); err == nil {
+		t.Error("another id was dropped")
+	}
+	if r.count("apps destroy") != 0 || len(r.apps()) != 1 {
+		t.Errorf("an unconfirmed target was deleted; apps=%v", r.apps())
 	}
 }

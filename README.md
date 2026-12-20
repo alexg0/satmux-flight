@@ -1,7 +1,8 @@
 # satmux-flight
 
 One command to make airplane Wi-Fi usable. It starts a throwaway [satmux](https://github.com/Th0rgal/satmux) relay on
-[Fly.io](https://fly.io) near the plane's internet exit, routes your Mac through it, and deletes the relay after you land.
+[Fly.io](https://fly.io) near the plane's internet exit, routes your Mac through it, and deletes the relay after you land. (If you opt into a
+[kept node](#the-kept-node), it reuses that one instead, and it stays until you drop it.)
 
 ```
 satmux-flight up        # on or before your flight
@@ -16,7 +17,8 @@ creates and deletes the relay, checks your Fly login, points your Mac, git and `
 
 It does:
 
-- create one small Fly Machine for you (one shared CPU, 256 MB, one dedicated IPv4) and delete it after you land;
+- create one small Fly Machine for you (one shared CPU, 256 MB, one dedicated IPv4) and delete it after you land,
+  unless you chose a kept node, which stays until `node drop`;
 - run satmux's relay on it and its client on your Mac, over TLS 1.3 with a pinned key;
 - turn on the macOS proxies for every network service except Tailscale, plus git and `gh`, only after a test fetch
   through the relay works, and restore every value exactly when you turn it off;
@@ -135,15 +137,15 @@ up with a different relay key is left untouched; `up` says so and tells you to r
 Before the Mac is routed, `up` checks that the client it started holds the proxy ports (using `lsof`); where `lsof` is
 missing it still starts the client for `--env` and `--no-route`, but refuses to route the Mac. Without `lsof`, `status` (main line `UNVERIFIED`) and `doctor` show that an answer on the client port could not be confirmed as this tool's client (neither down nor ready), `bench` and `doctor --fetch` fetch nothing through it, and the background supervisor neither counts it as a restart nor turns the session off because of it. A Fly app or address
 request whose result is not yet visible stays pending: later `up` runs wait instead of making a second one, and
-only `nodes --delete` forgets an unconfirmed create, after ten minutes and on its own yes/no question (`--yes` answers it); an app that later appears under a proposed name is never adopted, only offered for deletion. Fly apps are deleted only while they still have the
+only `nodes --delete` forgets an unconfirmed create of a throwaway node, after ten minutes (an interrupted `node keep` is tracked separately and never holds throwaway nodes) and on its own yes/no question (`--yes` answers it); an app that later appears under a proposed name is never adopted, only offered for deletion. Fly apps are deleted only while they still have the
 id recorded when this tool created them.
 
 Join the Wi-Fi and pass its sign-in page first. Running `up` again in the air reuses the node and cancels a pending
 delete. `satmux-flight status` shows the client, the node, the proxies and the time left.
 
 ```
-satmux-flight off          # restore settings, stop the client, delete the node in 30 minutes
-satmux-flight off 0        # ... or delete it now
+satmux-flight off          # restore settings, stop the client, delete a throwaway node in 30 minutes
+satmux-flight off 0        # ... or delete it now; a kept node is never deleted by off
 ```
 
 `off` ends the session that `up` started, on the same backend, even if you changed the config or flags since. It restores
@@ -226,8 +228,9 @@ launchd = false        # launchd proxy variables, for GUI apps
 ```
 
 The relay key is `~/.config/satmux-flight/psk`, mode 0600, made on first `up`. State, pids and logs are in
-`~/.local/state/satmux-flight`. Delete the key file and the next `up` makes a new one; the node is then re-keyed, never
-duplicated.
+`~/.local/state/satmux-flight`. Delete the key file and the next `up` makes a new one; a throwaway node is then re-keyed, never
+duplicated. A kept node keeps its old key, so `up` makes a throwaway node instead until you `node import` the kept node's
+bundle.
 
 ## The kept node
 
@@ -238,24 +241,27 @@ nothing changes.
 ```sh
 satmux-flight node keep            # create it (or adopt the one this Mac already has)
 satmux-flight node keep --region lhr   # pick the region; or set fly.kept_region. Only used at creation.
-satmux-flight up                   # reuses it while this Mac's relay key is the one it was set up with
+satmux-flight up                   # reuses it, read-only, while this Mac's relay key is the one it was set up with
 satmux-flight up --temp            # a throwaway node anyway; the kept node is not touched
 satmux-flight node drop            # delete it (asks first; --yes for scripts)
 ```
 
 It is one Fly app named `satmux-kept-<region>-<6 hex>` running the same relay on port 8443: one `shared-cpu-1x` machine
-with 256 MB that Fly stops when idle and starts again on the first connection, and one dedicated IPv4 address. `off`, the
+with 256 MB (port 8443, whatever `port` says) that Fly stops when idle and starts again on the first connection, and one dedicated IPv4 address. `off`, the
 delayed delete and the overdue-node reaper never delete it, and neither does `nodes --delete`; only `node drop` does. If
 `up` finds the kept node set up with another relay key, it makes a throwaway node and leaves the kept one alone.
+Reuse never allocates an address or deploys a machine: if either is missing, `up` says so and `node keep` repairs it. A
+client that is already running keeps its kind of node; `off` first to switch between kept and `--temp`.
 
 **Cost.** About $2.30 a month while idle: $2 for the IPv4 address plus the stopped machine's disk. Each hour the machine
 runs adds about 0.3 cent. `satmux-flight node drop` ends all of it; `nodes` and `doctor` show whether one is still there.
 `doctor` also opens a connection to the node's port, which wakes the machine for a few seconds, to show that it answers.
 
-**Sharing it.** `node export` writes `satmux-kept.json` (mode 0600) with the address, port, relay token, pinned key and the
-relay key itself. On a second Mac run `node import satmux-kept.json` in the same Fly account: it installs the key and
+**Sharing it.** `node export` writes `satmux-kept.json` (mode 0600) with the address, port, relay token, pinned key, the app's Fly id
+and the relay key itself. On a second Mac run `node import satmux-kept.json` in the same Fly account: it installs the key and
 `up` there reuses the node. The file is a credential; move it only over a channel you trust and delete it afterwards.
-`import` refuses a file that other users can read, and will not replace a different relay key on that Mac without `--force`.
+`import` refuses a file that other users can read, an app whose Fly id differs from the bundle's (a stale bundle), and will
+not replace a different relay key on that Mac without `--force`; a failed import leaves the Mac's key as it was.
 
 ## Backends
 
@@ -263,8 +269,8 @@ Every backend answers five verbs: `check`, `up` (prints `ENDPOINT <host> <port> 
 `destroy`. The relay key goes to `up` on stdin, never in arguments or logs.
 
 - **fly** (default): one `shared-cpu-1x` machine with 256 MB that stops when idle, one dedicated IPv4, an app named
-  `satmux-temp-<region>-<6 hex>`. Never a second app while one exists. Only apps this tool created are deleted
-  automatically. `fly.region = "auto"` picks the nearest of Fly's provisionable regions to your internet exit. Fly's own
+  `satmux-temp-<region>-<6 hex>`, or a kept node (see above). Never a second app while one exists. Only apps this tool
+  created are deleted automatically, and never the kept node. `fly.region = "auto"` picks the nearest of Fly's provisionable regions to your internet exit. Fly's own
   error text is shown, with a hint when the account has no payment method.
 - **ssh**: a Linux server you already have. It copies the relay and key over ssh, starts the relay with `nohup`, checks the
   port, and `off` only stops it. It never deletes or reboots the host. If your laptop is not Linux, set `ssh.binary` to a
@@ -310,7 +316,7 @@ Start with `satmux-flight doctor`. Common cases:
 ## Privacy
 
 - The relay can read plain HTTP traffic and see the host names of HTTPS traffic you send through it, as any proxy can.
-  HTTPS contents stay encrypted end to end. The relay is yours, on your Fly account, and is deleted after your flight.
+  HTTPS contents stay encrypted end to end. The relay is yours, on your Fly account, and is deleted after your flight (a kept node stays until you drop it).
 - The link to the relay is TLS 1.3 with the relay's key pinned in your key file.
 - Region `auto` asks `ipinfo.io` which network and city your traffic leaves from, which tells that service your current
   public IP address. Pin a region (`config set fly.region lhr`) to skip it. `doctor` makes the same lookup, and also asks

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -26,6 +27,21 @@ const KeptIdleCost = "about $2.30 a month idle: $2 for the IPv4 address plus sto
 
 // keptMemoryMB is fixed: the kept node is one shared-cpu-1x machine with 256 MB whatever fly.memory_mb says.
 const keptMemoryMB = 256
+
+// keptPort is the kept node's relay port. It is fixed, whatever the temp-node `port` setting says, so the
+// address a bundle advertises is always the one the machine listens on.
+const keptPort = 8443
+
+// keptProposal records an unconfirmed kept create. It is a file of its own so that an interrupted `node keep`
+// never holds the temporary nodes' create, delete or cleanup.
+const keptProposal = "kept-create-proposal"
+
+func (f *Fly) portFor(app string) int {
+	if KeptNameRE.MatchString(app) {
+		return keptPort
+	}
+	return f.Port
+}
 
 func (f *Fly) memoryFor(app string) int {
 	if KeptNameRE.MatchString(app) {
@@ -50,13 +66,9 @@ func (f *Fly) Kept() *KeptInfo {
 	}
 	k := &KeptInfo{App: app}
 	if fs := strings.Fields(f.readFile("kept-endpoint")); len(fs) == 2 {
-		if p, err := strconv.Atoi(fs[1]); err == nil {
-			k.Host, k.Port = fs[0], p
-		}
+		k.Host = fs[0]
 	}
-	if k.Port == 0 {
-		k.Port = f.Port
-	}
+	k.Port = keptPort
 	return k
 }
 
@@ -95,21 +107,30 @@ func (f *Fly) upKept(ctx context.Context, rows [][2]string, key string) (ep back
 		f.logf("the kept node %s uses a different relay key than this Mac's; making a temporary node (`satmux-flight node import` shares the kept node's key)", k.App)
 		return ep, false, nil
 	}
-	if k.Port != f.Port {
-		e := backend.Errf(backend.ExitUsage, "set port back to "+strconv.Itoa(k.Port)+", or use `satmux-flight up --temp`",
-			"the kept node %s listens on port %d, not %d", k.App, k.Port, f.Port)
+	f.logf("reusing the kept node %s", k.App)
+	// Reuse only reads: allocating an address or deploying a machine here could bill for a replacement and
+	// would invalidate exported bundles, so a missing resource is reported and `node keep` is the way to repair it.
+	missing := func(what string) (backend.Endpoint, bool, error) {
+		e := backend.Errf(backend.ExitBackend, "run `satmux-flight node keep` to repair it, or `satmux-flight up --temp` for a throwaway node",
+			"the kept node %s has %s", k.App, what)
 		e.Untouched = true
 		return ep, false, e
 	}
-	f.logf("reusing the kept node %s", k.App)
-	ip, err := f.provision(ctx, k.App, regionOf(k.App), key)
+	ip, err := f.ipv4(ctx, k.App)
 	if err != nil {
 		return ep, false, err
 	}
-	if ip != k.Host {
-		_ = f.writeKeptEndpoint(ip, k.Port)
+	if ip == "" {
+		return missing("no IPv4 address")
 	}
-	return backend.Endpoint{Host: ip, Port: k.Port, ID: k.App}, true, nil
+	states, err := f.machineStates(ctx, k.App)
+	if err != nil {
+		return ep, false, err
+	}
+	if !healthy(states) {
+		return missing("no runnable machine")
+	}
+	return backend.Endpoint{Host: ip, Port: keptPort, ID: k.App}, true, nil
 }
 
 // Keep creates the kept node, or finishes and returns the one this computer already has. It never makes a
@@ -125,8 +146,8 @@ func (f *Fly) Keep(ctx context.Context, key string) (k KeptInfo, created bool, e
 	if err != nil {
 		return k, false, err // cannot see Fly: never guess "none" and create a duplicate
 	}
-	if open, appeared := f.reconcile(rows); open != "" {
-		return k, false, unverified(open, appeared)
+	if open, appeared := f.reconcileFile(rows, keptProposal); open != "" {
+		return k, false, keptUnverified(open, appeared)
 	}
 	var existing []string
 	for _, r := range rows {
@@ -184,15 +205,15 @@ func (f *Fly) Keep(ctx context.Context, key string) (k KeptInfo, created bool, e
 	if err != nil {
 		return k, created, err
 	}
-	if err := f.writeKeptEndpoint(ip, f.Port); err != nil {
+	if err := f.writeKeptEndpoint(ip, keptPort); err != nil {
 		return k, created, err
 	}
-	return KeptInfo{App: app, Host: ip, Port: f.Port}, created, nil
+	return KeptInfo{App: app, Host: ip, Port: keptPort}, created, nil
 }
 
-// DropKept deletes the recorded kept node, only if Fly still shows the app with the id recorded when it was
-// made or imported. A node that is already gone from Fly is just forgotten.
-func (f *Fly) DropKept(ctx context.Context) (string, error) {
+// DropKept deletes the kept node the caller confirmed (name and recorded Fly id, from KeptID), only if it is
+// still the recorded one and Fly still shows the app with that id. A node that is already gone from Fly is just forgotten.
+func (f *Fly) DropKept(ctx context.Context, app, id string) (string, error) {
 	unlock, err := f.lock()
 	if err != nil {
 		return "", err
@@ -201,6 +222,10 @@ func (f *Fly) DropKept(ctx context.Context) (string, error) {
 	k := f.Kept()
 	if k == nil {
 		return "", backend.Errf(backend.ExitUsage, "", "no kept node is recorded on this computer")
+	}
+	if k.App != app || f.readFile("id-"+app) != id || id == "" {
+		return "", backend.Errf(backend.ExitUsage, "run `satmux-flight node drop` again",
+			"the kept node changed since you were asked about %s; nothing was deleted", app)
 	}
 	rows, err := f.appRows(ctx)
 	if err != nil {
@@ -226,15 +251,41 @@ func (f *Fly) DropKept(ctx context.Context) (string, error) {
 	return k.App + " was already gone from Fly; forgot it", nil
 }
 
+// KeptID is the recorded kept node's name and the Fly id recorded for it, which `node drop` confirms with the
+// person and DropKept then requires.
+func (f *Fly) KeptID() (app, id string) {
+	if k := f.Kept(); k != nil {
+		return k.App, f.readFile("id-" + k.App)
+	}
+	return "", ""
+}
+
+// keptUnverified is the error for an open kept proposal. Nothing here deletes an app this tool cannot prove it made.
+func keptUnverified(open string, appeared bool) error {
+	if appeared {
+		return backend.Errf(backend.ExitBackend, "if that app is yours, import its bundle with `satmux-flight node import`, or delete it with `fly apps destroy "+open+"`, and remove the file kept-create-proposal from the fly folder of the state directory",
+			"an app named %s exists, but this tool cannot prove it made it, so it is neither used nor deleted", open)
+	}
+	return backend.Errf(backend.ExitBackend, "wait a few minutes and run `satmux-flight node keep` again; if the app never appears, remove the file kept-create-proposal from the fly folder of the state directory after ten minutes",
+		"an earlier create of %s was not confirmed; no second kept app is made until it is", open)
+}
+
 // ImportKept records an existing kept app as this computer's, from a bundle made on another one. The app must
-// be in this Fly account. key must be the bundle's relay key, already installed as this Mac's key file.
-func (f *Fly) ImportKept(ctx context.Context, b Bundle, key string) error {
+// be in this Fly account with the very id the bundle was exported with, so a stale bundle can never make a
+// replacement app eligible for `node drop`. Under the lock, once the app is verified, install puts the bundle's
+// key in place and returns a function that puts the old one back; if any later step fails the key is restored
+// and a restore failure is reported with the cause.
+func (f *Fly) ImportKept(ctx context.Context, b Bundle, install func() (restore func() error, err error)) (err error) {
 	unlock, err := f.lock()
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	if rec := f.Kept(); rec != nil && rec.App != b.App {
+	if b.Port != keptPort {
+		return backend.Errf(backend.ExitUsage, "", "the bundle's port is %d; the kept node's port is %d", b.Port, keptPort)
+	}
+	rec := f.Kept()
+	if rec != nil && rec.App != b.App {
 		return backend.Errf(backend.ExitUsage, "run `satmux-flight node drop` first",
 			"this computer already has the kept node %s", rec.App)
 	}
@@ -252,16 +303,35 @@ func (f *Fly) ImportKept(ctx context.Context, b Bundle, key string) error {
 		return backend.Errf(backend.ExitBackend, "log in to the Fly account that owns it",
 			"%s is not in this Fly account, or Fly gave no id for it", b.App)
 	}
+	if id != b.ID {
+		return backend.Errf(backend.ExitBackend, "export a fresh bundle from the computer that made the node",
+			"%s in this Fly account is not the app the bundle was made for (its id differs); nothing was changed", b.App)
+	}
+	restore, err := install()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err == nil {
+			return
+		}
+		if rec == nil {
+			f.forgetKept(b.App)
+		}
+		if rerr := restore(); rerr != nil {
+			err = fmt.Errorf("%w; and the earlier relay key could not be put back: %v", err, rerr)
+		}
+	}()
 	if err := f.recordID(b.App, id); err != nil {
 		return err
 	}
 	if err := f.addOwned(b.App); err != nil {
 		return err
 	}
-	if err := f.writeFile("key-"+b.App, keyHash(key)); err != nil {
+	if err := f.writeFile("key-"+b.App, keyHash(b.Key)); err != nil {
 		return err
 	}
-	if err := f.writeKeptEndpoint(b.Address, b.Port); err != nil {
+	if err := f.writeKeptEndpoint(b.Address, keptPort); err != nil {
 		return err
 	}
 	return f.writeFile("kept-app", b.App)
@@ -272,45 +342,37 @@ type KeptState struct {
 	Recorded   *KeptInfo
 	OnFly      bool     // listed with the recorded id
 	Unverified bool     // listed, but an id is missing here or on Fly
-	Machine    string   // machine states, when OnFly
 	Others     []string // kept-named apps in the account that this computer did not make
 }
 
-// KeptState reads the kept node's state from Fly.
-func (f *Fly) KeptState(ctx context.Context) (KeptState, error) {
+// keptStateFrom reads the kept node's state from an app list already read.
+func (f *Fly) keptStateFrom(rows [][2]string) KeptState {
 	var st KeptState
-	rows, err := f.appRows(ctx)
-	if err != nil {
-		return st, err
-	}
 	st.Recorded = f.Kept()
 	for _, r := range rows {
 		n := r[0]
-		if !KeptNameRE.MatchString(n) {
-			continue
-		}
-		if st.Recorded != nil && n == st.Recorded.App {
-			continue
-		}
-		st.Others = append(st.Others, n)
-	}
-	if st.Recorded == nil {
-		return st, nil
-	}
-	app := st.Recorded.App
-	st.Unverified = f.idUnreadable(rows, app)
-	st.OnFly = !st.Unverified && f.sameApp(rows, app)
-	if st.OnFly {
-		states, err := f.machineStates(ctx, app)
-		if err != nil {
-			return st, err
-		}
-		st.Machine = strings.Join(states, ",")
-		if st.Machine == "" {
-			st.Machine = "none"
+		if KeptNameRE.MatchString(n) && (st.Recorded == nil || n != st.Recorded.App) {
+			st.Others = append(st.Others, n)
 		}
 	}
-	return st, nil
+	if st.Recorded != nil {
+		st.Unverified = f.idUnreadable(rows, st.Recorded.App)
+		st.OnFly = !st.Unverified && f.sameApp(rows, st.Recorded.App)
+	}
+	return st
+}
+
+// KeptMachine names the kept machine's states for display. It is best effort: "unknown" when Fly cannot say,
+// so a failed machine query never hides anything else.
+func (f *Fly) KeptMachine(ctx context.Context, app string) string {
+	states, err := f.machineStates(ctx, app)
+	switch {
+	case err != nil:
+		return "unknown"
+	case len(states) == 0:
+		return "none"
+	}
+	return strings.Join(states, ",")
 }
 
 // ProbeKept opens a raw TCP connection to the kept node's relay port. Fly starts a stopped machine on it, so
@@ -329,10 +391,12 @@ func ProbeKept(ctx context.Context, k KeptInfo, timeout time.Duration) error {
 
 // Bundle is what the router or a second Mac needs to reach the kept node. Key is the whole relay key (the
 // certificate, its private key and the token) in the form of the key file, so a second Mac that imports it
-// holds the key the node was set up with; Pin and Token are the parts a client alone checks.
+// holds the key the node was set up with; Pin and Token are the parts a client alone checks. ID is the Fly id
+// of the app at export time: import refuses an app whose id differs.
 type Bundle struct {
 	Version int    `json:"version"`
 	App     string `json:"app"`
+	ID      string `json:"id"`
 	Address string `json:"address"`
 	Port    int    `json:"port"`
 	Token   string `json:"token"`
@@ -340,50 +404,63 @@ type Bundle struct {
 	Key     string `json:"key"`
 }
 
-// WriteBundle writes b to path with mode 0600, never replacing an existing file unless force is set. The mode
-// is set on the open descriptor, so a loose umask never widens it and the secrets are never briefly readable.
+// WriteBundle writes b to path with mode 0600. The bytes are staged in a 0600 file of their own and published
+// in one step, so a reader never sees a partial file, an old file is never truncated into new credentials, and
+// without force an existing file is never replaced.
 func WriteBundle(path string, b Bundle, force bool) error {
 	data, err := json.MarshalIndent(b, "", "  ")
 	if err != nil {
 		return err
 	}
-	flags := os.O_WRONLY | os.O_CREATE | os.O_EXCL
-	if force {
-		flags = os.O_WRONLY | os.O_CREATE | os.O_TRUNC
-	}
-	fh, err := os.OpenFile(path, flags, 0o600)
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".kept-bundle-*")
 	if err != nil {
 		return err
 	}
-	if err := fh.Chmod(0o600); err != nil {
-		fh.Close()
+	defer os.Remove(tmp.Name())
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
 		return err
 	}
-	if _, err := fh.Write(append(data, '\n')); err != nil {
-		fh.Close()
+	if _, err := tmp.Write(append(data, '\n')); err != nil {
+		tmp.Close()
 		return err
 	}
-	return fh.Close()
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if force {
+		return os.Rename(tmp.Name(), path)
+	}
+	return os.Link(tmp.Name(), path) // fails if path exists
 }
 
-// ReadBundle reads a bundle. A file that other users can read is refused: it holds the relay token.
+// ReadBundle reads a bundle. The mode check and the read use the same open file, which must be a regular file
+// that other users cannot read: it holds the relay token.
 func ReadBundle(path string) (Bundle, error) {
 	var b Bundle
-	fi, err := os.Stat(path)
+	fh, err := os.Open(path)
 	if err != nil {
 		return b, err
+	}
+	defer fh.Close()
+	fi, err := fh.Stat()
+	if err != nil {
+		return b, err
+	}
+	if !fi.Mode().IsRegular() {
+		return b, fmt.Errorf("%s is not a regular file", path)
 	}
 	if fi.Mode().Perm()&0o077 != 0 {
 		return b, fmt.Errorf("%s is readable by other users (mode %04o); run chmod 600 on it first, and treat its secrets as exposed if it was ever shared that way", path, fi.Mode().Perm())
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := io.ReadAll(io.LimitReader(fh, 1<<20))
 	if err != nil {
 		return b, err
 	}
 	if err := json.Unmarshal(raw, &b); err != nil {
 		return b, fmt.Errorf("%s is not a kept-node bundle: %w", path, err)
 	}
-	if b.Version != 1 || !KeptNameRE.MatchString(b.App) || b.Address == "" || b.Port < 1 || b.Port > 65535 || b.Key == "" || b.Token == "" || b.Pin == "" {
+	if b.Version != 1 || !KeptNameRE.MatchString(b.App) || b.ID == "" || b.Address == "" || b.Port != keptPort || b.Key == "" || b.Token == "" || b.Pin == "" {
 		return b, fmt.Errorf("%s is not a complete kept-node bundle", path)
 	}
 	return b, nil

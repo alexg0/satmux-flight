@@ -120,6 +120,12 @@ func (u *UpCmd) Run(a *App) error {
 	if working && strings.TrimSpace(readFile(stPath(cfg, "client.endpoint"))) != identFor(old.Addr) {
 		return usageErr(changedClient)
 	}
+	// Which kind of node this start uses is settled before the backend is touched, so a refused switch never
+	// creates or reaches a node.
+	useTemp, err := upMode(u.Temp, working, old)
+	if err != nil {
+		return err
+	}
 	// Routing needs the client's ports proven to be its own, so a missing `lsof` is found before anything is acquired.
 	if routing || working && old.Routed {
 		if _, err := exec.LookPath("lsof"); err != nil {
@@ -144,7 +150,7 @@ func (u *UpCmd) Run(a *App) error {
 	if f, ok := be.(*fly.Fly); ok {
 		// After a hold, an overdue scheduled delete is not run: the app is reused or left for review.
 		f.KeepOverdue = old != nil && old.Keep
-		f.Temp = u.Temp
+		f.Temp = useTemp
 	}
 	a.say(cfg, "getting a relay node (%s)...", be.Name())
 	ep, err := be.Up(ctx, key.Encode())
@@ -263,6 +269,19 @@ func (u *UpCmd) Run(a *App) error {
 	}
 	a.say(cfg, "auto-off at %s (%s from now); stop early: satmux-flight off", deadline.Format("2006-01-02 15:04 MST"), dur.Round(time.Second))
 	return nil
+}
+
+// upMode says whether this start uses a throwaway node. A renewal stays on the node the running client uses,
+// kept or temporary; asking for the other kind while the client runs is refused until `off`.
+func upMode(temp, working bool, old *session) (bool, error) {
+	if !working {
+		return temp, nil
+	}
+	kept := fly.KeptNameRE.MatchString(old.ID)
+	if temp && kept {
+		return false, usageErr("the client is running against the kept node %s; run `satmux-flight off`, then `up --temp`", old.ID)
+	}
+	return temp || !kept, nil
 }
 
 // startUndo undoes one attempt of `up` after a failure. It never touches a session that was already working, and

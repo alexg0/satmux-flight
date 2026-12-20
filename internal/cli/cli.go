@@ -29,7 +29,7 @@ type CLI struct {
 	Globals
 
 	Up     UpCmd     `cmd:"" help:"Get a relay, start the local client and route this Mac through it."`
-	Off    OffCmd    `cmd:"" help:"Restore the Mac's settings, stop the client and delete the relay after a delay."`
+	Off    OffCmd    `cmd:"" help:"Restore the Mac's settings, stop the client and delete a throwaway relay after a delay; a kept node stays."`
 	Status StatusCmd `cmd:"" help:"Show the client, the relay node, the proxies and the auto-off time."`
 	Doctor DoctorCmd `cmd:"" help:"Check everything flights depend on, with a fix for each problem."`
 	Config ConfigCmd `cmd:"" help:"Show, create or change the config file."`
@@ -78,7 +78,7 @@ func Run(version string, args []string, out, errw io.Writer) int {
 	exited := -1
 	parser, err := kong.New(&c,
 		kong.Name("satmux-flight"),
-		kong.Description("Run a throwaway satmux relay on Fly.io, route your Mac through it on a flight, and delete it after you land."),
+		kong.Description("Run a satmux relay on Fly.io (throwaway by default, or one you keep), route your Mac through it on a flight, and delete a throwaway relay after you land."),
 		kong.UsageOnError(),
 		kong.Vars{"version": version},
 		kong.Writers(out, errw),
