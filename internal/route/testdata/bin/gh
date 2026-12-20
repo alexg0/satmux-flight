@@ -1,0 +1,20 @@
+#!/bin/bash
+# Stand-in for gh config get/set of http_unix_socket. Like gh it keeps the setting in $GH_CONFIG_DIR/config.yml,
+# answers an unset key with nothing, writes a default file when none exists, and writes an emptied key as a bare
+# "http_unix_socket:" line.
+[ -n "$GH_CONFIG_DIR" ] || { echo "stand-in gh: GH_CONFIG_DIR must name a scratch directory" >&2; exit 2; }
+f="$GH_CONFIG_DIR/config.yml"
+case "$1 $2" in
+  "config get")
+    [ -e "$f" ] && sed -n "s/^http_unix_socket: *//p" "$f" | head -1 | sed -e "s/^'\(.*\)'\$/\1/" -e 's/^"\(.*\)"$/\1/' || true ;;
+  "config set")
+    mkdir -p "$GH_CONFIG_DIR"
+    [ -f "$f" ] || printf 'version: 1\ngit_protocol: https\n' >"$f"
+    line="http_unix_socket: $4"; [ -z "$4" ] && line="http_unix_socket:"
+    if grep -q '^http_unix_socket:' "$f"; then
+      awk -v l="$line" '/^http_unix_socket:/{print l; next} {print}' "$f" >"$f.new" && mv -f "$f.new" "$f"
+    else
+      printf '%s\n' "$line" >>"$f"
+    fi ;;
+  *) exit 1 ;;
+esac

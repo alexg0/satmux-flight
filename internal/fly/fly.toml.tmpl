@@ -1,0 +1,19 @@
+app = "@APP@"
+primary_region = "@REGION@"
+
+[[services]]
+  protocol = "tcp"
+  internal_port = @PORT@
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+  [services.concurrency]
+    type = "connections"
+    soft_limit = 200
+    hard_limit = 250
+  [[services.ports]]
+    port = @PORT@
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "@MEM@mb"

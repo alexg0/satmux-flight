@@ -1,2 +1,301 @@
 # satmux-flight
-One command to speed up GEO satellite in-flight Wi-Fi with satmux and a throwaway Fly.io relay
+
+One command to make airplane Wi-Fi usable. It starts a throwaway [satmux](https://github.com/Th0rgal/satmux) relay on
+[Fly.io](https://fly.io) near the plane's internet exit, routes your Mac through it, and deletes the relay after you land.
+
+```
+satmux-flight up        # on or before your flight
+satmux-flight off       # after you land (or let the 5 h timer do it)
+```
+
+Satellite Wi-Fi is slow mostly because every web request pays a long round trip. satmux keeps a few warm connections to
+a relay on the ground, fetches pages there, and sends them back compressed. satmux-flight is the part around it: it
+creates and deletes the relay, checks your Fly login, points your Mac, git and `gh` at it, and puts everything back.
+
+## What it does, and what it does not
+
+It does:
+
+- create one small Fly Machine for you (one shared CPU, 256 MB, one dedicated IPv4) and delete it after you land;
+- run satmux's relay on it and its client on your Mac, over TLS 1.3 with a pinned key;
+- turn on the macOS proxies for every network service except Tailscale, plus git and `gh`, only after a test fetch
+  through the relay works, and restore every value exactly when you turn it off;
+- turn itself off after a time limit (5 h by default), so a forgotten flight does not keep you proxied;
+- tell you what is wrong, and how to fix it, with `satmux-flight doctor`.
+
+It does not:
+
+- log in to Fly without your say-so: with no terminal it prints the login command and exits; in a terminal it offers to
+  run `fly auth login` and runs it only if you answer yes;
+- hide your traffic from the relay or from Fly. The relay sees what a VPN provider would see; see [Privacy](#privacy);
+- speed up streaming video or large downloads. A satellite link limits those, not the relay;
+- run on Windows (v0.1: macOS and Linux). On Linux it starts the client and prints `export` lines; it does not change
+  system settings. On a Mac, `up --env` does the same without touching settings.
+
+## Measured gains
+
+We have not measured the link ourselves yet. The numbers below are from the
+[voska/satmux](https://github.com/voska/satmux#readme) README, whose relay and client this program uses: one Panasonic
+flight, median of 4 cold fetches, alternating the original relay and voska's.
+
+| Page | Original relay | voska's relay |
+| --- | --- | --- |
+| pypi.org JSON, 193 KB | 1.27 s | 0.79 s |
+| Wikipedia article, 433 KB | 1.96 s | 0.99 s |
+| 200 KB JSON POST | request body dropped | about 1 s |
+
+Command-line tools work too: git, curl, pip, npm and `gh` go through the same relay. Your results will differ by airline
+and by the day.
+
+## Install
+
+You need a [Fly.io](https://fly.io) account with a payment method, and `flyctl` (`brew install flyctl`).
+
+| Channel | Command | Needs |
+| --- | --- | --- |
+| Homebrew | `brew install alexg0/tap/satmux-flight` | Homebrew (installs `flyctl` too) |
+| npm | `npm i -g satmux-flight`, or try it with `npx satmux-flight doctor` | Node |
+| curl | `curl -fsSL https://raw.githubusercontent.com/alexg0/satmux-flight/main/install.sh \| sh` | nothing |
+
+Install before you board. `npx` checks the npm registry every time it runs, and cabin Wi-Fi is the wrong place for that.
+Each channel is published as its own release step, so a channel works only once it has been published; the README does
+not promise one until then.
+
+### The `satmux` alias
+
+satmux-flight is the only command name. A shorter `satmux` alias is **left out**: voska/satmux, whose code we use,
+installs a command named `satmux` (its README says `brew install voska/tap/satmux`), so an alias here would collide for
+anyone who has both. Nothing else conflicts today: there is no `satmux` formula in Homebrew, no `satmux` package on npm,
+and no `satmux` on a stock PATH. If you want it anyway: `alias satmux=satmux-flight`.
+
+## Before you board
+
+```
+satmux-flight doctor
+```
+
+An example run:
+
+```
+ok    satmux-flight: 0.1.0
+ok    flyctl: fly v0.5.31
+ok    config: no config file: built-in defaults
+ok    key file: not made yet; the first `up` creates it with mode 0600
+ok    fly backend: ready
+ok    Wi-Fi sign-in page: passed (direct internet works)
+ok    internet exit: AS7922 Comcast, Boston, US -> Fly region iad
+ok    node: node: none
+ok    client: not running (start it with `satmux-flight up`)
+ok    Mac proxies: off on all services
+warn  Tailscale: on: UDP VPNs slow the relay; pause it in flight
+      -> tailscale down
+0 problems, 1 warning
+```
+
+Each problem comes with the fix. `--json` is for scripts and agents, `--report` prints a copy (also with `--json`) with IP
+addresses, app names, emails, keys and your home folder name removed and the raw output of backends left out, for pasting
+into an issue, `--offline` skips every network check, including `--fetch`,
+`--fix` offers each safe fix and asks before running it, and `--fetch` also fetches a page through a running client.
+
+Log in to Fly once, on the ground: `fly auth login`. `FLY_API_TOKEN` works too, for scripts. If you run `up` in a
+terminal while logged out, it offers to run that command for you; any other answer than yes exits with code 3.
+
+On macOS, changing the system proxies uses `networksetup`, which can ask for your password or Touch ID on a managed or
+locked-down Mac. If it cannot change them, or you would rather not, use `satmux-flight up --env` (it starts the client
+and prints `HTTPS_PROXY` export lines for the shell) or `--no-route`. A network service whose proxy has a password
+cannot be saved and restored exactly, so `up` refuses to route that Mac and says which service; use `--env` there.
+Routing is undone exactly. For `gh`, which cannot tell an unset setting from an empty one, `up` keeps a copy of its
+config file by its absolute path and `off` puts that file back byte for byte (or removes a file, and any directory, that
+`up` created), so an unset `http_unix_socket` stays unset, wherever `off` runs from. `up` writes the file itself, as one
+atomic replacement whose staging file's name and identity are recorded first, so an interruption is recoverable (the one exception is a stop in the instant between creating that file and recording it: `off` then leaves the file alone, says so, and asks you to remove it by hand); `up` and `off` read that file and its identity from one open file, and check again just before replacing or removing it that it is still the same regular file with the same contents, refusing if not, so an edit, a swapped-in copy or a link put there meanwhile is left alone (a change in the instant between that last check and the rename cannot be excluded or detected; a staged file whose contents or mode are not the ones written is refused before it replaces anything, a first write is linked into place so it cannot replace a file that appeared meanwhile, and a directory removal that fails keeps the record for a retry, and after the replacement the published file is read back and reported if it is not exactly what was staged; a change made to the staged file in place after its last check cannot be prevented, only reported); `up` writes only over the file as it was saved (same contents, identity and mode) and records every directory it makes and removes only those, while each is still empty and the same; `off` puts the whole file back (or removes the one `up` created) only while it is still the very file `up` published, by identity as well as contents, and otherwise changes only a socket setting that `up` wrote, recognizing it by its value even if it was reformatted, when the file's socket key appears in a form it cannot edit unambiguously (a quoted or escaped key, flow style, a duplicate, or a block, anchored or multi-line value), asks `gh` itself what the setting now is: if it is no longer routing's socket it is left alone, and if it still is (or `gh` cannot read the file) `off` refuses and keeps its record so you can fix it and retry, and before it writes the one-key restore, offers the edited text to `gh` through a named pipe (no copy of your config is written to disk; every `gh` call is stopped after ten seconds, plus up to one second to collect its output when a child it started holds that output open; such a timeout changes nothing and is reported as retryable, so run `off` again, and the check counts only if `gh` read the whole text) and refuses unless `gh` reads the original setting from it (so an escaped spelling of the key beside the plain line is caught); keeps a permission change you made during the session; when `up` is refused that way, its rollback leaves the `gh` setting as the other program left it; if you edited that file during the session, only the one key goes back and your edit stays. `launchctl`
+tells an empty variable from a missing one, and each comes back as it was. If `gh` and its file disagree, or the file
+holds the setting twice, `up` refuses before changing anything; use `--no-route` or set `route.gh = false`.
+
+## In the air
+
+```
+satmux-flight up           # auto-off after 5 h
+satmux-flight up 90m       # or any length: 90m, 3h, 2h30m, 45s
+```
+
+`up` runs these steps and stops at the first that fails:
+
+1. check the Fly login (`fly auth whoami`); with no terminal it prints the login command and exits, and in a terminal it
+   offers to run `fly auth login` and runs it only if you answer yes;
+2. find the relay node, or create it (about 20 s to a minute);
+3. start the client with 4 carriers (parallel connections) to the relay;
+4. fetch `example.com` through it, up to three times, and require a successful answer;
+5. arm the auto-off deadline;
+6. only then change the Mac's settings, saving the old ones first (the `gh` socket is started only when routing `gh`).
+
+A client that is already running with other settings (relay, key, ports or carriers) is not replaced in place: `up`
+asks you to run `off` first, so a failed replacement can never leave the Mac pointing at nothing. A Fly node that was set
+up with a different relay key is left untouched; `up` says so and tells you to restore the key file, or to end that app yourself with `fly apps destroy <app>` and run `off --release`, because the app is held and `off --now` will not end it.
+
+Before the Mac is routed, `up` checks that the client it started holds the proxy ports (using `lsof`); where `lsof` is
+missing it still starts the client for `--env` and `--no-route`, but refuses to route the Mac. Without `lsof`, `status` (main line `UNVERIFIED`) and `doctor` show that an answer on the client port could not be confirmed as this tool's client (neither down nor ready), `bench` and `doctor --fetch` fetch nothing through it, and the background supervisor neither counts it as a restart nor turns the session off because of it. A Fly app or address
+request whose result is not yet visible stays pending: later `up` runs wait instead of making a second one, and
+only `nodes --delete` forgets an unconfirmed create, after ten minutes and on its own yes/no question (`--yes` answers it); an app that later appears under a proposed name is never adopted, only offered for deletion. Fly apps are deleted only while they still have the
+id recorded when this tool created them.
+
+Join the Wi-Fi and pass its sign-in page first. Running `up` again in the air reuses the node and cancels a pending
+delete. `satmux-flight status` shows the client, the node, the proxies and the time left.
+
+```
+satmux-flight off          # restore settings, stop the client, delete the node in 30 minutes
+satmux-flight off 0        # ... or delete it now
+```
+
+`off` ends the session that `up` started, on the same backend, even if you changed the config or flags since. It restores
+the Mac's settings before it stops the client, so the Mac is never pointed at a dead proxy; if the node cannot be ended
+it says so, keeps what it needs, and running `off` again retries. The 30
+minute delay lets you run `up` again without making a new node. If the laptop sleeps through the delete, the next `up`
+or `nodes --delete` removes the old node. If an `up` fails after it confirmed making a node, it deletes that node again before
+exiting; if it cannot, `off` finishes the job. A node `up` only found (a reused Fly app or relay), or one it cannot
+confirm making, is held: the hold is written before `up` asks the backend for anything, it survives `off` (also a second
+`off --now`), and no `off` or auto-off ends the node. A successful `up` lifts it. What to do depends on the backend: a
+leftover Fly node appears in `satmux-flight nodes`, and `nodes --delete` ends the ones you confirm (it also releases a
+create it could not confirm, after asking); the verified current Fly app is never offered there, so end it with
+`fly apps destroy <app>` or keep using it with `up`, and an app whose identity Fly cannot confirm is never named for deleting; an ssh relay keeps running on its server until you stop it there;
+a manual relay is never started or stopped by satmux-flight; a plugin node is reviewed with the plugin's own tools.
+When you have dealt with the node, `satmux-flight off --release` clears the hold without ending anything.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `up [duration]` | Get a node, start the client, test, route the Mac. `--env` prints export lines instead of changing settings; `--no-route` starts the client only. |
+| `off [delay]` | Undo `up`. `--now` or a delay of `0` deletes the node at once. |
+| `status [--json]` | Client carriers, node state, proxies, auto-off time. |
+| `doctor` | Checks and fixes, as above. |
+| `config [show\|init\|set\|unset\|path\|edit\|key]` | See below. |
+| `nodes [--delete]` | List satmux nodes on your Fly account; `--delete` shows the leftovers and deletes exactly those you confirm. |
+| `off --release` | Clear the hold on a node a failed start kept for review, without ending it. |
+| `bench` | Time a few URLs directly and through the client. |
+| `--version` | Print the version. |
+
+Exit codes: `0` ok, `2` usage, `3` needs a login, `4` network unreachable, `5` backend failed, `6` the client did not
+connect. `doctor` exits `1` when a check fails.
+
+## Config
+
+satmux-flight works with no config file, on built-in defaults. It writes the file only when you ask:
+
+```
+satmux-flight config init                  # write every default, commented
+satmux-flight config set fly.region lhr    # create the file if needed; record only what you changed
+satmux-flight config show                  # every value, and whether it came from a flag, variable, file or default
+satmux-flight config unset fly.region
+```
+
+`up`, `doctor`, `status`, `config edit` and the installers never create or change it; `config edit` opens a file that
+already exists. `config set` and `config unset` change only the one key and leave the rest of the file, comments
+included, as it was. The file is `~/.config/satmux-flight/config.toml`
+(`XDG_CONFIG_HOME` and `SATMUX_FLIGHT_CONFIG` are honored). A flag beats a `SATMUX_*` variable (`fly.region` is
+`SATMUX_FLY_REGION`), which beats the file, which beats the default.
+
+```toml
+backend      = "fly"   # fly | ssh | manual | a plugin name
+duration     = "5h"    # auto-off
+delete_after = "30m"   # after `off`
+port         = 8443
+carriers     = 4
+
+[fly]
+region    = "auto"     # nearest of iad sjc lhr fra sin nrt to the plane's internet exit
+org       = "personal"
+memory_mb = 256
+
+[ssh]
+host = "me@vps.example.com"
+
+[manual]
+host = "203.0.113.7"
+port = 8443
+
+[route]
+system  = true         # macOS proxies on every service except Tailscale
+git     = true         # git http.proxy while on
+gh      = true         # gh through a local socket while on
+launchd = false        # launchd proxy variables, for GUI apps
+```
+
+The relay key is `~/.config/satmux-flight/psk`, mode 0600, made on first `up`. State, pids and logs are in
+`~/.local/state/satmux-flight`. Delete the key file and the next `up` makes a new one; the node is then re-keyed, never
+duplicated.
+
+## Backends
+
+Every backend answers five verbs: `check`, `up` (prints `ENDPOINT <host> <port> <id>`), `status`, `down <delay>` and
+`destroy`. The relay key goes to `up` on stdin, never in arguments or logs.
+
+- **fly** (default): one `shared-cpu-1x` machine with 256 MB that stops when idle, one dedicated IPv4, an app named
+  `satmux-temp-<region>-<6 hex>`. Never a second app while one exists. Only apps this tool created are deleted
+  automatically. `fly.region = "auto"` picks the nearest of Fly's provisionable regions to your internet exit. Fly's own
+  error text is shown, with a hint when the account has no payment method.
+- **ssh**: a Linux server you already have. It copies the relay and key over ssh, starts the relay with `nohup`, checks the
+  port, and `off` only stops it. It never deletes or reboots the host. If your laptop is not Linux, set `ssh.binary` to a
+  Linux build of satmux-flight (`make linux`).
+- **manual**: a relay you run yourself at `manual.host` and `manual.port`. satmux-flight starts and stops nothing. Run
+  `satmux-flight config key` to get the key and start your relay with `SATMUX_FLIGHT_KEY=<key> satmux-flight relay`.
+- **plugins**: any executable named `satmux-flight-backend-<name>` on your PATH, selected with `backend = "<name>"`. It is
+  run as `satmux-flight-backend-<name> <verb>`; `up` receives the key on stdin and must print a last line
+  `ENDPOINT <host> <port> <id>`, with a final word `new` (`ENDPOINT <host> <port> <id> new`) when this call made the
+  node, which lets a failed start end it; without `new` a failed start leaves the node for you to review. `down`
+  receives a delay such as `1800s`. Exit `3` means the user must log in, `4` means unreachable, `2` a usage problem, `5` a failure, `6` the client did not connect; any other exit means failure (`5`).
+  stderr is shown to the user, with the relay key removed from it. `up` is accepted only when the last line has all of
+  host, port and id.
+
+The relay itself is this same binary: `satmux-flight relay --listen :8443` with the key in `SATMUX_FLIGHT_KEY`. On Fly it
+runs from an image built from the same release; set `fly.image = "build"` and `SATMUX_FLIGHT_LINUX_BINARY` to build one
+from a local Linux binary instead.
+
+## Costs
+
+Your own Fly account pays.
+
+- The machine, about $2.19 a month while running, billed by the second: roughly 2 cents for a six-hour flight.
+- A dedicated IPv4, $2 a month. Fly's shared IPv4 does not carry raw TCP on port 8443, so the node needs one. Deleting the
+  node releases it.
+- A stopped machine still costs for its disk (about $0.15 per GB-month). A node you forget costs at most about $4 a
+  month; `doctor` lists leftovers and `nodes --delete` removes them.
+- New Fly accounts must add a payment method before machines start.
+
+## Troubleshooting
+
+Start with `satmux-flight doctor`. Common cases:
+
+| You see | Cause and fix |
+| --- | --- |
+| Exit 3, "not logged in" or "rejected" | Run `fly auth login` yourself, then `up` again. |
+| Exit 4, "Fly is unreachable" | Often a stale proxy pointing at a client that is not running: `satmux-flight off`. Or the Wi-Fi sign-in page has not been passed: open `http://captive.apple.com`. |
+| Pages fail after the client crashed | `satmux-flight off` restores your settings. If the saved settings are gone, it switches off a proxy still pointing at this tool's own client ports (8118 and 1080 by default), but only when a recorded `up` session had routed this Mac and no client answers; a proxy on those ports with no such session is reported by `status` and `doctor` and left alone. |
+| Exit 6 | The client could not reach the relay, or the test fetch failed. Check `~/.local/state/satmux-flight/client.log`. UDP VPNs such as Tailscale slow it; pause them. |
+| An old node on your Fly account | `satmux-flight nodes --delete`. |
+
+## Privacy
+
+- The relay can read plain HTTP traffic and see the host names of HTTPS traffic you send through it, as any proxy can.
+  HTTPS contents stay encrypted end to end. The relay is yours, on your Fly account, and is deleted after your flight.
+- The link to the relay is TLS 1.3 with the relay's key pinned in your key file.
+- Region `auto` asks `ipinfo.io` which network and city your traffic leaves from, which tells that service your current
+  public IP address. Pin a region (`config set fly.region lhr`) to skip it. `doctor` makes the same lookup, and also asks
+  Apple's `captive.apple.com` whether the Wi-Fi sign-in page has been passed.
+- satmux-flight sends nothing else and has no telemetry.
+
+## Development
+
+```
+make build     # bin/satmux-flight
+make test      # go test -race ./...
+make linux     # a Linux build, for the ssh backend or a Fly image
+```
+
+The tests run against stand-ins for `fly`, `ssh`, `networksetup` and `gh`; none touches a real network setting or a real
+Fly account.
+
+## Credits and license
+
+satmux is by [Th0rgal](https://github.com/Th0rgal/satmux); the Go relay and client this program runs are
+[voska/satmux](https://github.com/voska/satmux), copied at a pinned commit (see [THIRD_PARTY.md](THIRD_PARTY.md)).
+satmux-flight is MIT licensed; see [LICENSE](LICENSE).
