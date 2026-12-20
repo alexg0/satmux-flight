@@ -115,8 +115,8 @@ type NodeExtendCmd struct {
 	For string `help:"Length of the new period, e.g. 72h (default fly.kept_for; at most 720h)."`
 }
 
-// Run moves the expiry to now plus the period. It needs no Fly login: it only changes this computer's record,
-// which the process that deletes the node at expiry reads.
+// Run moves the expiry to now plus the period, on the node itself (which stops serving at its own deadline) and
+// in this computer's record (which the process that deletes the node reads).
 func (n *NodeExtendCmd) Run(a *App) error {
 	cfg, f, err := a.flyFor(map[string]string{"backend": "fly"})
 	if err != nil {
@@ -128,12 +128,17 @@ func (n *NodeExtendCmd) Run(a *App) error {
 			return usageErr("--for: %v", err)
 		}
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	if err := a.ensureLogin(ctx, cfg, f); err != nil {
+		return err
+	}
 	unlock, err := lockState(cfg)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	at, err := f.ExtendKept(d)
+	at, err := f.ExtendKept(ctx, d)
 	if err != nil {
 		return err
 	}

@@ -1201,9 +1201,10 @@ func (f *Fly) provision(ctx context.Context, app, region, key string) (string, e
 		e.Untouched = true
 		return "", e
 	}
-	if f.readFile("key-"+app) != f.keyID(app, key) {
+	expiry := f.expirySecret(app)
+	if f.readFile("key-"+app) != f.keyID(app, key) || expiry != "" && f.readFile("kept-pushed") != expiry {
 		// SATMUX_FLIGHT_KEY on stdin only; the value never reaches an argument list or a log.
-		if r := f.run(ctx, quick, "SATMUX_FLIGHT_KEY="+key+"\n", "secrets", "import", "--stage", "-a", app); r.err != nil {
+		if r := f.run(ctx, quick, "SATMUX_FLIGHT_KEY="+key+"\n"+expiry+"\n", "secrets", "import", "--stage", "-a", app); r.err != nil {
 			return "", f.fail("fly secrets import", redact(r, key))
 		}
 		needDeploy = true
@@ -1242,6 +1243,11 @@ func (f *Fly) provision(ctx context.Context, app, region, key string) (string, e
 		}
 		if err := f.writeFile("key-"+app, f.keyID(app, key)); err != nil {
 			return "", err
+		}
+		if expiry != "" {
+			if err := f.writeFile("kept-pushed", expiry); err != nil {
+				return "", err
+			}
 		}
 	}
 	ip, err = f.ipv4(ctx, app)

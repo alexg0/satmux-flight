@@ -2,6 +2,7 @@ package fly
 
 import (
 	"context"
+	"fmt"
 	"github.com/alexg0/satmux-flight/internal/keys"
 	"io"
 	"os"
@@ -764,7 +765,7 @@ func TestKeepSetsAnExpiryAndExtendMovesIt(t *testing.T) {
 		t.Errorf("expires %v maker %v, want %v", k.Expires, k.Maker, want)
 	}
 	r.now = r.now.Add(48 * time.Hour)
-	at, err := r.f.ExtendKept(24 * time.Hour)
+	at, err := r.f.ExtendKept(context.Background(), 24*time.Hour)
 	if want := time.Unix(r.now.Add(24*time.Hour).Unix(), 0); err != nil || !at.Equal(want) || !r.f.Kept().Expires.Equal(want) {
 		t.Errorf("extend: %v %v, want %v", at, err, want)
 	}
@@ -814,7 +815,7 @@ func TestUpRefusesAnExpiredKeptNodeUntilExtended(t *testing.T) {
 			t.Errorf("expired reuse ran %q", c)
 		}
 	}
-	if _, err := r.f.ExtendKept(time.Hour); err != nil {
+	if _, err := r.f.ExtendKept(context.Background(), time.Hour); err != nil {
 		t.Fatal(err)
 	}
 	if ep, err := r.f.Up(context.Background(), keptKey(t)); err != nil || ep.ID != k.App {
@@ -945,7 +946,7 @@ func TestImportNeverMovesTheMakersExpiryOrRebindsItsRecord(t *testing.T) {
 	_, id := r.f.KeptID()
 	old := bundleFor(t, k, id, k.Host)
 	old.Expires = r.f.Kept().Expires.Unix()
-	if _, err := r.f.ExtendKept(30 * 24 * time.Hour); err != nil {
+	if _, err := r.f.ExtendKept(context.Background(), 30*24*time.Hour); err != nil {
 		t.Fatal(err)
 	}
 	extended := r.f.Kept().Expires
@@ -1043,5 +1044,37 @@ func TestAClientOnlyKeyMakesNoNodeOfEitherKind(t *testing.T) {
 		if n := r.count("apps create") + r.count("deploy") + r.count("ips allocate-v4"); n != 0 {
 			t.Errorf("%s: ran %d paid calls before refusing:\n%s", name, n, strings.Join(r.calls(), "\n"))
 		}
+	}
+}
+
+func (r *rig) secrets(app string) string {
+	b, _ := os.ReadFile(filepath.Join(r.fake, "secrets-"+app))
+	return string(b)
+}
+
+// Intent (captain): the node expires itself. The relay is told its deadline when the node is set up, and
+// extending moves that deadline on the node before this computer's record changes; if Fly cannot be told,
+// nothing changes.
+func TestTheNodeIsToldItsDeadlineAndExtendMovesIt(t *testing.T) {
+	r := newRig(t)
+	k := r.keep()
+	want := fmt.Sprintf("SATMUX_FLIGHT_EXPIRES=%d", k.Expires.Unix())
+	if got := r.secrets(k.App); !strings.Contains(got, want) || !strings.Contains(got, "SATMUX_FLIGHT_KEY=") {
+		t.Fatalf("the node was not given its deadline:\n%s", got)
+	}
+	r.now = r.now.Add(time.Hour)
+	at, err := r.f.ExtendKept(context.Background(), 48*time.Hour)
+	if err != nil || !strings.Contains(r.secrets(k.App), fmt.Sprintf("SATMUX_FLIGHT_EXPIRES=%d", at.Unix())) {
+		t.Fatalf("extend: %v\n%s", err, r.secrets(k.App))
+	}
+	before := r.f.Kept().Expires
+	t.Setenv("FAKE_FAIL", "secrets import")
+	if _, err := r.f.ExtendKept(context.Background(), 96*time.Hour); err == nil || !r.f.Kept().Expires.Equal(before) {
+		t.Errorf("an extension Fly was not told of changed the record: %v %v", err, r.f.Kept().Expires)
+	}
+	t.Setenv("FAKE_FAIL", "")
+	os.WriteFile(filepath.Join(r.fake, "apps"), nil, 0o600)
+	if _, err := r.f.ExtendKept(context.Background(), 96*time.Hour); err == nil || !r.f.Kept().Expires.Equal(before) {
+		t.Errorf("an extension of an app that cannot be seen changed the record: %v", err)
 	}
 }

@@ -244,6 +244,20 @@ func (r *RelayCmd) Run(a *App) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if v := strings.TrimSpace(os.Getenv(engine.ExpiresEnv)); v != "" {
+		at, perr := strconv.ParseInt(v, 10, 64)
+		if perr != nil {
+			return usageErr("%s is not a time: %v", engine.ExpiresEnv, perr)
+		}
+		deadline := time.Unix(at, 0)
+		if !time.Now().Before(deadline) {
+			logger().Info("this node expired; not serving", "expired", deadline.UTC().Format(time.RFC3339))
+			return nil
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
 	return engine.RunRelay(ctx, r.Listen, k, r.Quality, logger())
 }
 

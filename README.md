@@ -173,7 +173,7 @@ When you have dealt with the node, `satmux-flight off --release` clears the hold
 | `config [show\|init\|set\|unset\|path\|edit\|key]` | See below. |
 | `nodes [--delete]` | List satmux nodes on your Fly account, the kept node apart; `--delete` shows the leftovers and deletes exactly those you confirm. It never offers the kept node. |
 | `node keep [--region r] [--for d]` | Create or adopt the kept node, which expires after `--for` (default `fly.kept_for`) (see [The kept node](#the-kept-node)). |
-| `node extend [--for d]` | Give the kept node a fresh period; only on the computer that made it. |
+| `node extend [--for d]` | Give the kept node a fresh period (needs your Fly login); only on the computer that made it. |
 | `node drop [--yes] [--forget]` | Delete the kept node, after asking; `--forget` only clears this computer's record. |
 | `node export [path]` / `node import <path>` | Write or read a 0600 bundle (no private key) so a router or a second Mac connects to the kept node. |
 | `up --temp` | Make a throwaway node even when a kept node exists. |
@@ -257,17 +257,23 @@ delayed delete, the overdue-node reaper and `nodes --delete` never delete it; on
 Reuse never allocates an address or deploys a machine: if either is missing, `up` says so and `node keep` repairs it. A
 client that is already running keeps its kind of node; `off` first to switch between kept and `--temp`.
 
-**Expiry.** A kept node does not run forever: it is deleted at its expiry, 168 hours after `node keep` unless `fly.kept_for` or `--for` says otherwise (at most 720 hours), and `node extend` starts a fresh period. A small background process on the computer that ran `node keep` deletes the app at that time, even while a flight is using it; no other computer deletes it. `up` refuses an expired node (a node left past its expiry because that computer was off is deleted the next time that process runs), and `nodes` and `doctor` show the time. If the app has disappeared from your Fly login, the record is kept until you confirm removal with `node drop`, or clear it with `node drop --forget`, which deletes nothing.
+**Expiry.** A kept node does not run for ever. It expires 168 hours after `node keep` unless `fly.kept_for` or `--for` says otherwise (at most 720 hours), and `node extend` starts a fresh period (it needs your Fly login, because it tells the node). Two things happen at the expiry:
+
+1. **The node stops serving by itself.** The relay is given its deadline and exits at that time, whether or not the computer that made the node is on. After that no client can use the node, and `up` refuses it.
+2. **The computer that ran `node keep` deletes the app.** A small background process there removes the app, its address and its machine, even while a flight is using it; no other computer deletes it. That process does not survive a restart of the computer: until it runs again, the stopped app and its address still cost about $2 a month, and `node drop` deletes them at once. The node cannot delete itself, because that would need your Fly credentials on the machine.
+
+An app that Fly's list does not show is never assumed to be gone, since a different login or a narrower token can hide an app that still bills. The record is kept and the deletion is tried again for a day; clear it with `node drop --forget`, which deletes nothing. `nodes` and `doctor` show the expiry; `doctor` does not contact an expired node.
 
 **Cost.** About $2.30 a month while idle: $2 for the IPv4 address plus the stopped machine's disk. Each hour the machine
 runs adds about 0.3 cent. `satmux-flight node drop` ends all of it; `nodes` and `doctor` show whether one is still there.
-`doctor` also opens a connection to the node's port, which wakes the machine for a few seconds, to show that it answers.
+`doctor` also opens a connection to the node's port, which wakes the machine for a few seconds, to show that it answers (not once the node has expired).
 
 **Sharing it.** `node export` writes `satmux-kept.json` (mode 0600) with the address, port, relay token, pinned certificate, the app's Fly id
-and the expiry. It holds no private key, so it lets a client connect but not set the node up. On a second Mac run `node import satmux-kept.json` in the same Fly account: it installs a client-only key and
-`up` there reuses the node until the expiry; that Mac cannot `node keep` or `node extend`, and needs a fresh bundle after an extension. The file is still a credential for the relay token; move it only over a channel you trust and delete it afterwards.
-`import` refuses a file that other users can read, an app whose Fly id differs from the bundle's (a stale bundle), and will
-not replace a different relay key on that Mac without `--force`; a failed import leaves the Mac's key as it was.
+and the expiry. It holds no private key, so it lets a client connect but not set the node up. On a second Mac run `node import satmux-kept.json` in the same Fly account: it records the node and `up` there reuses the node until the expiry. That Mac keeps its own relay key for throwaway nodes and stores the node's client key beside it; it cannot `node keep` or `node extend`, and needs a fresh bundle after an extension. The file is still a credential for the relay token; move it only over a channel you trust and delete it afterwards.
+`import` refuses a file that other users can read, an app whose Fly id differs from the bundle's (a stale bundle), and a
+Mac that already has a different kept node recorded; a failed import leaves the earlier records as they were. A client
+that is running keeps its key: importing a different one needs `off` first. Importing on the computer that made the node
+never changes its expiry.
 
 ## Backends
 

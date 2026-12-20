@@ -869,3 +869,29 @@ func TestDoctorDoesNotProbeAnExpiredKeptNode(t *testing.T) {
 		t.Errorf("results: %+v", got)
 	}
 }
+
+// Intent (captain): the node expires itself. A relay whose deadline has passed does not serve and exits
+// cleanly, and one with a deadline ahead serves until it and then exits cleanly.
+func TestRelayStopsServingAtItsDeadline(t *testing.T) {
+	setup(t)
+	k, err := keys.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SATMUX_FLIGHT_KEY", k.Encode())
+	t.Setenv("SATMUX_FLIGHT_EXPIRES", strconv.FormatInt(time.Now().Add(-time.Minute).Unix(), 10))
+	start := time.Now()
+	if code, _, errOut := run("relay", "--listen", "127.0.0.1:0"); code != 0 || time.Since(start) > 5*time.Second {
+		t.Errorf("an expired relay: exit %d after %v\n%s", code, time.Since(start), errOut)
+	}
+	t.Setenv("SATMUX_FLIGHT_EXPIRES", strconv.FormatInt(time.Now().Add(2*time.Second).Unix()+1, 10))
+	start = time.Now()
+	code, _, errOut := run("relay", "--listen", "127.0.0.1:0")
+	if took := time.Since(start); code != 0 || took < time.Second || took > 15*time.Second {
+		t.Errorf("a relay with a deadline ahead: exit %d after %v\n%s", code, took, errOut)
+	}
+	t.Setenv("SATMUX_FLIGHT_EXPIRES", "soon")
+	if code, _, _ := run("relay", "--listen", "127.0.0.1:0"); code == 0 {
+		t.Error("a deadline that is not a time was accepted")
+	}
+}

@@ -126,7 +126,7 @@ func (f *Fly) forgetKept(app string) error {
 	}
 	// The pointer and the Fly id go last: while either remains, the same command finds the record and can run
 	// again, and no record about a removed node is left behind a missing pointer.
-	for _, n := range []string{"kept-expires", "kept-maker", "kept-key", "kept-endpoint", "key-" + app, f.allocFile(app)} {
+	for _, n := range []string{"kept-expires", "kept-pushed", "kept-maker", "kept-key", "kept-endpoint", "key-" + app, f.allocFile(app)} {
 		rm(n)
 	}
 	if _, pend, ok := f.pending(); ok && pend == app {
@@ -385,9 +385,22 @@ func (f *Fly) setExpiry(created bool) error {
 	return f.writeFile("kept-expires", strconv.FormatInt(f.now().Add(d).Unix(), 10))
 }
 
+// expirySecret is the secret line that tells a kept node's relay when to stop serving, or "" for any other app
+// and for a kept node with no expiry. The relay checks it itself, so the node ends its own service at the
+// expiry even while the computer that made it is off; the app and its address stay until they are deleted.
+func (f *Fly) expirySecret(app string) string {
+	if !KeptNameRE.MatchString(app) {
+		return ""
+	}
+	if k := f.Kept(); k != nil && k.App == app && !k.Expires.IsZero() {
+		return fmt.Sprintf("SATMUX_FLIGHT_EXPIRES=%d", k.Expires.Unix())
+	}
+	return ""
+}
+
 // ExtendKept starts a fresh period of d (the default length when d is zero) from now, so the node is deleted
 // at the new time instead of the old one. Only the computer that made the node deletes it, so only it extends.
-func (f *Fly) ExtendKept(d time.Duration) (time.Time, error) {
+func (f *Fly) ExtendKept(ctx context.Context, d time.Duration) (time.Time, error) {
 	unlock, err := f.lock()
 	if err != nil {
 		return time.Time{}, err
@@ -405,8 +418,25 @@ func (f *Fly) ExtendKept(d time.Duration) (time.Time, error) {
 		d = f.ttl()
 	}
 	at := f.now().Add(d)
-	if err := f.writeFile("kept-expires", strconv.FormatInt(at.Unix(), 10)); err != nil {
+	// The node's own deadline moves first: if Fly cannot be told, nothing changed here either, so the two
+	// never disagree in the direction that deletes a node early.
+	rows, err := f.appRows(ctx)
+	if err != nil {
 		return time.Time{}, err
+	}
+	if f.idUnreadable(rows, k.App) || !f.sameApp(rows, k.App) {
+		return time.Time{}, keptRetained(k.App, rows)
+	}
+	secret := fmt.Sprintf("SATMUX_FLIGHT_EXPIRES=%d", at.Unix())
+	if r := f.run(ctx, quick, secret+"\n", "secrets", "import", "-a", k.App); r.err != nil {
+		return time.Time{}, f.fail("fly secrets import", r)
+	}
+	if err := f.writeFile("kept-pushed", secret); err != nil {
+		return time.Time{}, err
+	}
+	if err := f.writeFile("kept-expires", strconv.FormatInt(at.Unix(), 10)); err != nil {
+		return time.Time{}, backend.Errf(backend.ExitBackend, "run `satmux-flight node extend` again",
+			"the node was told its new expiry, but this computer could not record it: %v", err)
 	}
 	if f.Spawn != nil {
 		if err := f.Spawn(); err != nil {
