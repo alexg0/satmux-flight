@@ -329,14 +329,15 @@ func (f *Fly) Keep(ctx context.Context, key string) (k KeptInfo, created bool, e
 		e.Untouched = true
 		return k, false, e
 	}
+	// The deadline is settled before provisioning so the node is given the one this computer will enforce.
+	if err := f.setExpiry(false); err != nil {
+		return k, created, err
+	}
 	ip, err := f.provision(ctx, app, regionOf(app), key)
 	if err != nil {
 		return k, created, err
 	}
 	if err := f.writeKeptEndpoint(ip, keptPort); err != nil {
-		return k, created, err
-	}
-	if err := f.setExpiry(false); err != nil {
 		return k, created, err
 	}
 	info := f.Kept()
