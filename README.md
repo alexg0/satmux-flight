@@ -238,7 +238,7 @@ launchd = false        # launchd proxy variables, for GUI apps
 [router]
 host = "root@192.168.8.1"   # where `router` commands ssh
 lan = "br-lan"              # the LAN interface on the router
-direct_domains = ["example.com"]  # extra names that skip the relay
+direct_domains = "portal.example-air.com"  # extra names that skip the relay, comma separated
 ```
 
 The relay key is `~/.config/satmux-flight/psk`, mode 0600, made on first `up`. State, pids and logs are in

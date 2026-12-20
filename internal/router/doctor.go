@@ -93,6 +93,8 @@ func (d *Device) Doctor(ctx context.Context, version string) []doctor.Result {
 	switch {
 	case st.Up:
 		add(doctor.OK, "router mode", fmt.Sprintf("on, %d of %d carriers up", st.Carriers, st.Wanted), "")
+	case st.Partial:
+		add(doctor.Fail, "router mode", "only some firewall rules are present, so LAN connections may go nowhere", "satmux-flight router off")
 	case st.Rules || st.DNS:
 		add(doctor.Fail, "router mode", "rules or the dnsmasq file are present but a service is not running, so LAN connections go nowhere", "satmux-flight router off")
 	case st.Client || st.Singbox:

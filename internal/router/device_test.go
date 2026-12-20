@@ -541,3 +541,26 @@ func TestOffWorksWithoutSettingsFile(t *testing.T) {
 		t.Errorf("rules remain: %+v", st)
 	}
 }
+
+// Failure: with the redirect gone and only the UDP 443 reject left, status must not call router mode up and
+// doctor must flag it.
+func TestPartialRulesAreNotUp(t *testing.T) {
+	td := newTestDevice(t)
+	if err := td.Up(context.Background(), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	td.fake.rules["nat jump"] = false
+	st := td.Status(context.Background(), "x")
+	if st.Up || !st.Rules || !st.Partial {
+		t.Errorf("status: %+v", st)
+	}
+	found := false
+	for _, r := range td.Doctor(context.Background(), "test") {
+		if r.Name == "router mode" && r.Level == "fail" && strings.Contains(r.Detail, "only some") {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("doctor did not flag the partial rules")
+	}
+}

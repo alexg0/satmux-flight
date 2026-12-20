@@ -549,6 +549,7 @@ type Status struct {
 	Deadline  int64  `json:"deadline,omitempty"`
 	Firewall  string `json:"firewall,omitempty"`
 	Rules     bool   `json:"rules_present"`
+	Partial   bool   `json:"rules_partial,omitempty"` // some firewall rules are present but not all
 	DNS       bool   `json:"dns_pointed"`
 	Error     string `json:"error,omitempty"`
 }
@@ -591,32 +592,36 @@ func (d *Device) Status(ctx context.Context, version string) Status {
 	if rs != nil {
 		st.Deadline, st.Firewall = rs.Deadline, rs.Firewall
 	}
-	st.Rules = d.rulesPresent(ctx, s)
+	var complete bool
+	st.Rules, complete = d.rulesPresent(ctx, s)
+	st.Partial = st.Rules && !complete
 	if dir, err := d.dnsmasqDir(); err == nil {
 		if _, err := os.Stat(d.p(filepath.Join(dir, DnsmasqName))); err == nil {
 			st.DNS = true
 		}
 	}
-	st.Up = st.Rules && st.DNS && st.Client && st.Singbox
+	st.Up = complete && st.DNS && st.Client && st.Singbox
 	return st
 }
 
-func (d *Device) rulesPresent(ctx context.Context, s Settings) bool {
+// rulesPresent reports whether any of router mode's firewall rules exist and whether all of them do. Only the
+// complete set is "up": with the redirect gone and the UDP 443 reject left, dnsmasq would still hand out fake IPs.
+func (d *Device) rulesPresent(ctx context.Context, s Settings) (any, complete bool) {
 	o := s.Options("192.0.2.1", "")
 	if d.Have("iptables") {
 		rm := o.IptablesRemove()
 		_, nat := d.Exec(ctx, "", "iptables", append([]string{"-w"}, rm[0].Check...)...)
 		_, filter := d.Exec(ctx, "", "iptables", append([]string{"-w"}, rm[1].Check...)...)
 		if nat == nil || filter == nil {
-			return true
+			return true, nat == nil && filter == nil
 		}
 	}
 	if d.Have("nft") {
 		if _, err := d.Exec(ctx, "", "nft", "list", "table", "inet", NftTable); err == nil {
-			return true
+			return true, true
 		}
 	}
-	return false
+	return false, false
 }
 
 func fetchViaProxy(ctx context.Context, proxy, target string) error {
