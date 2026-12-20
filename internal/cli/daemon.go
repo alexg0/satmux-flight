@@ -205,6 +205,14 @@ func (c *ClientCmd) Run(a *App) error {
 	if err != nil {
 		return err
 	}
+	// On a computer that imported the kept node, a client for that node uses the imported client key.
+	if sess, serr := readSessionStrict(cfg.Paths.State); serr == nil && keptFlySession(sess) {
+		if b, rerr := os.ReadFile(fly.KeptClientKeyFile(cfg.Paths.State)); rerr == nil {
+			if kk, derr := keys.Decode(strings.TrimSpace(string(b))); derr == nil {
+				key = kk
+			}
+		}
+	}
 	ep, err := key.Endpoint(c.Addr)
 	if err != nil {
 		return err
@@ -236,6 +244,20 @@ func (r *RelayCmd) Run(a *App) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if v := strings.TrimSpace(os.Getenv(engine.ExpiresEnv)); v != "" {
+		at, perr := strconv.ParseInt(v, 10, 64)
+		if perr != nil {
+			return usageErr("%s is not a time: %v", engine.ExpiresEnv, perr)
+		}
+		deadline := time.Unix(at, 0)
+		if !time.Now().Before(deadline) {
+			logger().Info("this node expired; not serving", "expired", deadline.UTC().Format(time.RFC3339))
+			return nil
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
 	return engine.RunRelay(ctx, r.Listen, k, r.Quality, logger())
 }
 
@@ -248,7 +270,13 @@ func reapLocked(cfg *config.Config, f *fly.Fly) (bool, error) {
 		return true, err
 	}
 	defer unlock()
-	return f.Reap(context.Background())
+	pending, err := f.Reap(context.Background())
+	if !pending {
+		// The reaper retires itself under the lock a start takes before it checks for a running reaper, so a
+		// start that sees this process alive can never be left with no one to delete its node.
+		_ = os.Remove(stPath(cfg, "reaper.pid"))
+	}
+	return pending, err
 }
 
 // ReapCmd deletes a node whose delayed delete has come due, retrying until it is gone.
@@ -271,7 +299,6 @@ func (ReapCmd) Run(a *App) error {
 	if !ok {
 		return nil
 	}
-	defer os.Remove(stPath(cfg, "reaper.pid"))
 	for {
 		pending, err := reapLocked(cfg, f)
 		if err != nil && !errors.Is(err, context.Canceled) {

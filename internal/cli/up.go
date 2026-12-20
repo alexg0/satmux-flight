@@ -30,6 +30,7 @@ type UpCmd struct {
 	Env      bool   `help:"Start the client and print shell export lines; change no system settings. Default on Linux."`
 	NoRoute  bool   `name:"no-route" help:"Start the client but leave this Mac's proxy, git and gh settings alone."`
 	Carriers *int   `help:"Parallel connections to the relay."`
+	Temp     bool   `help:"Make a throwaway node even when a kept node exists (see node keep)."`
 }
 
 // Run is the whole `up` sequence: login, node, client, test fetch, then routing.
@@ -56,6 +57,13 @@ func (u *UpCmd) Run(a *App) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// The state lock comes first so a concurrent `node import` or `node keep` cannot swap the key between this
+	// read and the node it is checked against.
+	unlock, err := lockState(cfg)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	key, created, err := keys.LoadOrCreate(cfg.Paths.Key)
 	if err != nil {
 		return fmt.Errorf("key file %s: %w", cfg.Paths.Key, err)
@@ -66,11 +74,6 @@ func (u *UpCmd) Run(a *App) error {
 	if p, ok := be.(*backend.Plugin); ok {
 		p.Secret = key.Encode() // the key may be new, so the sanitizer built from the key file could be empty
 	}
-	unlock, err := lockState(cfg)
-	if err != nil {
-		return err
-	}
-	defer unlock()
 
 	routing := !u.Env && !u.NoRoute && macProxySettings
 	pins := pinsOf(cfg)
@@ -136,14 +139,32 @@ func (u *UpCmd) Run(a *App) error {
 			}
 		}
 	}
+	// A computer that imported the kept node connects to it with the client part of that node's key and keeps
+	// its own key for throwaway nodes; the client is started with whichever key the node it uses calls for.
+	connectKey := key
+	var keptClient *keys.Key
+	if f, ok := be.(*fly.Fly); ok {
+		if kc := f.KeptClientKey(); kc != "" {
+			keptClient, _ = keys.Decode(kc)
+		}
+	}
+	if keptClient != nil && working && keptFlySession(old) {
+		connectKey = keptClient
+	}
 	identFor := func(addr string) string {
-		return strings.Join([]string{addr, key.Fingerprint(), httpAddr(cfg), socksAddr(cfg), cfg.Get("carriers"), ghSock}, "|")
+		return strings.Join([]string{addr, connectKey.Fingerprint(), httpAddr(cfg), socksAddr(cfg), cfg.Get("carriers"), ghSock}, "|")
 	}
 	const changedClient = "a client is already running with other settings (relay, key, ports or carriers); run `satmux-flight off`, then `up` again"
 	// A working client is compared before the backend is touched: an SSH backend would otherwise replace the
 	// live relay before the refusal.
 	if working && strings.TrimSpace(readFile(stPath(cfg, "client.endpoint"))) != identFor(old.Addr) {
 		return usageErr(changedClient)
+	}
+	// Which kind of node this start uses is settled before the backend is touched, so a refused switch never
+	// creates or reaches a node.
+	useTemp, err := upMode(u.Temp, working, old)
+	if err != nil {
+		return err
 	}
 	// Routing needs the client's ports proven to be its own, so a missing `lsof` is found before anything is acquired.
 	if routing || working && old.Routed {
@@ -169,6 +190,10 @@ func (u *UpCmd) Run(a *App) error {
 	if f, ok := be.(*fly.Fly); ok {
 		// After a hold, an overdue scheduled delete is not run: the app is reused or left for review.
 		f.KeepOverdue = old != nil && old.Keep
+		f.Temp = useTemp
+		if working && keptFlySession(old) {
+			f.RenewKept = old.ID // a renewal never moves a running client to another node
+		}
 	}
 	if ghNote != "" {
 		a.say(cfg, "%s", ghNote)
@@ -181,6 +206,9 @@ func (u *UpCmd) Run(a *App) error {
 		return rollback(err)
 	}
 	undo.acquired = ep.Created
+	if keptClient != nil && fly.KeptNameRE.MatchString(ep.ID) {
+		connectKey = keptClient
+	}
 	addr := relayAddr(ep.Host, ep.Port)
 	a.say(cfg, "node %s at %s", ep.ID, addr)
 	_ = os.WriteFile(stPath(cfg, "endpoint"), []byte(fmt.Sprintf("%s %d %s\n", ep.Host, ep.Port, ep.ID)), 0o600)
@@ -290,6 +318,19 @@ func (u *UpCmd) Run(a *App) error {
 	}
 	a.say(cfg, "auto-off at %s (%s from now); stop early: satmux-flight off", deadline.Format("2006-01-02 15:04 MST"), dur.Round(time.Second))
 	return nil
+}
+
+// upMode says whether this start uses a throwaway node. A renewal stays on the node the running client uses,
+// kept or temporary; asking for the other kind while the client runs is refused until `off`.
+func upMode(temp, working bool, old *session) (bool, error) {
+	if !working {
+		return temp, nil
+	}
+	kept := keptFlySession(old)
+	if temp && kept {
+		return false, usageErr("the client is running against the kept node %s; run `satmux-flight off`, then `up --temp`", old.ID)
+	}
+	return temp || !kept, nil
 }
 
 // startUndo undoes one attempt of `up` after a failure. It never touches a session that was already working, and

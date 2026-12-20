@@ -30,7 +30,7 @@ func (n *NodesCmd) Run(a *App) error {
 	if err := f.Check(ctx); err != nil {
 		return err
 	}
-	nodes, err := f.Nodes(ctx)
+	nodes, kept, err := f.Overview(ctx)
 	if err != nil {
 		return err
 	}
@@ -48,7 +48,11 @@ func (n *NodesCmd) Run(a *App) error {
 			// Lifting the hold that stops a second create is its own confirmation, never implied by deleting leftovers.
 			ok := n.Yes
 			if !ok {
-				fmt.Fprintf(a.Err, "Fly never showed %s, which an earlier `up` tried to create. Forget it, so `up` may create a new app? [y/N] ", name)
+				again := "`up`"
+				if fly.KeptNameRE.MatchString(name) {
+					again = "`node keep`"
+				}
+				fmt.Fprintf(a.Err, "Fly never showed %s, which an earlier create tried to make. Forget it, so %s may create a new app? [y/N] ", name, again)
 				ok = yes()
 			}
 			if ok {
@@ -59,9 +63,15 @@ func (n *NodesCmd) Run(a *App) error {
 			}
 		}
 	}
+	hasKept := printKept(a, f, ctx, kept)
 	if len(nodes) == 0 {
-		fmt.Fprintln(a.Out, "no satmux nodes on this Fly account")
+		if !hasKept {
+			fmt.Fprintln(a.Out, "no satmux nodes on this Fly account")
+		}
 		return nil
+	}
+	if hasKept { // with no kept node the listing is exactly what it was before kept nodes existed
+		fmt.Fprintln(a.Out, "temporary and leftover nodes:")
 	}
 	var left []string
 	var leftNodes []fly.Node
@@ -104,4 +114,45 @@ func (n *NodesCmd) Run(a *App) error {
 		a.printf("deleted %s", g)
 	}
 	return err
+}
+
+// printKept prints the kept node apart from the temporary ones, and says whether there was anything to print.
+// No kept node is ever listed as a leftover, so `nodes --delete` cannot offer it.
+func printKept(a *App, f *fly.Fly, ctx context.Context, k fly.KeptState) bool {
+	printed := false
+	if k.Recorded != nil {
+		printed = true
+		state := "kept (made or imported by this computer)"
+		switch {
+		case k.Unverified:
+			state = "kept, but listed on Fly with an id that cannot be verified"
+		case k.Replaced:
+			state = "recorded here, but the app with that name is a different one (`satmux-flight node drop --forget` forgets the record; nothing is deleted)"
+		case !k.OnFly:
+			state = "recorded here but not in this login's list (log in to the account that made it, or `satmux-flight node drop --forget` to forget the record)"
+		}
+		fmt.Fprintf(a.Out, "kept node:\n%s  %s\n", k.Recorded.App, state)
+		if k.Recorded.Damaged != nil {
+			fmt.Fprintf(a.Out, "  expiry unknown: its lifecycle record cannot be trusted (%v); it is not used or exported until `satmux-flight node drop --forget` clears it\n", k.Recorded.Damaged)
+		} else if k.Recorded.Unconfirmed {
+			fmt.Fprintf(a.Out, "  expiry unknown: %v; it is not used or exported until then\n", k.Recorded.ExpiryUnknown())
+		}
+		if k.OnFly {
+			end := "expires " + expiryText(k.Recorded.Expires)
+			if k.Recorded.ExpiryUnknown() != nil {
+				end = "expiry unknown"
+			} else if k.Recorded.Expired(time.Now()) {
+				end = "EXPIRED at " + expiryText(k.Recorded.Expires) + " and no longer used"
+			}
+			fmt.Fprintf(a.Out, "  %s port %d, machine %s; %s; %s; `satmux-flight node drop` deletes it now\n", k.Recorded.Host, k.Recorded.Port, f.KeptMachine(ctx, k.Recorded.App), fly.KeptIdleCost, end)
+		}
+	}
+	for _, o := range k.Others {
+		printed = true
+		fmt.Fprintf(a.Out, "kept node not recorded on this computer:\n%s  (made elsewhere; `satmux-flight node import` with its bundle shares it. Only the computer that made it deletes it, at its expiry.)\n", o)
+	}
+	if printed {
+		fmt.Fprintln(a.Out)
+	}
+	return printed
 }

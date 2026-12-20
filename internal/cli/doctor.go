@@ -111,7 +111,7 @@ func (d *DoctorCmd) Run(a *App) error {
 	a.checkProxies(cfg, cs, add)
 	checkTailscale(add)
 	if d.Fetch {
-		checkFetch(ctx, cfg, cs, d.Offline, add, addRaw)
+		checkFetch(ctx, cfg, cs, d.Offline, keptSessionUnusable(cfg, be), add, addRaw)
 	}
 
 	if d.Fix && d.Offline {
@@ -266,11 +266,38 @@ func shortErr(err error) string {
 	return err.Error()
 }
 
+// keptSessionUnusable says why nothing may dial the active session's address: "expired" when the session runs
+// on the recorded kept node past its expiry, "unknown" when its expiry cannot be known (its lifecycle record is
+// missing, unreadable or for another app, or the session's kept node is not recorded here), and "" otherwise. A
+// connection would wake a machine that is no longer used.
+func keptSessionUnusable(cfg *config.Config, be backend.Backend) string {
+	f, ok := be.(*fly.Fly)
+	if !ok {
+		return ""
+	}
+	sess := readSession(cfg.Paths.State)
+	if !keptFlySession(sess) {
+		return ""
+	}
+	k := f.Kept()
+	switch {
+	case k == nil || sess.ID != k.App || k.ExpiryUnknown() != nil:
+		return "unknown"
+	case k.Expired(time.Now()):
+		return "expired"
+	}
+	return ""
+}
+
 // checkFetch fetches a page through the relay only where the client is confirmed as this session's.
-func checkFetch(ctx context.Context, cfg *config.Config, cs clientState, offline bool, add, addRaw adder) {
+func checkFetch(ctx context.Context, cfg *config.Config, cs clientState, offline bool, keptWhy string, add, addRaw adder) {
 	switch {
 	case offline:
 		add(doctor.Skip, "test fetch", "skipped (--offline)", "")
+	case keptWhy == "expired":
+		add(doctor.Skip, "test fetch", "skipped: the kept node this session uses has expired, and a request would wake its machine", "")
+	case keptWhy == "unknown":
+		add(doctor.Skip, "test fetch", "skipped: when the kept node this session uses expires is unknown (its lifecycle record is missing or cannot be trusted), and a request could wake a machine that is no longer used", "satmux-flight nodes")
 	case cs == clientUnverified:
 		add(doctor.Skip, "test fetch", "skipped: "+unverifiedNote, "install lsof")
 	case cs != clientUp:
@@ -328,16 +355,38 @@ func (a *App) checkNode(cfg *config.Config, be backend.Backend, berr, login erro
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
-	st, err := be.Status(ctx)
+	// A Fly list is read once and shared; the temporary node's status, the leftovers and the kept node each
+	// report on their own, so one failing read hides none of the others.
+	f, isFly := be.(*fly.Fly)
+	var rows [][2]string
+	var rowsErr error
+	read := false
+	rowsOf := func(ctx context.Context) ([][2]string, error) {
+		if !read {
+			rows, rowsErr = f.Apps(ctx)
+			read = true
+		}
+		return rows, rowsErr
+	}
+	var st string
+	var err error
+	if isFly {
+		st, err = f.StatusFrom(ctx, rowsOf)
+	} else {
+		st, err = be.Status(ctx)
+	}
 	if err != nil {
 		addRaw(doctor.Warn, "node", err.Error(), "")
-		return
+		if !isFly {
+			return
+		}
+	} else {
+		addRaw(doctor.OK, "node", strings.ReplaceAll(st, "\n", "; "), "")
 	}
-	addRaw(doctor.OK, "node", strings.ReplaceAll(st, "\n", "; "), "")
 	// Dialing the relay port wakes a stopped Fly machine, so it runs only when asked for (--fetch) and only
 	// for the session whose client is running against that very address; a failed attempt leaves an address
 	// behind that nothing uses.
-	if sess := readSession(cfg.Paths.State); probe && sess != nil && sess.Addr != "" && daemonPID(cfg) != 0 &&
+	if sess := readSession(cfg.Paths.State); probe && keptSessionUnusable(cfg, be) == "" && sess != nil && sess.Addr != "" && daemonPID(cfg) != 0 &&
 		strings.HasPrefix(strings.TrimSpace(readFile(stPath(cfg, "client.endpoint"))), sess.Addr+"|") {
 		c, err := net.DialTimeout("tcp", sess.Addr, 6*time.Second)
 		if err != nil {
@@ -347,18 +396,29 @@ func (a *App) checkNode(cfg *config.Config, be backend.Backend, berr, login erro
 			add(doctor.OK, "relay port", sess.Addr+" open", "")
 		}
 	}
-	if f, ok := be.(*fly.Fly); ok {
-		if nodes, err := f.Nodes(ctx); err == nil {
-			left := 0
-			for _, n := range nodes {
-				if n.Leftover {
-					left++
-				}
+	if isFly {
+		r, rerr := rowsOf(ctx)
+		if rerr != nil {
+			if err == nil { // the status line did not show the failure
+				addRaw(doctor.Warn, "nodes", "could not list the satmux apps on Fly: "+rerr.Error(), "")
 			}
-			if left > 0 {
-				add(doctor.Warn, "leftover nodes", fmt.Sprintf("%d old satmux node(s) on Fly; a forgotten node costs up to about $4 a month", left), "satmux-flight nodes --delete")
+			return
+		}
+		// The kept node's reads get their own time, so a slow temporary node cannot use up the time they need.
+		var keptCancel context.CancelFunc
+		ctx, keptCancel = context.WithTimeout(context.Background(), 70*time.Second)
+		defer keptCancel()
+		nodes, kept := f.OverviewFrom(r)
+		left := 0
+		for _, n := range nodes {
+			if n.Leftover {
+				left++
 			}
 		}
+		if left > 0 {
+			add(doctor.Warn, "leftover nodes", fmt.Sprintf("%d old satmux node(s) on Fly; a forgotten node costs up to about $4 a month", left), "satmux-flight nodes --delete")
+		}
+		a.checkKept(ctx, f, kept, add, addRaw)
 	}
 }
 
@@ -431,5 +491,60 @@ func (a *App) offerFixes(rep doctor.Report) {
 		if err := cmd.Run(); err != nil {
 			fmt.Fprintf(a.Err, "fix failed: %v\n", err)
 		}
+	}
+}
+
+// checkKept reports the kept node, whether its port answers, and what it costs idle. Dialing the port wakes a
+// stopped machine for a few seconds, which is the point: it shows the node answers a first connection.
+// probeKept dials the kept node's relay port; tests point it at a stand-in listener, since the real port is fixed.
+var probeKept = fly.ProbeKept
+
+func (a *App) checkKept(ctx context.Context, f *fly.Fly, st fly.KeptState, add, addRaw adder) {
+	for _, o := range st.Others {
+		add(doctor.Warn, "kept node elsewhere", o+" is in this Fly account but was not made by this computer; only the computer that made it deletes it, at its expiry", "satmux-flight node import <bundle>")
+	}
+	k := st.Recorded
+	if k == nil {
+		return
+	}
+	switch {
+	case st.Unverified:
+		addRaw(doctor.Warn, "kept node", k.App+" is listed on Fly but its id cannot be verified", "satmux-flight nodes")
+		return
+	case st.Replaced:
+		addRaw(doctor.Warn, "kept node", k.App+" is recorded here, but the app with that name in this account is a different one", "satmux-flight node drop --forget")
+		return
+	case !st.OnFly:
+		addRaw(doctor.Warn, "kept node", k.App+" is recorded here but not in this login's list; a different login can hide an app that still bills", "satmux-flight node drop --forget")
+		return
+	}
+	if uerr := k.ExpiryUnknown(); uerr != nil {
+		fix := "satmux-flight node drop --forget"
+		if k.Damaged == nil {
+			fix = "satmux-flight node keep"
+		}
+		addRaw(doctor.Warn, "kept node", fmt.Sprintf("%s has an expiry that cannot be trusted, so it is not used or probed: %v", k.App, uerr), fix)
+		return
+	}
+	if k.Expired(time.Now()) {
+		// An expired node is not used, and asking its port would wake a machine that is about to be deleted.
+		fix := "satmux-flight node import <fresh bundle>"
+		if k.Maker {
+			fix = "satmux-flight node extend"
+		}
+		addRaw(doctor.Warn, "kept node", fmt.Sprintf("%s EXPIRED at %s and is no longer used; its machine is %s; %s", k.App, expiryText(k.Expires), f.KeptMachine(ctx, k.App), fly.KeptIdleCost), fix)
+		return
+	}
+	addRaw(doctor.OK, "kept node", fmt.Sprintf("%s %s port %d, machine %s; %s; expires %s", k.App, k.Host, k.Port, f.KeptMachine(ctx, k.App), fly.KeptIdleCost, expiryText(k.Expires)), "")
+	pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := probeKept(pctx, *k, 25*time.Second); err != nil {
+		if ctx.Err() != nil { // the time ran out before the node was asked: that is not a closed port
+			addRaw(doctor.Warn, "kept node port", "not tested: the time for this check ran out before the port was tried", "satmux-flight doctor")
+			return
+		}
+		addRaw(doctor.Warn, "kept node port", fmt.Sprintf("%s does not answer (%v)", relayAddr(k.Host, k.Port), err), "satmux-flight up")
+	} else {
+		addRaw(doctor.OK, "kept node port", relayAddr(k.Host, k.Port)+" answers", "")
 	}
 }

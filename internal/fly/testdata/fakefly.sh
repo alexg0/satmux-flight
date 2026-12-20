@@ -10,7 +10,7 @@ if [ -n "${FAKE_FAIL:-}" ] && [ "$1 $2" = "$FAKE_FAIL" ]; then echo "Error: simu
 case "$1 $2" in
   "auth whoami")
     case "${FAKE_WHOAMI:-ok}" in
-      ok) echo "me@example.com" ;;
+      ok) echo "${FAKE_ACCOUNT:-me@example.com}" ;;
       notoken) echo "Error: no access token available. Please login with 'flyctl auth login'" >&2; exit 1 ;;
       rejected) echo "Error: You must be authenticated to view this." >&2; exit 1 ;;
       proxy) echo 'Error: Post "https://api.fly.io/graphql": proxyconnect tcp: dial tcp 127.0.0.1:8118: connect: connection refused' >&2; exit 1 ;;
@@ -20,7 +20,7 @@ case "$1 $2" in
     printf '['; sep=""; while read -r n; do [ -n "$n" ] && { printf '%s{"Name":"%s","ID":"%s"}' "$sep" "$n" "$( [ -n "${FAKE_NO_ID:-}" ] && echo "" || echo "id-$n${FAKE_ID_SUFFIX:-}")"; sep=","; }; done <"$D/apps"; printf ']\n' ;;
   "apps create") echo "$3" >>"$D/apps"; if [ -n "${FAKE_CREATE_AMBIG:-}" ]; then echo "Error: context deadline exceeded" >&2; exit 1; fi ;;
   "apps destroy") grep -vx "$3" "$D/apps" >"$D/apps.new"; mv "$D/apps.new" "$D/apps"; rm -f "$D/machines-$3" "$D/ips-$3" ;;
-  "secrets import") cat >"$D/secrets-$app" ;;
+  "secrets import") cat >"$D/secrets-$app"; [ -n "${FAKE_LOCK_DIR:-}" ] && chmod 500 "$FAKE_LOCK_DIR"; true ;;
   "ips allocate-v4") echo "203.0.113.$((RANDOM % 200 + 1))" >"$D/ips-$app" ;;
   "ips list") if [ -s "$D/ips-$app" ]; then echo "[{\"Type\":\"v4\",\"Address\":\"$(cat "$D/ips-$app")\"},{\"Type\":\"v6\",\"Address\":\"2001:db8::1\"}]"; else echo '[]'; fi ;;
   "machine list") if [ -s "$D/machines-$app" ]; then echo "[{\"id\":\"m1\",\"state\":\"$(cat "$D/machines-$app")\"}]"; else echo '[]'; fi ;;

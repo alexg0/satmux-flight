@@ -28,6 +28,10 @@ import (
 // secret (or writes it to a 0600 file on an ssh host); the relay never generates its own.
 const KeyEnv = "SATMUX_FLIGHT_KEY"
 
+// ExpiresEnv is the optional time (Unix seconds) after which the relay stops serving and exits, so a kept node
+// ends its own service at its expiry with the computer that made it switched off.
+const ExpiresEnv = "SATMUX_FLIGHT_EXPIRES"
+
 // RunRelay serves until ctx ends. keyEnc is keys.Key.Encode output.
 func RunRelay(ctx context.Context, listen, keyEnc string, quality int, log *slog.Logger) error {
 	k, err := keys.Decode(keyEnc)

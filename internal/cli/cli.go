@@ -4,6 +4,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"github.com/alexg0/satmux-flight/internal/duration"
 	"io"
 	"os"
 	"path/filepath"
@@ -29,11 +30,12 @@ type CLI struct {
 	Globals
 
 	Up     UpCmd     `cmd:"" help:"Get a relay, start the local client and route this Mac through it."`
-	Off    OffCmd    `cmd:"" help:"Restore the Mac's settings, stop the client and delete the relay after a delay."`
+	Off    OffCmd    `cmd:"" help:"Restore the Mac's settings, stop the client and delete a throwaway relay after a delay; a kept node stays."`
 	Status StatusCmd `cmd:"" help:"Show the client, the relay node, the proxies and the auto-off time."`
 	Doctor DoctorCmd `cmd:"" help:"Check everything flights depend on, with a fix for each problem."`
 	Config ConfigCmd `cmd:"" help:"Show, create or change the config file."`
-	Nodes  NodesCmd  `cmd:"" help:"List the Fly relay nodes in your account; --delete removes leftovers."`
+	Nodes  NodesCmd  `cmd:"" help:"List the Fly relay nodes in your account, the kept node apart; --delete removes leftovers."`
+	Node   NodeCmd   `cmd:"" help:"Keep one long-lived Fly node for flights: keep, drop, export, import."`
 	Bench  BenchCmd  `cmd:"" help:"Time a few URLs direct and through the running client."`
 
 	Relay  RelayCmd  `cmd:"" help:"Run the relay (the same binary runs on Fly or your own server)." group:"internal"`
@@ -69,15 +71,19 @@ type App struct {
 	degraded bool
 }
 
+// executable names the program started for the background processes (client, reaper). Tests replace it so a
+// start never runs the test binary itself, which would run the whole suite again as a background process.
+var executable = os.Executable
+
 // Run parses args and runs the selected command, returning the process exit code.
 func Run(version string, args []string, out, errw io.Writer) int {
 	var c CLI
-	self, _ := os.Executable()
+	self, _ := executable()
 	app := &App{Version: version, Globals: &c.Globals, Out: out, Err: errw, In: os.Stdin, Self: self}
 	exited := -1
 	parser, err := kong.New(&c,
 		kong.Name("satmux-flight"),
-		kong.Description("Run a throwaway satmux relay on Fly.io, route your Mac through it on a flight, and delete it after you land."),
+		kong.Description("Run a satmux relay on Fly.io (throwaway by default, or one you keep), route your Mac through it on a flight, and delete a throwaway relay after you land."),
 		kong.UsageOnError(),
 		kong.Vars{"version": version},
 		kong.Writers(out, errw),
@@ -217,10 +223,10 @@ func (a *App) buildBackend(cfg *config.Config) (backend.Backend, error) {
 	switch name := cfg.Get("backend"); name {
 	case "fly":
 		return &fly.Fly{
-			Org: cfg.Get("fly.org"), Region: cfg.Get("fly.region"), Image: cfg.Get("fly.image"),
-			Version: a.Version, MemoryMB: cfg.Int("fly.memory_mb"), Port: cfg.Int("port"),
+			Org: cfg.Get("fly.org"), Region: cfg.Get("fly.region"), KeptRegion: cfg.Get("fly.kept_region"), Image: cfg.Get("fly.image"),
+			Version: a.Version, MemoryMB: cfg.Int("fly.memory_mb"), Port: cfg.Int("port"), KeptTTL: keptTTL(cfg),
 			StateDir: cfg.Paths.State, LinuxBinary: os.Getenv("SATMUX_FLIGHT_LINUX_BINARY"),
-			Held:  func() bool { return sessionHeld(cfg.Paths.State) },
+			Held:  func() bool { return sessionHeldOnTemp(cfg.Paths.State) },
 			Spawn: func() error { return a.spawnReaper(cfg) },
 			Log:   func(f string, v ...any) { a.say(cfg, f, v...) },
 		}, nil
@@ -243,4 +249,13 @@ func (a *App) buildBackend(cfg *config.Config) (backend.Backend, error) {
 			"SATMUX_FLIGHT_PORT=" + cfg.Get("port"), "SATMUX_FLIGHT_STATE=" + dir, "SATMUX_FLIGHT_REGION=" + cfg.Get("fly.region"),
 		}}, nil
 	}
+}
+
+// keptTTL is fly.kept_for as a length, or zero (the built-in default) when it cannot be read.
+func keptTTL(cfg *config.Config) time.Duration {
+	d, err := duration.Parse(cfg.Get("fly.kept_for"), false)
+	if err != nil {
+		return 0
+	}
+	return d
 }

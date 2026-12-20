@@ -29,6 +29,14 @@ func TestRedact(t *testing.T) {
 	}
 }
 
+// Intent (review): a shared report names no kept app either, and says which kind it was.
+func TestRedactNamesKeptApps(t *testing.T) {
+	out := Redact("warn  kept node elsewhere: satmux-kept-sjc-0a1b2c is in this account")
+	if strings.Contains(out, "sjc") || strings.Contains(out, "0a1b2c") || !strings.Contains(out, "satmux-kept-[region]-[id]") {
+		t.Errorf("kept name survived: %s", out)
+	}
+}
+
 func TestCountsAndText(t *testing.T) {
 	r := Report{Results: []Result{{Level: OK, Name: "a"}, {Level: Warn, Name: "b", Fix: "do x"}, {Level: Fail, Name: "c", Detail: "bad"}}}
 	var sb strings.Builder

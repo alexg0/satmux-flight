@@ -15,8 +15,8 @@ import (
 
 // OffCmd undoes `up`.
 type OffCmd struct {
-	Delay string `arg:"" optional:"" help:"Delete the node after this long (default from config delete_after: 30m); 0 deletes now."`
-	Now   bool   `help:"Delete the node immediately."`
+	Delay string `arg:"" optional:"" help:"Delete a throwaway node after this long (default from config delete_after: 30m); 0 deletes now. A kept node stays until its expiry."`
+	Now   bool   `help:"Delete a throwaway node immediately."`
 	// Release clears the hold a failed start leaves on a node it did not confirm making, once you have dealt with it.
 	Release bool `help:"Clear the hold on a node a failed start kept for review, without ending it."`
 }
@@ -153,6 +153,10 @@ func (a *App) teardown(ctx context.Context, cfg *config.Config, delay time.Durat
 	if sess != nil && sess.Keep {
 		// A failed start that did not confirm making this node left it for review; no teardown ends it.
 		a.say(cfg, "the node was kept: this tool did not confirm making it. %s", a.reviewHint(cfg))
+	} else if keptFlySession(sess) {
+		// Ending a kept session leaves the node; running Down here would postpone or run an unrelated
+		// temporary node's scheduled delete.
+		a.say(cfg, "the kept node %s stays; `satmux-flight node drop` deletes it", sess.ID)
 	} else if sess != nil || (!degraded && cfg.Get("backend") == "fly") {
 		be, err := a.buildBackend(cfg)
 		if err != nil {

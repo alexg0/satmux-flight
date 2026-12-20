@@ -85,7 +85,7 @@ var (
 	ipv4    = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}\b`)
 	ipv6    = regexp.MustCompile(`(?i)\b(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{1,4}\b|[0-9a-f:]*::[0-9a-f:]*`)
 	urlQ    = regexp.MustCompile(`(https?://)(?:[^/\s@]*@)?([^\s?#]*)(?:[?#]\S*)?`)
-	appName = regexp.MustCompile(`satmux-temp-[a-z]{3}-[0-9a-f]{6}`)
+	appName = regexp.MustCompile(`satmux-(temp|kept)-[a-z]{3}-[0-9a-f]{6}`)
 	secret  = regexp.MustCompile(`(?i)(token|key|secret|SATMUX_FLIGHT_KEY)(=|:\s*)\S+`)
 	longB64 = regexp.MustCompile(`[A-Za-z0-9+_-]{40,}={0,2}`)
 	email   = regexp.MustCompile(`[\w.+-]+@[\w-]+\.[\w.-]+`)
@@ -104,7 +104,7 @@ func Redact(s string) string {
 		return "[ip]"
 	})
 	s = ipv6.ReplaceAllString(s, "[ip]")
-	s = appName.ReplaceAllString(s, "satmux-temp-[region]-[id]")
+	s = appName.ReplaceAllString(s, "satmux-${1}-[region]-[id]")
 	s = secret.ReplaceAllString(s, "${1}${2}[redacted]")
 	s = longB64.ReplaceAllString(s, "[redacted]")
 	return email.ReplaceAllString(s, "[email]")
