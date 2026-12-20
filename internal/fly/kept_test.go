@@ -638,6 +638,7 @@ func TestKeepSettlesAProposalForAnAppItVerifiedAsItsOwn(t *testing.T) {
 	k := r.keep()
 	os.Remove(filepath.Join(r.f.dir(), "kept-app"))
 	os.Remove(filepath.Join(r.f.dir(), "owned-apps")) // the create failed between recording the id and ownership
+	os.Remove(filepath.Join(r.f.dir(), "kept-maker"))
 	r.f.writeFile(keptProposal, k.App+" "+itoa(r.now.Unix()))
 	before := r.count("apps create")
 	got, _, err := r.f.Keep(context.Background(), keptKey(t))
@@ -646,6 +647,9 @@ func TestKeepSettlesAProposalForAnAppItVerifiedAsItsOwn(t *testing.T) {
 	}
 	if !r.f.owned(k.App) || r.f.readFile(keptProposal) != "" || r.f.readFile("kept-app") != k.App {
 		t.Errorf("proposal=%q kept-app=%q", r.f.readFile(keptProposal), r.f.readFile("kept-app"))
+	}
+	if !got.Maker {
+		t.Error("the computer that made the app was not given its expiry authority when the create was settled")
 	}
 }
 
@@ -1076,5 +1080,36 @@ func TestTheNodeIsToldItsDeadlineAndExtendMovesIt(t *testing.T) {
 	os.WriteFile(filepath.Join(r.fake, "apps"), nil, 0o600)
 	if _, err := r.f.ExtendKept(context.Background(), 96*time.Hour); err == nil || !r.f.Kept().Expires.Equal(before) {
 		t.Errorf("an extension of an app that cannot be seen changed the record: %v", err)
+	}
+}
+
+// Intent (captain): a computer that imported the node connects with the client key kept beside its own different
+// full key, and a throwaway node still uses the full key.
+func TestImporterReusesTheNodeWithItsClientKeyWhileItsOwnKeyDiffers(t *testing.T) {
+	a := newRig(t)
+	k := a.keep()
+	_, id := a.f.KeptID()
+	b := newRig(t)
+	sharedAccount(t, a, b)
+	own, _ := keys.Generate()
+	if err := importWith(b.f, bundleFor(t, k, id, k.Host), own.Encode()); err != nil {
+		t.Fatal(err)
+	}
+	ep, err := b.f.Up(context.Background(), own.Encode())
+	if err != nil || ep.ID != k.App || ep.Created {
+		t.Fatalf("up with the importer's own key: %+v %v", ep, err)
+	}
+}
+
+// Intent (captain): the node's deadline is pushed whenever it differs from the one the node holds, not only
+// when the key changes.
+func TestKeepPushesAChangedDeadlineToTheNode(t *testing.T) {
+	r := newRig(t)
+	k := r.keep()
+	r.f.KeptFor = 500 * time.Hour
+	k2, _, err := r.f.Keep(context.Background(), keptKey(t))
+	want := fmt.Sprintf("SATMUX_FLIGHT_EXPIRES=%d", k2.Expires.Unix())
+	if err != nil || k2.Expires.Equal(k.Expires) || !strings.Contains(r.secrets(k.App), want) {
+		t.Errorf("deadline %v -> %v err=%v\n%s", k.Expires, k2.Expires, err, r.secrets(k.App))
 	}
 }
