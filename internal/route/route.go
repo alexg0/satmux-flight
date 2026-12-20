@@ -290,23 +290,35 @@ var ghTimeout = 10 * time.Second
 
 // ghCommand builds a gh run bound to one config directory and to ghTimeout. WaitDelay also bounds the wait for
 // output descriptors that a child of gh may still hold after gh itself has been killed.
-func ghCommand(dir string, args ...string) (*exec.Cmd, context.CancelFunc, *bytes.Buffer, *bytes.Buffer) {
+func ghCommand(dir string, args ...string) (*exec.Cmd, context.Context, context.CancelFunc, *bytes.Buffer, *bytes.Buffer) {
 	ctx, cancel := context.WithTimeout(context.Background(), ghTimeout)
 	cmd := exec.CommandContext(ctx, "gh", args...)
 	cmd.Env = append(os.Environ(), "GH_CONFIG_DIR="+dir)
 	cmd.WaitDelay = time.Second
 	var o, e bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &o, &e
-	return cmd, cancel, &o, &e
+	return cmd, ctx, cancel, &o, &e
+}
+
+// errGhTimeout marks a gh call that did not finish in time. Nothing was learned about the config, so the
+// problem is retryable and no edit by the person is called for.
+var errGhTimeout = errors.New("gh did not answer in time")
+
+// ghErr wraps a failed gh call, as a retryable timeout when the deadline or the wait for its output ran out.
+func ghErr(ctx context.Context, err error) error {
+	if ctx.Err() != nil || errors.Is(err, exec.ErrWaitDelay) {
+		return fmt.Errorf("%w (limit %v plus about a second to collect its output): %v", errGhTimeout, ghTimeout, err)
+	}
+	return err
 }
 
 // runGh runs gh against one named config directory, so the file that was saved is the file that is changed
 // whatever the environment says later.
 func runGh(dir string, args ...string) (string, error) {
-	cmd, cancel, o, e := ghCommand(dir, args...)
+	cmd, ctx, cancel, o, e := ghCommand(dir, args...)
 	defer cancel()
 	if err := cmd.Run(); err != nil {
-		return o.String(), fmt.Errorf("gh %s: %s: %w", strings.Join(args, " "), strings.TrimSpace(e.String()), err)
+		return o.String(), fmt.Errorf("gh %s: %s: %w", strings.Join(args, " "), strings.TrimSpace(e.String()), ghErr(ctx, err))
 	}
 	return o.String(), nil
 }
@@ -998,6 +1010,9 @@ func (r *Router) restoreGh(saved *Saved) error {
 	// A spelling of the key that no text scan sees (an escaped key) can sit beside the plain line, so the edit is
 	// tried in a scratch directory first: gh must read back the original setting from it, or nothing is written.
 	if err := ghReadsOriginal(next, f.KeyLine); err != nil {
+		if errors.Is(err, errGhTimeout) {
+			return fmt.Errorf("gh did not answer in time, so its config file was not restored and nothing was changed (%v); run `satmux-flight off` again", err)
+		}
 		return fmt.Errorf("gh's config file would still not hold its original socket setting after the edit (%v), so it was not restored; fix it by hand and run `satmux-flight off` again", err)
 	}
 	mode := os.FileMode(0o600)
@@ -1032,13 +1047,13 @@ func ghReadsOriginal(text, keyLine string) error {
 	payload := []byte(text + "\n# " + strings.Repeat("padding after the candidate\n# ", 1<<15) + "\n")
 	stop, done := make(chan struct{}), make(chan error, 1)
 	go func() { done <- servePipe(pipe, payload, stop) }()
-	cmd, cancel, o, e := ghCommand(dir, "config", "get", "http_unix_socket")
+	cmd, ctx, cancel, o, e := ghCommand(dir, "config", "get", "http_unix_socket")
 	defer cancel()
 	runErr := cmd.Run()
 	close(stop)
 	werr := <-done
 	if runErr != nil {
-		return fmt.Errorf("gh config get: %s: %w", strings.TrimSpace(e.String()), runErr)
+		return fmt.Errorf("gh config get: %s: %w", strings.TrimSpace(e.String()), ghErr(ctx, runErr))
 	}
 	if werr != nil {
 		return fmt.Errorf("gh did not read the whole candidate config: %w", werr)
@@ -1053,6 +1068,8 @@ func ghReadsOriginal(text, keyLine string) error {
 // completed, failed, or stop is closed. The pipe is opened and written without blocking, and both are retried
 // every millisecond, because a blocking open or write cannot be cancelled when gh never reads.
 func servePipe(pipe string, payload []byte, stop <-chan struct{}) error {
+	fin := make(chan struct{})
+	defer close(fin)
 	var w *os.File
 	for off := 0; ; {
 		select {
@@ -1068,6 +1085,15 @@ func servePipe(pipe string, payload []byte, stop <-chan struct{}) error {
 			switch {
 			case err == nil:
 				w = f
+				// On Linux a write to a pipe waits in Go's poller and ignores the retry loop, so closing the
+				// file is what cancels it; where the file is not pollable the loop's stop check does.
+				go func() {
+					select {
+					case <-stop:
+						f.Close()
+					case <-fin:
+					}
+				}()
 			case errors.Is(err, syscall.ENXIO):
 				time.Sleep(time.Millisecond)
 				continue
@@ -1079,7 +1105,10 @@ func servePipe(pipe string, payload []byte, stop <-chan struct{}) error {
 		off += n
 		switch {
 		case off == len(payload):
-			return w.Close()
+			if err := w.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+				return err
+			}
+			return nil
 		case err == nil || errors.Is(err, syscall.EAGAIN):
 			time.Sleep(time.Millisecond)
 		default:

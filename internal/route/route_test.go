@@ -1,6 +1,7 @@
 package route
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -2184,10 +2185,11 @@ func TestGhWaitsAreBoundedAndTheWriterIsJoined(t *testing.T) {
 		}
 	})
 	for name, body := range map[string]string{
-		"gh hangs without opening the pipe": "exec sleep 8",
-		"gh quits without opening the pipe": "exit 0",
-		"gh opens the pipe and never reads": "exec 3<\"$GH_CONFIG_DIR/config.yml\"\nexec sleep 8",
-		"gh reads everything":               "cat \"$GH_CONFIG_DIR/config.yml\" >/dev/null",
+		"gh hangs without opening the pipe":  "exec sleep 8",
+		"gh quits without opening the pipe":  "exit 0",
+		"gh opens the pipe and never reads":  "exec 3<\"$GH_CONFIG_DIR/config.yml\"\nexec sleep 8",
+		"a child keeps the pipe open unread": "sleep 8 <\"$GH_CONFIG_DIR/config.yml\" &\nexit 0",
+		"gh reads everything":                "cat \"$GH_CONFIG_DIR/config.yml\" >/dev/null",
 	} {
 		t.Run("writer exits when "+name, func(t *testing.T) {
 			fakeGh(t, body)
@@ -2197,5 +2199,22 @@ func TestGhWaitsAreBoundedAndTheWriterIsJoined(t *testing.T) {
 				t.Errorf("a writer goroutine is still running: %d, was %d", runtime.NumGoroutine(), base)
 			}
 		})
+	}
+}
+
+// Intent (review: a timeout is retryable, not a config problem): a gh that does not answer is reported as a
+// timeout, which the restore messages treat as "run off again", not as a file for the person to edit.
+func TestGhTimeoutIsReportedAsRetryable(t *testing.T) {
+	old := ghTimeout
+	ghTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { ghTimeout = old })
+	fakeGh(t, "exec sleep 8")
+	_, err := runGh(t.TempDir(), "config", "get", "http_unix_socket")
+	if !errors.Is(err, errGhTimeout) {
+		t.Fatalf("a hung gh was not reported as a timeout: %v", err)
+	}
+	fakeGh(t, "echo boom >&2\nexit 1")
+	if _, err := runGh(t.TempDir(), "config", "get", "x"); err == nil || errors.Is(err, errGhTimeout) {
+		t.Fatalf("a failing gh was reported as a timeout: %v", err)
 	}
 }
