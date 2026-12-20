@@ -103,6 +103,10 @@ type lifecycle struct {
 
 const lifecycleFile = "kept-lifecycle"
 
+// errNoLifecycle marks a recorded kept node with no lifecycle record at all: its deadline and who may delete it
+// are unknown, which is not the same as having none.
+var errNoLifecycle = errors.New("there is no lifecycle record for it")
+
 // readLifecycle reads the stored record as it is. A missing file is os.ErrNotExist; a file that cannot be read
 // or parsed is any other error, which no caller may treat as "no record": the record may be the only thing
 // that schedules the deletion of a node that bills.
@@ -177,6 +181,9 @@ func (f *Fly) Kept() *KeptInfo {
 	k.Port = keptPort
 	l, ok, lerr := f.lifecycleOf(app)
 	k.Damaged = lerr
+	if !ok && lerr == nil {
+		k.Damaged = errNoLifecycle
+	}
 	if ok {
 		k.Maker = l.Maker
 		if l.Serving > 0 {
@@ -187,6 +194,30 @@ func (f *Fly) Kept() *KeptInfo {
 		}
 	}
 	return k
+}
+
+// restorePointer writes the kept-app pointer back from a surviving lifecycle record, so every check that works
+// from the pointer (keep, the deleting process) applies to the node the record describes, visible on Fly or not.
+// It does nothing while a pointer exists or when there is no record, and refuses a record that names an app the
+// kept rules do not allow, so nothing is made or deleted over it.
+func (f *Fly) restorePointer() (restored bool, err error) {
+	if f.Kept() != nil {
+		return false, nil
+	}
+	l, err := f.readLifecycle()
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !KeptNameRE.MatchString(l.App) {
+		return false, fmt.Errorf("the lifecycle record %s names %q, which is not a kept node's name", lifecycleFile, l.App)
+	}
+	if err := f.writeFile("kept-app", l.App); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // proposeDeadline records the deadline about to be told to the node. The cleanup bound is raised to it before
@@ -425,20 +456,15 @@ func (f *Fly) Keep(ctx context.Context, key string) (k KeptInfo, created bool, e
 	// A lifecycle record that survived the loss of the pointer still describes a node that may bill and that
 	// this computer may owe a deletion: the pointer is restored from it, so the checks below apply to that app
 	// (visible, hidden or replaced) and no second app is made over it.
-	if f.Kept() == nil {
-		l, lerr := f.readLifecycle()
-		switch {
-		case lerr == nil && KeptNameRE.MatchString(l.App):
-			if err := f.writeFile("kept-app", l.App); err != nil {
-				return k, false, err
-			}
-			f.logf("restored the pointer to the kept node %s from its lifecycle record", l.App)
-			if err := f.watchExpiry(f.Kept()); err != nil {
-				f.logf("could not start the process that deletes the kept node at its expiry: %v", err)
-			}
-		case lerr != nil && !errors.Is(lerr, os.ErrNotExist):
-			return k, false, backend.Errf(backend.ExitBackend, "repair the file, or run `satmux-flight node drop --forget` to forget this computer's record",
-				"this computer's lifecycle record cannot be read, so no node was made or changed: %v", lerr)
+	restored, rerr := f.restorePointer()
+	if rerr != nil {
+		return k, false, backend.Errf(backend.ExitBackend, "repair the file, or run `satmux-flight node drop --forget` to forget this computer's record",
+			"this computer's lifecycle record cannot be used, so no node was made or changed: %v", rerr)
+	}
+	if restored {
+		f.logf("restored the pointer to the kept node %s from its lifecycle record", f.Kept().App)
+		if err := f.watchExpiry(f.Kept()); err != nil {
+			f.logf("could not start the process that deletes the kept node at its expiry: %v", err)
 		}
 	}
 	var existing []string
@@ -452,16 +478,6 @@ func (f *Fly) Keep(ctx context.Context, key string) (k KeptInfo, created bool, e
 			return k, false, backend.Errf(backend.ExitBackend, "run `satmux-flight node keep` again in a moment",
 				"the kept node %s is listed on Fly but its id is missing here or on Fly, so it cannot be checked; nothing was changed", rec.App)
 		case f.sameApp(rows, rec.App):
-			// Only the computer that made the node sets its deadline or provisions it: a computer that merely
-			// shares the relay key (an import) leaves it to the maker, whose deletion time would not move.
-			if l, ok, lerr := f.lifecycleOf(rec.App); lerr != nil {
-				return k, false, lerr
-			} else if !ok || !l.Maker {
-				e := backend.Errf(backend.ExitUsage, "run `satmux-flight node keep` on the computer that made the node",
-					"%s was not made by this computer, so it cannot be kept, extended or set up here; nothing was changed", rec.App)
-				e.Untouched = true
-				return k, false, e
-			}
 			app = rec.App
 		default:
 			// A list that does not show the app is not proof it is gone: another login or a narrower token hides
@@ -469,22 +485,11 @@ func (f *Fly) Keep(ctx context.Context, key string) (k KeptInfo, created bool, e
 			return k, false, keptRetained(rec.App, rows)
 		}
 	}
-	if app == "" { // adopt one this tool made whose pointer was lost, rather than make a second
-		for _, n := range existing {
-			if KeptNameRE.MatchString(n) && f.owned(n) && f.sameApp(rows, n) {
-				app = n
-				if err := f.writeFile("kept-app", app); err != nil {
-					return k, false, err
-				}
-				break
-			}
-		}
-	}
 	if app == "" {
 		for _, n := range existing {
 			if KeptNameRE.MatchString(n) {
 				return k, false, backend.Errf(backend.ExitBackend, "on the computer that made it run `satmux-flight node export`, then `satmux-flight node import` here; or delete it with `fly apps destroy "+n+"`",
-					"the account already has a kept node, %s, that this computer did not make; a second one would cost another $2 a month for its address", n)
+					"the account already has a kept node, %s, that this computer has no record of making; a second one would cost another $2 a month for its address", n)
 			}
 		}
 		region, err := f.resolveRegionOf(ctx, f.KeptRegion, "fly.kept_region")
@@ -501,6 +506,17 @@ func (f *Fly) Keep(ctx context.Context, key string) (k KeptInfo, created bool, e
 		_ = os.Remove(filepath.Join(f.dir(), keptProposal))
 	} else {
 		f.logf("using the kept node %s", app)
+	}
+	// One boundary for every way to this point (a recorded app, a created one): only the computer that made the
+	// node, with its ID-bound maker record, sets its deadline or provisions it. A computer that merely shares the
+	// relay key leaves that to the maker, whose deletion time would not move.
+	if l, ok, lerr := f.lifecycleOf(app); lerr != nil {
+		return k, created, lerr
+	} else if !ok || !l.Maker {
+		e := backend.Errf(backend.ExitUsage, "run `satmux-flight node keep` on the computer that made the node",
+			"%s was not made by this computer, so it cannot be kept, extended or set up here; nothing was changed", app)
+		e.Untouched = true
+		return k, created, e
 	}
 	if have := f.readFile("key-" + app); have != "" && have != f.keyID(app, key) {
 		e := backend.Errf(backend.ExitBackend, "use the key file this node was made with (`satmux-flight node import`), or delete the node with `satmux-flight node drop`",
@@ -557,7 +573,7 @@ func (f *Fly) ttl() time.Duration {
 	return DefaultKeptTTL
 }
 
-// setExpiry proposes the deadline for the node just made or adopted. A new node, a node with no deadline yet,
+// setExpiry proposes the deadline for the node just made or recorded as made here. A new node, a node with no deadline yet,
 // or an explicit KeptFor starts a fresh period from now; otherwise a deadline already recorded, confirmed or
 // waiting for confirmation, is kept and a retry finishes telling it to the node.
 func (f *Fly) setExpiry(app string) error {
@@ -566,13 +582,7 @@ func (f *Fly) setExpiry(app string) error {
 		return err
 	}
 	if !ok {
-		l = lifecycle{App: app, ID: f.readFile("id-" + app)}
-		if l.ID == "" {
-			return nil
-		}
-		if err := f.saveLifecycle(l); err != nil {
-			return err
-		}
+		return errors.New("no lifecycle record for " + app) // only a confirmed create writes one, as the maker's
 	}
 	if f.KeptFor == 0 && (l.Serving != 0 || l.Target != 0) {
 		return nil

@@ -233,26 +233,38 @@ func shortErr(err error) string {
 	return err.Error()
 }
 
-// keptSessionUnusable is true when the active session runs on the recorded kept node and that node is past its
-// expiry, or its expiry is unknown because its lifecycle record cannot be trusted. Nothing then dials its
-// address: a connection would wake a machine that is no longer used.
-func keptSessionUnusable(cfg *config.Config, be backend.Backend) bool {
+// keptSessionUnusable says why nothing may dial the active session's address: "expired" when the session runs
+// on the recorded kept node past its expiry, "unknown" when its expiry cannot be known (its lifecycle record is
+// missing, unreadable or for another app, or the session's kept node is not recorded here), and "" otherwise. A
+// connection would wake a machine that is no longer used.
+func keptSessionUnusable(cfg *config.Config, be backend.Backend) string {
 	f, ok := be.(*fly.Fly)
 	if !ok {
-		return false
+		return ""
 	}
 	sess := readSession(cfg.Paths.State)
+	if !keptFlySession(sess) {
+		return ""
+	}
 	k := f.Kept()
-	return keptFlySession(sess) && k != nil && sess.ID == k.App && (k.Damaged != nil || k.Expired(time.Now()))
+	switch {
+	case k == nil || sess.ID != k.App || k.Damaged != nil:
+		return "unknown"
+	case k.Expired(time.Now()):
+		return "expired"
+	}
+	return ""
 }
 
 // checkFetch fetches a page through the relay only where the client is confirmed as this session's.
-func checkFetch(ctx context.Context, cfg *config.Config, cs clientState, offline, expiredKept bool, add, addRaw adder) {
+func checkFetch(ctx context.Context, cfg *config.Config, cs clientState, offline bool, keptWhy string, add, addRaw adder) {
 	switch {
 	case offline:
 		add(doctor.Skip, "test fetch", "skipped (--offline)", "")
-	case expiredKept:
+	case keptWhy == "expired":
 		add(doctor.Skip, "test fetch", "skipped: the kept node this session uses has expired, and a request would wake its machine", "")
+	case keptWhy == "unknown":
+		add(doctor.Skip, "test fetch", "skipped: when the kept node this session uses expires is unknown (its lifecycle record is missing or cannot be trusted), and a request could wake a machine that is no longer used", "satmux-flight nodes")
 	case cs == clientUnverified:
 		add(doctor.Skip, "test fetch", "skipped: "+unverifiedNote, "install lsof")
 	case cs != clientUp:
@@ -341,7 +353,7 @@ func (a *App) checkNode(cfg *config.Config, be backend.Backend, berr, login erro
 	// Dialing the relay port wakes a stopped Fly machine, so it runs only when asked for (--fetch) and only
 	// for the session whose client is running against that very address; a failed attempt leaves an address
 	// behind that nothing uses.
-	if sess := readSession(cfg.Paths.State); probe && !keptSessionUnusable(cfg, be) && sess != nil && sess.Addr != "" && daemonPID(cfg) != 0 &&
+	if sess := readSession(cfg.Paths.State); probe && keptSessionUnusable(cfg, be) == "" && sess != nil && sess.Addr != "" && daemonPID(cfg) != 0 &&
 		strings.HasPrefix(strings.TrimSpace(readFile(stPath(cfg, "client.endpoint"))), sess.Addr+"|") {
 		c, err := net.DialTimeout("tcp", sess.Addr, 6*time.Second)
 		if err != nil {

@@ -116,7 +116,7 @@ func TestKeepAdoptsOwnedAndRefusesForeign(t *testing.T) {
 
 	r3 := newRig(t)
 	os.WriteFile(filepath.Join(r3.fake, "apps"), []byte("satmux-kept-sjc-aaaaaa\n"), 0o600)
-	if _, _, err := r3.f.Keep(context.Background(), keptKey(t)); err == nil || !strings.Contains(err.Error(), "did not make") {
+	if _, _, err := r3.f.Keep(context.Background(), keptKey(t)); err == nil || !strings.Contains(err.Error(), "no record of making") {
 		t.Errorf("a foreign kept app must be refused: %v", err)
 	}
 	if r3.count("apps create") != 0 || r3.count("apps destroy") != 0 || len(r3.apps()) != 1 {
@@ -1471,5 +1471,86 @@ func TestKeepRefusesAnUnreadableLifecycleWhenThePointerIsMissing(t *testing.T) {
 	}
 	if r.f.readFile("kept-app") != "" || r.count("apps create") != 1 {
 		t.Errorf("keep changed something:\n%s", strings.Join(r.calls(), "\n"))
+	}
+}
+
+// Intent (reviewer finding): the deleting process works from the surviving lifecycle record, so it does its
+// pass, and keeps the deletion owed when the app cannot be seen, without anyone rerunning `node keep` first.
+func TestReaperActsOnASurvivingRecordBeforeAnyKeepRetry(t *testing.T) {
+	for name, hide := range map[string]bool{"app visible": false, "app hidden from this login": true} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			r.keep()
+			if err := os.Remove(filepath.Join(r.f.dir(), "kept-app")); err != nil {
+				t.Fatal(err)
+			}
+			if hide {
+				os.WriteFile(filepath.Join(r.fake, "apps"), nil, 0o600)
+			}
+			r.now = r.now.Add(DefaultKeptTTL + time.Minute)
+			pending, err := r.f.Reap(context.Background())
+			if hide && (!pending || r.count("apps destroy") != 0) || !hide && (pending || err != nil || r.count("apps destroy") != 1) {
+				t.Errorf("reap: pending=%v err=%v destroys=%d", pending, err, r.count("apps destroy"))
+			}
+		})
+	}
+}
+
+// Intent (reviewer finding): a record that names an app the kept rules do not allow is never made over.
+func TestKeepRefusesALifecycleRecordForAnInvalidAppName(t *testing.T) {
+	r := newRig(t)
+	os.MkdirAll(r.f.dir(), 0o700)
+	os.WriteFile(filepath.Join(r.f.dir(), lifecycleFile), []byte(`{"app":"not-a-kept-name","id":"x","maker":true,"cleanup":1}`), 0o600)
+	if _, _, err := r.f.Keep(context.Background(), keptKey(t)); err == nil || r.count("apps create") != 0 {
+		t.Errorf("keep went on over a record for an invalid name: %v creates=%d", err, r.count("apps create"))
+	}
+}
+
+// Intent (captain: only the maker changes the deadline): an imported app that is in the ownership journal with
+// its pointer and lifecycle lost is not adopted as one this computer made.
+func TestJournalOnlyAppIsNeverAdoptedAsOneThisComputerMade(t *testing.T) {
+	a := newRig(t)
+	k := a.keep()
+	_, id := a.f.KeptID()
+	b := newRig(t)
+	sharedAccount(t, a, b)
+	if err := importWith(b.f, bundleFor(t, k, id, k.Host), keptKey(t)); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(filepath.Join(b.f.dir(), "kept-app"))
+	os.Remove(filepath.Join(b.f.dir(), lifecycleFile))
+	calls := len(b.calls())
+	b.f.KeptFor = 24 * time.Hour
+	if _, _, err := b.f.Keep(context.Background(), keptKey(t)); err == nil {
+		t.Error("an imported app was adopted and set up")
+	}
+	if b.f.readFile(lifecycleFile) != "" {
+		t.Error("a non-maker lifecycle record was created")
+	}
+	for _, c := range b.calls()[calls:] {
+		if strings.HasPrefix(c, "secrets import") || strings.HasPrefix(c, "deploy") || strings.HasPrefix(c, "ips allocate") || strings.HasPrefix(c, "apps create") {
+			t.Errorf("the importer ran %q", c)
+		}
+	}
+}
+
+// Intent (reviewer finding): a recorded kept node with no lifecycle record at all has an unknown expiry, not
+// none: it is not reused or exported, and no deletion is owed on it.
+func TestAMissingLifecycleFileMakesTheExpiryUnknown(t *testing.T) {
+	r := newRig(t)
+	r.keep()
+	os.Remove(filepath.Join(r.f.dir(), lifecycleFile))
+	if got := r.f.Kept(); got == nil || got.Damaged == nil || !got.Expires.IsZero() {
+		t.Fatalf("a missing record was not reported as unknown: %+v", got)
+	}
+	if _, err := r.f.Up(context.Background(), keptKey(t)); err == nil || !strings.Contains(err.Error(), "cannot be trusted") {
+		t.Errorf("up used a node whose expiry is unknown: %v", err)
+	}
+	if _, _, err := r.f.KeptSnapshot(); err == nil {
+		t.Error("a bundle without a deadline could be exported")
+	}
+	r.now = r.now.Add(10 * DefaultKeptTTL)
+	if pending, err := r.f.Reap(context.Background()); pending || err != nil || r.count("apps destroy") != 0 {
+		t.Errorf("reap: pending=%v err=%v destroys=%d", pending, err, r.count("apps destroy"))
 	}
 }

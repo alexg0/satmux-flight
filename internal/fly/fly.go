@@ -992,9 +992,15 @@ func (f *Fly) Reap(ctx context.Context) (pending bool, err error) {
 // reapKept deletes the kept node at its expiry, on the computer that made it. It reports whether the expiry is
 // still ahead. An app that cannot be confirmed as the one this tool made is left alone and its record kept.
 func (f *Fly) reapKept(ctx context.Context) (pending bool, err error) {
+	if _, err := f.restorePointer(); err != nil {
+		return true, fmt.Errorf("the kept node's lifecycle record cannot be used, so its deletion is still owed: %w", err)
+	}
 	k := f.Kept()
 	if k == nil {
 		return false, nil
+	}
+	if errors.Is(k.Damaged, errNoLifecycle) {
+		return false, nil // nothing records a deadline or a maker for it: there is no deletion this computer owes
 	}
 	if k.Damaged != nil {
 		// Who may delete the node and when are unknown, so the deletion stays owed and is reported on every

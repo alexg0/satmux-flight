@@ -1044,6 +1044,29 @@ func TestDoctorDoesNotProbeAnExpiredKeptNode(t *testing.T) {
 // Intent (reviewer finding, captain's expiry): `doctor --fetch` never connects to the relay of an expired
 // kept session, by its port check or by its fetch, because that would wake a machine no longer used.
 func TestDoctorFetchLeavesAnExpiredKeptSessionAlone(t *testing.T) {
+	doctorFetchLeavesKeptSessionAlone(t, "expired", expireKept, "EXPIRED")
+}
+
+// Intent (reviewer finding): the same holds while the node's expiry is unknown, whether its lifecycle record is
+// missing or the session's kept node is not recorded on this computer at all.
+func TestDoctorFetchLeavesAKeptSessionOfUnknownExpiryAlone(t *testing.T) {
+	t.Run("lifecycle record missing", func(t *testing.T) {
+		doctorFetchLeavesKeptSessionAlone(t, "unknown", func(t *testing.T, home string) {
+			if err := os.Remove(filepath.Join(stateDir(home), "fly", "kept-lifecycle")); err != nil {
+				t.Fatal(err)
+			}
+		}, "cannot be trusted")
+	})
+	t.Run("kept node not recorded here", func(t *testing.T) {
+		doctorFetchLeavesKeptSessionAlone(t, "unknown", func(t *testing.T, home string) {
+			if err := os.Remove(filepath.Join(stateDir(home), "fly", "kept-app")); err != nil {
+				t.Fatal(err)
+			}
+		}, "is unknown")
+	})
+}
+
+func doctorFetchLeavesKeptSessionAlone(t *testing.T, name string, damage func(*testing.T, string), want string) {
 	home, app := keepNode(t)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -1061,7 +1084,7 @@ func TestDoctorFetchLeavesAnExpiredKeptSessionAlone(t *testing.T) {
 			c.Close()
 		}
 	}()
-	expireKept(t, home)
+	damage(t, home)
 	cfg, _ := testApp().load(nil)
 	st := stateDir(home)
 	addr := ln.Addr().String()
@@ -1107,13 +1130,13 @@ http.server.ThreadingHTTPServer((host, int(port)), H).serve_forever()`
 	}
 	_, out, errOut := run("doctor", "--fetch")
 	if n := dials.Load(); n != 0 {
-		t.Errorf("doctor --fetch connected to an expired kept node %d times\n%s%s", n, out, errOut)
+		t.Errorf("doctor --fetch connected to a kept node whose use is blocked (%s) %d times\n%s%s", name, n, out, errOut)
 	}
 	if b, _ := os.ReadFile(proxied); len(b) != 0 {
 		t.Errorf("doctor --fetch fetched through the client of an expired kept session: %s", b)
 	}
-	if !strings.Contains(out+errOut, "EXPIRED") {
-		t.Errorf("doctor did not say the node expired:\n%s%s", out, errOut)
+	if !strings.Contains(out+errOut, want) {
+		t.Errorf("doctor did not say why the node is not used (%q):\n%s%s", want, out, errOut)
 	}
 }
 
@@ -1260,7 +1283,7 @@ func TestAKeptNodeWithAnUntrustedLifecycleIsNotUsedOrExported(t *testing.T) {
 	if err := writeSession(stateDir(home), &session{Pins: pinsOf(cfg), Addr: "127.0.0.1:9", ID: app}); err != nil {
 		t.Fatal(err)
 	}
-	if !keptSessionUnusable(cfg, be) {
+	if keptSessionUnusable(cfg, be) != "unknown" {
 		t.Error("doctor --fetch would dial or fetch through a kept session whose expiry is unknown")
 	}
 	os.Remove(filepath.Join(stateDir(home), "session.json"))
