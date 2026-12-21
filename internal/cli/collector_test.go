@@ -92,9 +92,34 @@ func TestUpAndOffRunTheCollectorOnceAnHour(t *testing.T) {
 	if b, _ := os.ReadFile(apps); !strings.Contains(string(b), "cccccc") {
 		t.Errorf("off ran the collector again within the hour: %q", b)
 	}
+	// once the hour has passed, off runs it
+	os.Remove(filepath.Join(stateDir(os.Getenv("HOME")), "fly", "sweep-last"))
+	run("off", "0")
+	if b, _ := os.ReadFile(apps); strings.Contains(string(b), "cccccc") {
+		t.Errorf("off did not run the collector when it was due: %q", b)
+	}
+	f, _ = os.OpenFile(filepath.Join(d, "apps"), os.O_APPEND|os.O_WRONLY, 0o600)
+	f.WriteString("satmux-temp-lax-cccccc\n")
+	f.Close()
+	os.WriteFile(filepath.Join(d, "machines-satmux-temp-lax-cccccc"), []byte("stopped"), 0o600)
+	os.WriteFile(filepath.Join(d, "events-satmux-temp-lax-cccccc"), []byte(strconv.FormatInt(time.Now().Add(-40*time.Hour).UnixMilli(), 10)), 0o600)
 	// nodes always runs it
 	run("nodes")
 	if b, _ := os.ReadFile(apps); strings.Contains(string(b), "cccccc") {
 		t.Errorf("nodes did not run the collector: %q", b)
+	}
+}
+
+// Intent (reviewer finding): a config that failed to load falls back to defaults, so neither off nor doctor may
+// run the collector on it; the person's own fly.leftover_after could be longer than the default.
+func TestCollectorDoesNotRunOnAConfigThatFailedToLoad(t *testing.T) {
+	apps := collectorRig(t)
+	path := os.Getenv("HOME") + "/.config/satmux-flight/config.toml"
+	os.MkdirAll(filepath.Dir(path), 0o700)
+	os.WriteFile(path, []byte("[fly]\nleftover_after = \"5m\"\n"), 0o600)
+	run("off", "0")
+	run("doctor", "--json")
+	if b, _ := os.ReadFile(apps); !strings.Contains(string(b), "aaaaaa") {
+		t.Errorf("the collector ran on a config that failed to load: %q", b)
 	}
 }

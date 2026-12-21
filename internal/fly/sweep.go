@@ -3,12 +3,14 @@ package fly
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/alexg0/satmux-flight/internal/backend"
 )
 
 // DefaultLeftoverAfter is how long every machine of a throwaway node must have been stopped before any
@@ -74,7 +76,7 @@ type machineRecord struct {
 }
 
 // stoppedAt reads when a stopped machine stopped: the time of its newest event, which must itself be the exit
-// event. Any other newest event (a start, a restart, a launch) means the state and the history disagree, and the
+// event (type exit or status stopped). Any other newest event (a start, a restart, a launch) means the state and the history disagree, and the
 // time is then unknown rather than guessed.
 func stoppedAt(m map[string]any) time.Time {
 	evs, _ := m["events"].([]any)
@@ -207,7 +209,11 @@ func (f *Fly) Sweep(ctx context.Context) (SweepReport, error) {
 		app, id := r[0], r[1]
 		switch {
 		case NameRE.MatchString(app):
-			if app == cur && f.sameApp(rows, app) {
+			if id == "" {
+				rep.Left = append(rep.Left, app+": Fly gave no id to confirm it, so it is left alone")
+				continue
+			}
+			if app == cur { // by name: an id file that is missing here must not make the current node a leftover
 				continue
 			}
 			if p, _ := f.stamped("create-proposal"); p == app {
@@ -226,9 +232,6 @@ func (f *Fly) Sweep(ctx context.Context) (SweepReport, error) {
 				rep.Left = append(rep.Left, fmt.Sprintf("%s: not deleted (%v)", app, lastLine(err.Error())))
 				continue
 			}
-			if p, _ := f.stamped("create-proposal"); p == app {
-				_ = os.Remove(filepath.Join(f.dir(), "create-proposal"))
-			}
 			rep.Deleted = append(rep.Deleted, app)
 		case KeptNameRE.MatchString(app):
 			if why := f.sweepKept(ctx, app, id, rec, rep.At); why == "" {
@@ -240,10 +243,9 @@ func (f *Fly) Sweep(ctx context.Context) (SweepReport, error) {
 	}
 	out := sweepRecord{At: rep.At.Unix(), DeletedAt: rep.At.Unix(), Deleted: rep.Deleted}
 	if len(rep.Deleted) == 0 {
-		_, out.Deleted, _, _ = f.LastSweep()
 		out.DeletedAt = 0
-		if _, _, prev, ok := f.LastSweep(); ok && !prev.IsZero() {
-			out.DeletedAt = prev.Unix()
+		if _, prevApps, prev, ok := f.LastSweep(); ok && !prev.IsZero() {
+			out.Deleted, out.DeletedAt = prevApps, prev.Unix()
 		}
 	}
 	b, _ := json.Marshal(out)
@@ -267,23 +269,34 @@ func (f *Fly) sweepKept(ctx context.Context, app, id string, rec *KeptInfo, now 
 	if !ok {
 		return "no readable deadline on it, so it is listed and never deleted by another computer (`satmux-flight node drop` deletes it)"
 	}
-	if rec != nil && rec.App == app && f.sameApp([][2]string{{app, id}}, app) {
+	rows := [][2]string{{app, id}}
+	switch {
+	case rec != nil && rec.App == app:
+		if f.idUnreadable(rows, app) || !f.sameApp(rows, app) {
+			return "this computer's record of it has no id that matches Fly's, so it is left alone"
+		}
 		if rec.Damaged != nil {
 			return "this computer's lifecycle record of it cannot be read, so it is left alone"
 		}
 		if rec.DeleteAt.After(at) {
 			at = rec.DeleteAt // a deadline this computer sent but that no machine shows yet
 		}
+	case rec == nil:
+		// The pointer may be lost while the lifecycle record, the only note of a deadline not yet on the node,
+		// survives: nothing is deleted on a name while the record is unreadable or names this app.
+		if l, err := f.readLifecycle(); !errors.Is(err, os.ErrNotExist) && (err != nil || l.App == app) {
+			return "this computer has a lifecycle record for it but no pointer (`satmux-flight node keep` restores it), so it is left alone"
+		}
 	}
 	if now.Before(at.Add(keptGrace)) {
 		return "its deadline is " + at.Format("2006-01-02 15:04 MST") + "; it is deleted a day after"
 	}
-	rows, err := f.appRows(ctx)
+	list, err := f.appRows(ctx)
 	if err != nil {
 		return "the app list failed, so it was not deleted"
 	}
 	found := false
-	for _, r := range rows {
+	for _, r := range list {
 		found = found || (r[0] == app && r[1] == id)
 	}
 	if !found {
@@ -302,21 +315,40 @@ func (f *Fly) sweepKept(ctx context.Context, app, id string, rec *KeptInfo, now 
 }
 
 // setDeadline writes the deadline to every relay machine of app. It is the only copy another computer can
-// read, so a machine that cannot take it is an error for the caller to weigh.
-func (f *Fly) setDeadline(ctx context.Context, app string, at int64) error {
+// read, so a machine that cannot take it is an error for the caller to weigh. With required, an app with no
+// relay machine to write to is an error too; without it (a node still being made) that is nothing to do.
+func (f *Fly) setDeadline(ctx context.Context, app string, at int64, required bool) error {
 	ms, err := f.machineRecords(ctx, app)
 	if err != nil {
 		return err
 	}
+	written := 0
 	for _, m := range ms {
-		if m.Name == PhoneMachineName || m.ID == "" {
+		if m.Name == PhoneMachineName {
 			continue
+		}
+		if m.ID == "" {
+			return backend.Errf(backend.ExitBackend, "", "fly machine list: the relay machine of %s has no id, so its deadline cannot be written", app)
 		}
 		if r := f.run(ctx, quick, "", "machine", "metadata", "set", m.ID, "-a", app, deadlineKey+"="+strconv.FormatInt(at, 10)); r.err != nil {
 			return f.fail("fly machine metadata set", r)
 		}
+		written++
+	}
+	if required && written == 0 {
+		return backend.Errf(backend.ExitBackend, "", "%s has no relay machine to carry its deadline", app)
 	}
 	return nil
+}
+
+// raiseDeadline writes the cleanup bound (the later of the old and the proposed deadline) before the node is
+// told anything, so the deadline other computers read never falls below one the node may still hold.
+func (f *Fly) raiseDeadline(ctx context.Context, app string, required bool) error {
+	l, ok, err := f.lifecycleOf(app)
+	if err != nil || !ok {
+		return fmt.Errorf("the lifecycle record of %s cannot be read: %v", app, err)
+	}
+	return f.setDeadline(ctx, app, l.Cleanup, required)
 }
 
 // publishDeadline writes the deadline the node confirmed holding. A failure only means another computer cannot
@@ -326,7 +358,7 @@ func (f *Fly) publishDeadline(ctx context.Context, app string) {
 	if err != nil || !ok || l.Serving == 0 {
 		return
 	}
-	if err := f.setDeadline(ctx, app, l.Serving); err != nil {
+	if err := f.setDeadline(ctx, app, l.Serving, true); err != nil {
 		f.logf("could not write %s's deadline where other computers can read it, so only this computer deletes it at its expiry (run `satmux-flight node keep` again to retry): %v", app, lastLine(err.Error()))
 	}
 }

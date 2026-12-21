@@ -226,3 +226,61 @@ func TestExtendWritesTheLaterDeadlineBeforeTellingTheNode(t *testing.T) {
 	}
 	_ = k
 }
+
+// Intent (reviewer finding): a missing local id file must not make the current node a leftover, and a lifecycle
+// record that survived the loss of its pointer must keep the kept node it describes.
+func TestSweepKeepsWhatLocalRecordsStillClaim(t *testing.T) {
+	r := newRig(t)
+	ep, err := r.f.Up(context.Background(), testKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(r.fake, "events-"+ep.ID), []byte(strconv.FormatInt(r.now.Add(-90*time.Hour).UnixMilli(), 10)), 0o600)
+	os.Remove(filepath.Join(r.f.dir(), "id-"+ep.ID))
+	if _, err := r.f.Sweep(context.Background()); err != nil || len(r.destroyed()) != 0 {
+		t.Fatalf("the current node was deleted without its id file: %v %v", err, r.destroyed())
+	}
+
+	k := newRig(t)
+	kept := k.keep()
+	k.now = k.now.Add(10 * 24 * time.Hour)
+	os.Remove(filepath.Join(k.f.dir(), "kept-app"))
+	if _, err := k.f.Sweep(context.Background()); err != nil || len(k.destroyed()) != 0 {
+		t.Fatalf("%s was deleted although this computer's lifecycle record still names it: %v %v", kept.App, err, k.destroyed())
+	}
+}
+
+// Intent (reviewer finding): `node keep` on an existing kept node raises the deadline other computers read to the
+// cleanup bound before it redeploys the node with a new one, as `node extend` does.
+func TestKeepRaisesTheReadableDeadlineBeforeRedeploying(t *testing.T) {
+	r := newRig(t)
+	r.keep()
+	r.f.KeptFor = 336 * time.Hour
+	calls := len(r.calls())
+	r.keep()
+	var seq []string
+	for _, c := range r.calls()[calls:] {
+		switch {
+		case strings.HasPrefix(c, "machine metadata"):
+			seq = append(seq, "meta="+c[strings.LastIndex(c, "=")+1:])
+		case strings.HasPrefix(c, "deploy"):
+			seq = append(seq, "deploy")
+		}
+	}
+	want := itoa(r.now.Add(336 * time.Hour).Unix())
+	if !equal(seq, []string{"meta=" + want, "deploy", "meta=" + want}) {
+		t.Errorf("order %v, want the new deadline written before and after the deploy", seq)
+	}
+}
+
+// Intent (reviewer finding): a deadline write that reached no relay machine is an error, never a silent success.
+func TestSetDeadlineWithoutARelayMachineIsAnErrorWhenRequired(t *testing.T) {
+	r := newRig(t)
+	r.tempNode("satmux-kept-lhr-aaaaaa", "", -1)
+	if err := r.f.setDeadline(context.Background(), "satmux-kept-lhr-aaaaaa", 5, true); err == nil {
+		t.Error("no relay machine, yet the write was reported as done")
+	}
+	if err := r.f.setDeadline(context.Background(), "satmux-kept-lhr-aaaaaa", 5, false); err != nil {
+		t.Errorf("a node still being made has nothing to write: %v", err)
+	}
+}

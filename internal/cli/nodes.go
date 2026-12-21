@@ -17,15 +17,14 @@ import (
 const collectEvery = time.Hour
 
 // collectLeftovers runs one pass of the leftover collector. With every > 0 it does nothing when a pass completed
-// that recently. ran says whether a pass completed; it deleted nothing when err is set.
-func (a *App) collectLeftovers(cfg *config.Config, f *fly.Fly, every time.Duration) (rep fly.SweepReport, ran bool, err error) {
+// that recently. It deleted nothing when err is set.
+func collectLeftovers(f *fly.Fly, every time.Duration) (fly.SweepReport, error) {
 	if at, _, _, ok := f.LastSweep(); every > 0 && ok && time.Since(at) < every {
-		return rep, false, nil
+		return fly.SweepReport{}, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	rep, err = f.Sweep(ctx)
-	return rep, err == nil, err
+	return f.Sweep(ctx)
 }
 
 // quietCollect is the collector as `up` and `off` run it: a failure is said, never fatal.
@@ -34,7 +33,7 @@ func (a *App) quietCollect(cfg *config.Config, be backend.Backend) {
 	if !ok {
 		return
 	}
-	if _, _, err := a.collectLeftovers(cfg, f, collectEvery); err != nil {
+	if _, err := collectLeftovers(f, collectEvery); err != nil {
 		a.say(cfg, "the leftover collector could not run, so no leftover node was deleted: %v", err)
 	}
 }
@@ -59,7 +58,7 @@ func (n *NodesCmd) Run(a *App) error {
 		return err
 	}
 	// The collector runs before the listing, so what is listed is what is left.
-	rep, _, cerr := a.collectLeftovers(cfg, f, 0)
+	rep, cerr := collectLeftovers(f, 0)
 	if cerr != nil {
 		a.say(cfg, "the leftover collector could not run, so no leftover node was deleted: %v", cerr)
 	}

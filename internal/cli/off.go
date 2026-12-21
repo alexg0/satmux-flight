@@ -48,7 +48,7 @@ func (o *OffCmd) Run(a *App) error {
 	if _, err = a.teardown(context.Background(), cfg, delay, "manual", stopDaemon, nil); err != nil {
 		return err
 	}
-	if cfg.Get("backend") == "fly" {
+	if cfg.Get("backend") == "fly" && !a.degraded { // a config that failed to load falls back to defaults
 		if be, berr := a.buildBackend(cfg); berr == nil {
 			a.quietCollect(cfg, be)
 		}
