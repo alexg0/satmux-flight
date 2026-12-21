@@ -619,14 +619,19 @@ func waitReady(ctx context.Context, cfg *config.Config, addr string, want int, n
 // route) before the Mac is pointed at it.
 func testFetch(ctx context.Context, cfg *config.Config) error {
 	if appMode(cfg) {
-		return directFetch(ctx) // the Hiddify app's VPN carries this program's own traffic, so no proxy is used
+		return fetchPage(ctx, nil) // the Hiddify app's VPN carries this program's own traffic, so no proxy is used
 	}
+	px, _ := url.Parse("http://" + httpAddr(cfg))
+	return fetchPage(ctx, px)
+}
+
+// fetchPage gets the test page up to three times, through proxy or, when it is nil, directly.
+func fetchPage(ctx context.Context, proxy *url.URL) error {
 	target := os.Getenv("SATMUX_FLIGHT_TEST_URL")
 	if target == "" {
 		target = "https://example.com/"
 	}
-	px, _ := url.Parse("http://" + httpAddr(cfg))
-	hc := &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(px)}}
+	hc := &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(proxy)}}
 	var last error
 	for i := 0; i < 3; i++ {
 		req, rerr := http.NewRequestWithContext(ctx, "GET", target, nil)

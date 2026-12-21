@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -254,35 +253,4 @@ func (a *App) awaitDisconnect(ctx context.Context, cfg *config.Config, guard fun
 		case <-time.After(appPollEvery):
 		}
 	}
-}
-
-// directFetch fetches a page without a proxy, as an app on this computer would while Hiddify's VPN is on.
-func directFetch(ctx context.Context) error {
-	target := os.Getenv("SATMUX_FLIGHT_TEST_URL")
-	if target == "" {
-		target = "https://example.com/"
-	}
-	hc := &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{Proxy: nil}}
-	var last error
-	for i := 0; i < 3; i++ {
-		req, err := http.NewRequestWithContext(ctx, "GET", target, nil)
-		if err != nil {
-			return err
-		}
-		resp, err := hc.Do(req)
-		if err == nil {
-			resp.Body.Close()
-			if resp.StatusCode >= 200 && resp.StatusCode < 400 {
-				return nil
-			}
-			err = fmt.Errorf("status %s", resp.Status)
-		}
-		last = err
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(3 * time.Second):
-		}
-	}
-	return last
 }
