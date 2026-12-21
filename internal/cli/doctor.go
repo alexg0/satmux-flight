@@ -338,7 +338,7 @@ func (a *App) checkClient(cfg *config.Config, add adder) clientState {
 		return clientUp
 	}
 	st, err := fetchStatus(cfg)
-	expected := daemonPID(cfg) != 0 || router(cfg, a).Active() || fileExists(stPath(cfg, "deadline"))
+	expected := daemonPID(cfg) != 0 || router(cfg, a).Active() || deadlineOf(cfg) > 0
 	if err != nil {
 		if expected {
 			add(doctor.Fail, "client", "expected to be running but does not answer on "+httpAddr(cfg), "satmux-flight up   (or satmux-flight off to stop cleanly)")
@@ -418,7 +418,7 @@ func (a *App) checkNode(cfg *config.Config, be backend.Backend, berr, login erro
 	// for the session whose client is running against that very address; a failed attempt leaves an address
 	// behind that nothing uses.
 	if sess := readSession(cfg.Paths.State); probe && keptSessionUnusable(cfg, be) == "" && sess != nil && sess.Addr != "" && daemonPID(cfg) != 0 &&
-		strings.HasPrefix(strings.TrimSpace(readFile(stPath(cfg, "client.endpoint"))), sess.Addr+"|") {
+		strings.HasPrefix(sess.Client, sess.Addr+"|") {
 		c, err := net.DialTimeout("tcp", sess.Addr, 6*time.Second)
 		if err != nil {
 			add(doctor.Warn, "relay port", sess.Addr+" does not answer (a stopped Fly machine wakes on the first connection)", "satmux-flight up")
@@ -629,7 +629,7 @@ func (a *App) checkHiddify(cfg *config.Config, offline bool, add, addRaw adder) 
 	sess := readSession(cfg.Paths.State)
 	if appMode(cfg) && sess != nil {
 		// The node outlives its auto-off while Hiddify is connected, because ending it would cut this computer off.
-		if dl := readInt(stPath(cfg, "deadline")); dl > 0 && time.Now().Unix() >= dl {
+		if dl := deadlineOf(cfg); dl > 0 && time.Now().Unix() >= dl {
 			addRaw(doctor.Warn, "node kept for Hiddify", "the auto-off time has passed but the node is kept while Hiddify is connected to it (about 14 cents a day for the machine and address)", "press Disconnect in the Hiddify app")
 		}
 	}

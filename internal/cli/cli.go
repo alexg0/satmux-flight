@@ -45,7 +45,6 @@ type CLI struct {
 	Relay  RelayCmd        `cmd:"" help:"Run the relay (the same binary runs on Fly or your own server)." group:"internal"`
 	Device RouterDeviceCmd `cmd:"" name:"_router" hidden:""`
 	Daemon DaemonCmd       `cmd:"" name:"_daemon" hidden:""`
-	Client ClientCmd       `cmd:"" name:"_client" hidden:""`
 	Reap   ReapCmd         `cmd:"" name:"_reap" hidden:""`
 }
 
