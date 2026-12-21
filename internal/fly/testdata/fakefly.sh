@@ -29,14 +29,17 @@ case "$1 $2" in
     ev() { [ -s "$1" ] && printf ',"events":[{"type":"exit","status":"stopped","timestamp":%s},{"type":"start","status":"started","timestamp":1}]' "$(cat "$1")"; true; }
     printf '['; sep=""
     if [ -s "$D/machines-$app" ]; then
-      md=""; [ -s "$D/meta-$app" ] && md=',"config":{"metadata":{"satmux_expires":"'"$(cat "$D/meta-$app")"'"}}'
-      printf '%s{"id":"m1","name":"relay","state":"%s"%s%s}' "$sep" "$(cat "$D/machines-$app")" "$md" "$(ev "$D/events-$app")"; sep=","
+      md=""; [ -s "$D/meta-$app" ] && md=',"metadata":{"satmux_expires":"'"$(cat "$D/meta-$app")"'"}'
+      printf '%s{"id":"m1","name":"relay","state":"%s","config":{"image":"%s"%s}%s}' "$sep" "$(cat "$D/machines-$app")" "$(cat "$D/relay-image-$app" 2>/dev/null)" "$md" "$(ev "$D/events-$app")"; sep=","
     fi
     if [ -s "$D/phone-$app" ]; then printf '%s{"id":"p1","name":"satmux-phone","state":"%s","config":{"image":"%s"%s}%s}' "$sep" "$(cat "$D/phone-$app")" "$(cat "$D/phone-image-$app")" "$([ -s "$D/phone-meta-$app" ] && printf ',"metadata":{"satmux_expires":"%s"}' "$(cat "$D/phone-meta-$app")")" "$(ev "$D/phone-events-$app")"; fi
     printf ']\n' ;;
   "machine metadata") for a in "$@"; do case "$a" in satmux_expires=*) echo "${a#satmux_expires=}" >"$D/meta-$app" ;; esac; done ;;
   "machine run") name=""; img="$3"; prev=""; for a in "$@"; do [ "$prev" = "--name" ] && name="$a"; prev="$a"; done
     [ "$name" = "satmux-phone" ] && { echo "${FAKE_PHONE_STATE:-stopped}" >"$D/phone-$app"; echo "$img" >"$D/phone-image-$app"; }; echo "Machine ID: p1" ;;
+  "machine update") id="$3"; img=""; prev=""; for a in "$@"; do [ "$prev" = "--image" ] && img="$a"; prev="$a"; done
+    [ "${FAKE_FAIL_UPDATE:-}" = "$id" ] && { echo "Error: simulated machine update failure" >&2; exit 1; }
+    [ "$id" = "p1" ] && echo "$img" >"$D/phone-image-$app" ;;
   "machine destroy") rm -f "$D/phone-$app" "$D/phone-image-$app" ;;
   "ssh console")
     # netstat of the sing-box machine: one ESTABLISHED line for each connection a local sing-box holds on 8444
@@ -46,5 +49,5 @@ case "$1 $2" in
   "platform regions")
     if [ -n "${FAKE_REGIONS:-}" ]; then printf '['; sep=""; for c in $FAKE_REGIONS; do printf '%s{"Code":"%s","Deprecated":false}' "$sep" "$c"; sep=","; done; printf ']\n'; exit 0; fi
     echo '[{"Code":"iad","Deprecated":false},{"Code":"sjc","Deprecated":false},{"Code":"lhr","Deprecated":false},{"Code":"fra","Deprecated":true},{"Code":"sin","Deprecated":false},{"Code":"nrt","Deprecated":false}]' ;;
-  *) case "$1" in deploy) echo stopped >"$D/machines-$app" ;; *) echo "fakefly: unhandled $*" >&2; exit 9 ;; esac ;;
+  *) case "$1" in deploy) echo stopped >"$D/machines-$app"; prev=""; for a in "$@"; do [ "$prev" = "--image" ] && echo "$a" >"$D/relay-image-$app"; prev="$a"; done ;; *) echo "fakefly: unhandled $*" >&2; exit 9 ;; esac ;;
 esac
