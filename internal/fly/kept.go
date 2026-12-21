@@ -321,7 +321,7 @@ func (f *Fly) forgetKept(app string) error {
 	}
 	// The pointer and the Fly id go last: while either remains, the same command finds the record and can run
 	// again, and no record about a removed node is left behind a missing pointer.
-	for _, n := range []string{lifecycleFile, "kept-key", "kept-endpoint", "key-" + app, f.allocFile(app)} {
+	for _, n := range []string{lifecycleFile, "kept-key", "kept-endpoint", phoneRecord, "key-" + app, f.allocFile(app)} {
 		rm(n)
 	}
 	if _, pend, ok := f.pending(); ok && pend == app {
@@ -1029,6 +1029,11 @@ func WriteBundle(path string, b Bundle, force bool) error {
 	if err != nil {
 		return err
 	}
+	return WriteBundleBytes(path, data, force)
+}
+
+// WriteBundleBytes is WriteBundle for any secret-bearing file: the phone profile is published the same way.
+func WriteBundleBytes(path string, data []byte, force bool) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".kept-bundle-*")
 	if err != nil {
 		return err

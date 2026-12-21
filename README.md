@@ -182,6 +182,7 @@ When you have dealt with the node, `satmux-flight off --release` clears the hold
 | `node drop [--yes] [--forget]` | Delete the kept node, after asking; `--forget` only clears this computer's record. |
 | `node export [path]` / `node import <path>` | Write or read a 0600 bundle (no private key) so a router or a second Mac connects to the kept node. |
 | `router install\|up [duration]\|off\|status\|doctor\|uninstall` | Run satmux for a GL.iNet router's whole LAN (see [Router mode](#router-mode)). |
+| `phone enable\|profile [--qr]\|status\|disable` | Serve an iPhone running Hiddify from the kept node (see [iPhone with Hiddify](#iphone-with-hiddify)). |
 | `run --bundle <file>` | The client in the foreground from a `node export` bundle: what the router's client service runs. |
 | `up --temp` | Make a throwaway node even when a kept node exists. |
 | `off --release` | Clear the hold on a node a failed start kept for review, without ending it. |
@@ -392,6 +393,47 @@ generating them and applying them to a stand-in, not on a router.
 Router mode makes every device on the router share one sign-in, and it sends all of their web traffic through a server
 you run. Some airlines' terms limit sharing a purchased connection among several devices, or running proxy or VPN
 software. Read your airline's terms first. This is not legal advice.
+
+## iPhone with Hiddify
+
+An iPhone can use the kept node through [Hiddify](https://hiddify.com), a free app, with no router. The phone server is a
+second machine in the kept node's Fly app: the upstream [sing-box](https://github.com/SagerNet/sing-box) image at
+v1.14.10, pinned by digest and never built into satmux-flight's image (sing-box is GPL-3.0 with added terms), with one
+Shadowsocks 2022 inbound (`2022-blake3-aes-128-gcm`, multiplexing on) on port 8444 of the node's one IPv4 address. It is
+opt-in, and it needs a kept node first.
+
+```sh
+satmux-flight node keep           # if you have no kept node yet
+satmux-flight phone enable        # adds the machine; makes the key on this Mac if there is none
+satmux-flight phone profile --qr  # shows the Hiddify profile as a QR code (a path writes it to a file as well)
+satmux-flight phone status        # the machine's state and its established connections
+satmux-flight phone disable       # removes the machine and the key file; the kept node stays
+```
+
+On the phone, before the flight, on any network:
+
+1. Install Hiddify from the App Store and open it.
+2. Add a profile and scan the QR code from `phone profile --qr`. If your Hiddify version does not take the QR code, run
+   `phone profile profile.json`, send the file to the phone (AirDrop) or paste its text under Add profile, then delete the file.
+3. In Hiddify's settings, turn on **fake DNS**. This is a Hiddify setting; the profile cannot set it. It lets the node
+   resolve names, so the phone does not wait on a slow DNS answer.
+4. Connect when you are in the air. The first connection starts the stopped machine, which takes a few seconds.
+
+Why the profile looks the way it does:
+
+- Hiddify's current core does not apply its own Mux setting, so the profile carries the multiplex block itself: protocol
+  `smux`, `max_connections` 4 and `min_streams` 4. Several carriers share the connection to the node, so one slow or lost
+  path does not stall a page.
+- The profile refuses UDP port 443 with a route rule, so browsers fall back from QUIC to TCP, which the multiplexed
+  connection carries well. If a Hiddify version drops the profile's route rules, QUIC is not refused and pages may load slowly; check
+  Hiddify's settings for a way to block QUIC, or report it.
+- The profile holds the key. The QR code and the file are secrets: do not photograph, share or leave the file around.
+  `phone profile` never writes the key to a log.
+
+Cost: no new address is needed; the stopped machine adds only its storage, a few cents a month. While connected, the
+machine bills like the relay's (about $2.19 a month if it ran all month). `doctor` checks port 8444 once the phone server
+is enabled; `node drop` deletes the app with the machine in it. The key is kept 0600 in the config folder beside the
+relay key, and staged as a Fly secret on stdin.
 
 ## Backends
 

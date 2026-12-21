@@ -23,7 +23,15 @@ case "$1 $2" in
   "secrets import") cat >"$D/secrets-$app"; [ -n "${FAKE_LOCK_DIR:-}" ] && chmod 500 "$FAKE_LOCK_DIR"; true ;;
   "ips allocate-v4") echo "203.0.113.$((RANDOM % 200 + 1))" >"$D/ips-$app" ;;
   "ips list") if [ -s "$D/ips-$app" ]; then echo "[{\"Type\":\"v4\",\"Address\":\"$(cat "$D/ips-$app")\"},{\"Type\":\"v6\",\"Address\":\"2001:db8::1\"}]"; else echo '[]'; fi ;;
-  "machine list") if [ -s "$D/machines-$app" ]; then echo "[{\"id\":\"m1\",\"state\":\"$(cat "$D/machines-$app")\"}]"; else echo '[]'; fi ;;
+  "machine list")
+    printf '['; sep=""
+    if [ -s "$D/machines-$app" ]; then printf '%s{"id":"m1","name":"relay","state":"%s"}' "$sep" "$(cat "$D/machines-$app")"; sep=","; fi
+    if [ -s "$D/phone-$app" ]; then printf '%s{"id":"p1","name":"satmux-phone","state":"%s","config":{"image":"%s"}}' "$sep" "$(cat "$D/phone-$app")" "$(cat "$D/phone-image-$app")"; fi
+    printf ']\n' ;;
+  "machine run") name=""; img="$3"; prev=""; for a in "$@"; do [ "$prev" = "--name" ] && name="$a"; prev="$a"; done
+    [ "$name" = "satmux-phone" ] && { echo stopped >"$D/phone-$app"; echo "$img" >"$D/phone-image-$app"; }; echo "Machine ID: p1" ;;
+  "machine destroy") rm -f "$D/phone-$app" "$D/phone-image-$app" ;;
+  "secrets unset") echo "$3" >>"$D/unset-$app" ;;
   "platform regions")
     if [ -n "${FAKE_REGIONS:-}" ]; then printf '['; sep=""; for c in $FAKE_REGIONS; do printf '%s{"Code":"%s","Deprecated":false}' "$sep" "$c"; sep=","; done; printf ']\n'; exit 0; fi
     echo '[{"Code":"iad","Deprecated":false},{"Code":"sjc","Deprecated":false},{"Code":"lhr","Deprecated":false},{"Code":"fra","Deprecated":true},{"Code":"sin","Deprecated":false},{"Code":"nrt","Deprecated":false}]' ;;
