@@ -85,7 +85,6 @@ func (d *DoctorCmd) Run(a *App) error {
 		}
 	}
 
-	var exit netinfo.Info
 	if d.Offline {
 		add(doctor.Skip, "Wi-Fi sign-in page and internet exit", "skipped (--offline)", "")
 	} else {
@@ -93,7 +92,6 @@ func (d *DoctorCmd) Run(a *App) error {
 		if info, err := netinfo.Lookup(ctx); err != nil {
 			addRaw(doctor.Warn, "internet exit", "lookup failed: "+err.Error(), "needed only for fly.region = auto; pin a region with `satmux-flight config set fly.region lhr`")
 		} else {
-			exit = info
 			det := fmt.Sprintf("%s, %s, %s", info.Org, info.City, info.Country)
 			if f, ok := be.(*fly.Fly); ok && info.HasLoc && cfg.Get("fly.region") == "auto" && login == nil {
 				// The same candidates `up` picks from, so doctor never names a region up would not use.
@@ -106,7 +104,6 @@ func (d *DoctorCmd) Run(a *App) error {
 			add(doctor.OK, "internet exit", det, "")
 		}
 	}
-	_ = exit
 
 	a.checkHiddify(cfg, d.Offline, add, addRaw)
 	cs := a.checkClient(cfg, add)
@@ -560,16 +557,16 @@ func (a *App) checkKept(ctx context.Context, f *fly.Fly, st fly.KeptState, add, 
 		addRaw(doctor.Warn, "kept node", fmt.Sprintf("%s has an expiry that cannot be trusted, so it is not used or probed: %v", k.App, uerr), fix)
 		return
 	}
+	state, img := f.KeptMachineAndImage(ctx, k.App)
 	if k.Expired(time.Now()) {
 		// An expired node is not used, and asking its port would wake a machine that is about to be deleted.
 		fix := "satmux-flight node import <fresh bundle>"
 		if k.Maker {
 			fix = "satmux-flight node extend"
 		}
-		addRaw(doctor.Warn, "kept node", fmt.Sprintf("%s EXPIRED at %s and is no longer used; its machine is %s; %s", k.App, expiryText(k.Expires), f.KeptMachine(ctx, k.App), fly.KeptIdleCost), fix)
+		addRaw(doctor.Warn, "kept node", fmt.Sprintf("%s EXPIRED at %s and is no longer used; its machine is %s; %s", k.App, expiryText(k.Expires), state, fly.KeptIdleCost), fix)
 		return
 	}
-	state, img := f.KeptMachineAndImage(ctx, k.App)
 	addRaw(doctor.OK, "kept node", fmt.Sprintf("%s %s port %d, machine %s; %s; expires %s", k.App, k.Host, k.Port, state, fly.KeptIdleCost, expiryText(k.Expires)), "")
 	if img != "" {
 		if note := f.RelayVersionNote(img); note != "" {

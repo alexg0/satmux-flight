@@ -22,6 +22,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -514,15 +515,6 @@ func (f *Fly) appRows(ctx context.Context) ([][2]string, error) {
 func confirmedNode(confirmed []Node, n Node) bool {
 	for _, c := range confirmed {
 		if c.App == n.App && c.ID == n.ID {
-			return true
-		}
-	}
-	return false
-}
-
-func contains(l []string, s string) bool {
-	for _, x := range l {
-		if x == s {
 			return true
 		}
 	}
@@ -1165,7 +1157,7 @@ func (f *Fly) DeleteLeftovers(ctx context.Context, confirmed []Node) ([]string, 
 // then.
 func (f *Fly) createApp(ctx context.Context, existing []string, prefix, region, pointer string) (string, error) {
 	app := ""
-	for app == "" || contains(existing, app) { // never propose the name of an app that already exists
+	for app == "" || slices.Contains(existing, app) { // never propose the name of an app that already exists
 		var b [3]byte
 		if _, err := rand.Read(b[:]); err != nil {
 			return "", err

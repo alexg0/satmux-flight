@@ -59,7 +59,7 @@ func TestGhSocketSendsHTTPSThroughProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	sock := filepath.Join(dir, "gh.sock")
-	stop, err := serveGh(sock, strings.TrimPrefix(proxy.URL, "http://"), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	stop, err := ServeGh(sock, strings.TrimPrefix(proxy.URL, "http://"), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +93,7 @@ func TestServeGhRefusesForeignSocketFolder(t *testing.T) {
 	os.Chmod(dir, 0o777)
 	victim := filepath.Join(dir, "gh.sock")
 	os.WriteFile(victim, []byte("not ours to delete"), 0o600)
-	if _, err := serveGh(victim, "127.0.0.1:1", slog.Default()); err == nil {
+	if _, err := ServeGh(victim, "127.0.0.1:1", slog.Default()); err == nil {
 		t.Error("accepted a world-writable socket folder")
 	}
 	if _, err := os.Stat(victim); err != nil {
@@ -109,11 +109,11 @@ func TestServeGhRefusesLiveIncumbentAndClearsStale(t *testing.T) {
 	os.Chmod(dir, 0o700)
 	sock := filepath.Join(dir, "gh.sock")
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	stop, err := serveGh(sock, "127.0.0.1:1", log)
+	stop, err := ServeGh(sock, "127.0.0.1:1", log)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := serveGh(sock, "127.0.0.1:1", log); err == nil {
+	if _, err := ServeGh(sock, "127.0.0.1:1", log); err == nil {
 		t.Error("a second session took over a live socket")
 	}
 	if c, err := net.Dial("unix", sock); err != nil {
@@ -125,7 +125,7 @@ func TestServeGhRefusesLiveIncumbentAndClearsStale(t *testing.T) {
 	stale, _ := net.Listen("unix", sock) // a socket file left behind by a dead process
 	stale.(*net.UnixListener).SetUnlinkOnClose(false)
 	stale.Close()
-	stop2, err := serveGh(sock, "127.0.0.1:1", log)
+	stop2, err := ServeGh(sock, "127.0.0.1:1", log)
 	if err != nil {
 		t.Fatalf("stale socket not cleared: %v", err)
 	}
@@ -177,7 +177,7 @@ func TestRealGhClientUsesTheSocket(t *testing.T) {
 	defer os.RemoveAll(dir)
 	os.Chmod(dir, 0o700)
 	sock := filepath.Join(dir, "gh.sock")
-	stop, err := serveGh(sock, strings.TrimPrefix(proxy.URL, "http://"), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	stop, err := ServeGh(sock, strings.TrimPrefix(proxy.URL, "http://"), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +230,7 @@ func TestServeGhStopLeavesAReplacementSocket(t *testing.T) {
 	defer os.RemoveAll(dir)
 	os.Chmod(dir, 0o700)
 	sock := filepath.Join(dir, "gh.sock")
-	stop, err := serveGh(sock, "127.0.0.1:1", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	stop, err := ServeGh(sock, "127.0.0.1:1", slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
