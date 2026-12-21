@@ -84,7 +84,7 @@ satmux-flight doctor
 An example run:
 
 ```
-ok    satmux-flight: 0.1.0
+ok    satmux-flight: 0.1.1
 ok    flyctl: fly v0.5.31
 ok    config: no config file: built-in defaults
 ok    key file: not made yet; the first `up` creates it with mode 0600
