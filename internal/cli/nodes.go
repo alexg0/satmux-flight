@@ -8,8 +8,35 @@ import (
 	"time"
 
 	"github.com/alexg0/satmux-flight/internal/backend"
+	"github.com/alexg0/satmux-flight/internal/config"
 	"github.com/alexg0/satmux-flight/internal/fly"
 )
+
+// collectEvery is how often `up` and `off` run the leftover collector: they are what a person waits on, and the
+// collector reads Fly once for every leftover app.
+const collectEvery = time.Hour
+
+// collectLeftovers runs one pass of the leftover collector. With every > 0 it does nothing when a pass completed
+// that recently. It deleted nothing when err is set.
+func collectLeftovers(f *fly.Fly, every time.Duration) (fly.SweepReport, error) {
+	if at, _, _, ok := f.LastSweep(); every > 0 && ok && time.Since(at) < every {
+		return fly.SweepReport{}, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	return f.Sweep(ctx)
+}
+
+// quietCollect is the collector as `up` and `off` run it: a failure is said, never fatal.
+func (a *App) quietCollect(cfg *config.Config, be backend.Backend) {
+	f, ok := be.(*fly.Fly)
+	if !ok {
+		return
+	}
+	if _, err := collectLeftovers(f, collectEvery); err != nil {
+		a.say(cfg, "the leftover collector could not run, so no leftover node was deleted: %v", err)
+	}
+}
 
 // NodesCmd lists Fly nodes.
 type NodesCmd struct {
@@ -30,10 +57,19 @@ func (n *NodesCmd) Run(a *App) error {
 	if err := f.Check(ctx); err != nil {
 		return err
 	}
+	// The collector runs before the listing, so what is listed is what is left.
+	rep, cerr := collectLeftovers(f, 0)
+	if cerr != nil {
+		a.say(cfg, "the leftover collector could not run, so no leftover node was deleted: %v", cerr)
+	}
+	for _, l := range rep.Left {
+		fmt.Fprintf(a.Err, "collector left %s\n", l)
+	}
 	nodes, kept, err := f.Overview(ctx)
 	if err != nil {
 		return err
 	}
+	fmt.Fprintln(a.Err, f.SweepSummary())
 	in := bufio.NewReader(a.In)
 	// yes accepts only y or yes; one reader serves both questions so a second answer typed ahead is not lost.
 	yes := func() bool {
@@ -147,7 +183,7 @@ func printKept(a *App, f *fly.Fly, ctx context.Context, k fly.KeptState) bool {
 	}
 	for _, o := range k.Others {
 		printed = true
-		fmt.Fprintf(a.Out, "kept node not recorded on this computer:\n%s  (made on another computer, which deletes it at its expiry; `satmux-flight node import <bundle>` shares it, `satmux-flight node drop` deletes it now)\n", o)
+		fmt.Fprintf(a.Out, "kept node not recorded on this computer:\n%s  (made on another computer, which deletes it at its expiry, or any computer a day after; `satmux-flight node import <bundle>` shares it, `satmux-flight node drop` deletes it now)\n", o)
 	}
 	if printed {
 		fmt.Fprintln(a.Out)

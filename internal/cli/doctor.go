@@ -110,6 +110,11 @@ func (d *DoctorCmd) Run(a *App) error {
 
 	a.checkHiddify(cfg, d.Offline, add, addRaw)
 	cs := a.checkClient(cfg, add)
+	// The collector has its own time, so a long pass cannot use up the time the node checks need, and it runs
+	// only on a config that loaded: a fallback to defaults could delete nodes sooner than the person set.
+	if f, ok := be.(*fly.Fly); ok && berr == nil && cfgErr == nil && !d.Offline && login == nil {
+		doctorCollect(f, addRaw)
+	}
 	a.checkNode(cfg, be, berr, login, d.Offline, d.Fetch, add, addRaw)
 	a.checkProxies(cfg, cs, add)
 	checkTailscale(add)
@@ -361,6 +366,23 @@ func (a *App) checkClient(cfg *config.Config, add adder) clientState {
 	return clientUp
 }
 
+// doctorCollect runs the leftover collector and reports what it deleted, what it left alone and when it last ran.
+func doctorCollect(f *fly.Fly, addRaw adder) {
+	rep, err := collectLeftovers(f, 0)
+	if err != nil {
+		addRaw(doctor.Warn, "leftover collector", "could not run, so no leftover node was deleted: "+err.Error(), "")
+		return
+	}
+	detail := f.SweepSummary()
+	if len(rep.Deleted) > 0 {
+		detail = "deleted " + strings.Join(rep.Deleted, ", ") + " just now; " + detail
+	}
+	if len(rep.Left) > 0 {
+		detail += "; left alone: " + strings.Join(rep.Left, "; ")
+	}
+	addRaw(doctor.OK, "leftover collector", detail, "")
+}
+
 func (a *App) checkNode(cfg *config.Config, be backend.Backend, berr, login error, offline, probe bool, add, addRaw adder) {
 	if berr != nil || offline || login != nil {
 		return
@@ -513,7 +535,7 @@ var probeKept = fly.ProbeKept
 
 func (a *App) checkKept(ctx context.Context, f *fly.Fly, st fly.KeptState, add, addRaw adder) {
 	for _, o := range st.Others {
-		add(doctor.Warn, "kept node elsewhere", o+" is in this Fly account but was not made by this computer; the computer that made it deletes it at its expiry, and `satmux-flight node drop` here deletes it now", "satmux-flight node import <bundle>")
+		add(doctor.Warn, "kept node elsewhere", o+" is in this Fly account but was not made by this computer; the computer that made it deletes it at its expiry, any computer a day after its deadline, and `satmux-flight node drop` here deletes it now", "satmux-flight node import <bundle>")
 	}
 	k := st.Recorded
 	if k == nil {

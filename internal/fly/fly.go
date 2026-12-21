@@ -2,8 +2,10 @@
 //
 // It never logs in on its own and never creates a second app while one exists. Only apps named
 // satmux-temp-<region>-<6 hex> that this tool created (recorded in the state folder) are deleted
-// automatically; `nodes --delete` is the one place the user can ask for others by name. The one kept node,
-// satmux-kept-<region>-<6 hex>, is deleted only at its expiry (by the computer that made it) or by DropKept, never by `nodes --delete`.
+// by off and the delayed delete, and Sweep deletes others only by the stopped-for rule; `nodes --delete` is the one place the user can ask for others by name. The one kept node,
+// satmux-kept-<region>-<6 hex>, is deleted only at its expiry (by the computer that made it), a day after its
+// deadline by any computer's Sweep, or by DropKept, never by `nodes --delete`. Sweep also deletes a throwaway
+// node of any computer once every machine in it has been stopped for fly.leftover_after.
 package fly
 
 import (
@@ -66,6 +68,9 @@ type Fly struct {
 	// this Shadowsocks 2022 key. PhoneRequired makes a failure to add it fail the start.
 	PhoneKey      string
 	PhoneRequired bool
+	// LeftoverAfter is how long every machine of a throwaway node must have been stopped before any computer
+	// deletes it (fly.leftover_after); zero means DefaultLeftoverAfter.
+	LeftoverAfter time.Duration
 	// Held reports that the caller holds the node for review, so a delayed delete must leave it alone.
 	Held func() bool
 	// KeepOverdue makes Up reuse an app whose scheduled delete has come due instead of deleting it first, for a

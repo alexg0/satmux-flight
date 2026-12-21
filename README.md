@@ -143,7 +143,7 @@ Before the Mac is routed, `up` checks that the client it started holds the proxy
 missing it still starts the client for `--env` and `--no-route`, but refuses to route the Mac. Without `lsof`, `status` (main line `UNVERIFIED`) and `doctor` show that an answer on the client port could not be confirmed as this tool's client (neither down nor ready), `bench` and `doctor --fetch` fetch nothing through it, and the background supervisor neither counts it as a restart nor turns the session off because of it. A Fly app or address
 request whose result is not yet visible stays pending: later `up` runs wait instead of making a second one, and
 only `nodes --delete` forgets an unconfirmed create, of a throwaway node or of the kept node, after ten minutes and on its own yes/no question (`--yes` answers it); an interrupted `node keep` is tracked separately and never holds throwaway nodes. A kept create that Fly later confirms is settled by the next `node keep`; an app that appears under a proposed name without this tool's recorded id is never adopted or deleted automatically. Fly apps are deleted only while they still have the
-id recorded when this tool created them.
+id recorded when this tool created them (the [leftover collector](#the-leftover-collector) instead checks the id Fly just listed).
 
 Join the Wi-Fi and pass its sign-in page first. Running `up` again in the air reuses the node; for a throwaway node it also cancels a pending
 delete (the kept node has none, and reusing it leaves a throwaway node's schedule as it was). `satmux-flight status` shows the client, the node, the proxies and the time left.
@@ -163,7 +163,7 @@ confirm making, is held: the hold is written before `up` asks the backend for an
 `off --now`), and no `off` or auto-off ends the node. A successful `up` lifts it. What to do depends on the backend: a
 leftover Fly node appears in `satmux-flight nodes`, and `nodes --delete` ends the ones you confirm (it also releases a
 create it could not confirm, after asking); the verified current throwaway Fly app is never offered there, so end it with
-`fly apps destroy <app>` or keep using it with `up`; the kept node is ended only at its expiry or with `node drop`, and an app whose identity Fly cannot confirm is never named for deleting; an ssh relay keeps running on its server until you stop it there;
+`fly apps destroy <app>` or keep using it with `up`; the kept node is ended only at its expiry, by the collector a day after its deadline, or with `node drop`, and an app whose identity Fly cannot confirm is never named for deleting; an ssh relay keeps running on its server until you stop it there;
 a manual relay is never started or stopped by satmux-flight; a plugin node is reviewed with the plugin's own tools.
 When you have dealt with the node, `satmux-flight off --release` clears the hold without ending anything.
 
@@ -176,7 +176,7 @@ When you have dealt with the node, `satmux-flight off --release` clears the hold
 | `status [--json]` | Client carriers, node state, proxies, auto-off time. |
 | `doctor` | Checks and fixes, as above. |
 | `config [show\|init\|set\|unset\|path\|edit\|key]` | See below. |
-| `nodes [--delete]` | List satmux nodes on your Fly account, the kept node apart; `--delete` shows the leftovers and deletes exactly those you confirm. It never offers the kept node. |
+| `nodes [--delete]` | Run the [leftover collector](#the-leftover-collector), then list satmux nodes on your Fly account, the kept node apart; `--delete` shows the leftovers and deletes exactly those you confirm. It never offers the kept node. |
 | `node keep [--region r] [--for d]` | Create or adopt the kept node, which expires after `--for` (default `fly.kept_for`) (see [The kept node](#the-kept-node)). |
 | `node extend [--for d]` | Give the kept node a fresh period (needs your Fly login); only on the computer that made it. |
 | `node drop [name] [--yes] [--forget]` | Delete the kept node, after asking; on a computer with no kept node recorded, it offers each kept node made on another computer (name one to use `--yes`). `--forget` only clears this computer's record. |
@@ -221,6 +221,7 @@ carriers     = 4
 region    = "auto"     # nearest of iad sjc lhr fra sin nrt to the plane's internet exit
 kept_region = "auto"   # region of a new kept node; used only when `node keep` creates it
 kept_for = "168h"      # how long a kept node lives before it is deleted unless extended (at most 720h)
+leftover_after = "24h" # a throwaway node is deleted by any computer this long after all its machines stopped (1h to 720h)
 org       = "personal"
 memory_mb = 256
 
@@ -310,9 +311,11 @@ client that is already running keeps its kind of node; `off` first to switch bet
 **Expiry.** A kept node does not run for ever. It expires 168 hours after `node keep` unless `fly.kept_for` or `--for` says otherwise (at most 720 hours), and `node extend` starts a fresh period (it needs your Fly login, because it tells the node). Two things happen at the expiry:
 
 1. **The node stops serving by itself.** The relay is given its deadline and exits at that time, whether or not the computer that made the node is on. After that no client can use the node, and `up` refuses it.
-2. **The computer that ran `node keep` deletes the app.** A small background process there removes the app, its address and its machine, even while a flight is using it; no other computer deletes it by itself. That process does not survive a restart of the computer: until it runs again, the stopped app and its address still cost about $2 a month, and `node drop` deletes them at once. The node cannot delete itself, because that would need your Fly credentials on the machine.
+2. **The computer that ran `node keep` deletes the app.** A small background process there removes the app, its address and its machine, even while a flight is using it. That process does not survive a restart of the computer: until it runs again, the stopped app and its address still cost about $2 a month, and `node drop` deletes them at once. A day later any computer signed in to the same Fly account deletes it (see "Any computer deletes it a day after the deadline" below). The node cannot delete itself, because that would need your Fly credentials on the machine.
 
 This computer keeps one record of the node's deadlines. The deadline shown by `nodes`, `doctor`, `up` and an exported bundle is the one the node is confirmed to hold. While a new one has not been confirmed (Fly refused it, or this computer could not record it after Fly accepted it), deleting waits for the latest deadline the node may still hold, however many updates fail; running `node keep` or `node extend` again settles it. The deleting process starts before anything that bills is set up, so a half-finished `node keep` is still cleaned up. An app that Fly's list does not show is never assumed to be gone, since a different login or a narrower token can hide an app that still bills. The record is kept and the deletion is tried again for a day; clear it with `node drop --forget`, which deletes nothing. `nodes` and `doctor` show the expiry; `doctor` does not contact an expired node.
+
+**Any computer deletes it a day after the deadline.** `node keep` and `node extend` also write the deadline onto the node's machine (machine metadata, key `satmux_expires`), where any computer signed in to the same Fly account can read it. The [leftover collector](#the-leftover-collector) deletes a kept node a day after that deadline, whichever computer made it, so the node does not keep billing when the computer that made it was restarted or is gone. `node extend` first writes the later of the old and the new deadline and lowers it only after the node confirmed the new one, so another computer never reads a deadline earlier than the node may still hold. A kept node with no readable deadline (made before this version, or the write failed: `node keep` again writes it) is listed by the collector and never deleted by it.
 
 **Cost.** About $2.30 a month while idle: $2 for the IPv4 address plus the stopped machine's disk. Each hour the machine
 runs adds about 0.3 cent. `satmux-flight node drop` ends all of it; `nodes` and `doctor` show whether one is still there.
@@ -486,7 +489,7 @@ Every backend answers five verbs: `check`, `up` (prints `ENDPOINT <host> <port> 
 
 - **fly** (default): one `shared-cpu-1x` machine with 256 MB that stops when idle, one dedicated IPv4, an app named
   `satmux-temp-<region>-<6 hex>`, or a kept node (see above). At most one throwaway node and one kept node exist at a
-  time. Throwaway apps this tool created are deleted automatically; the kept node is deleted only by `node drop` or, on the computer that made it, at its expiry. `fly.region = "auto"` picks the nearest of Fly's provisionable regions to your internet exit. Fly's own
+  time. Throwaway apps are deleted automatically, by `off` or by the leftover collector once every machine has been stopped for `fly.leftover_after`; the kept node is deleted by `node drop`, at its expiry on the computer that made it, or by the collector on any computer a day after its deadline. `fly.region = "auto"` picks the nearest of Fly's provisionable regions to your internet exit. Fly's own
   error text is shown, with a hint when the account has no payment method.
 - **ssh**: a Linux server you already have. It copies the relay and key over ssh, starts the relay with `nohup`, checks the
   port, and `off` only stops it. It never deletes or reboots the host. If your laptop is not Linux, set `ssh.binary` to a
@@ -505,6 +508,24 @@ The relay itself is this same binary: `satmux-flight relay --listen :8443` with 
 runs from an image built from the same release; set `fly.image = "build"` and `SATMUX_FLIGHT_LINUX_BINARY` to build one
 from a local Linux binary instead.
 
+## The leftover collector
+
+Nodes left behind by a laptop that slept through its delete, a restart, another computer or a test run would keep
+billing until someone ran `nodes --delete`. The collector deletes them by itself. It runs on `satmux-flight nodes` and
+`doctor`, and on `up` and `off` (those two at most once an hour, so a flight is never delayed by it); it is not a
+background job, so it runs only when you run satmux-flight. Each pass reads Fly's app list and then:
+
+- deletes a throwaway node (`satmux-temp-*`) that is not this computer's current node when **every** machine in it,
+  the sing-box machine included, has been stopped for longer than `fly.leftover_after` (default `24h`, at least `1h`),
+  whichever computer made it;
+- deletes a kept node a day after the deadline its machines carry (see [The kept node](#the-kept-node)).
+
+Nothing is deleted when a machine is running, when flyctl cannot say since when a machine has been stopped (it reads the
+time of the machine's last exit event), when a node has no machine, when a kept node has no readable deadline, or when
+the app list fails. Every deletion keeps the checks `nodes --delete` has: the node's name must match this tool's
+patterns, and Fly's id for the app must be the one just listed. `nodes` and `doctor` say what the collector left alone,
+what it last deleted and when it last ran.
+
 ## Costs
 
 Your own Fly account pays.
@@ -513,7 +534,7 @@ Your own Fly account pays.
 - A dedicated IPv4, $2 a month. Fly's shared IPv4 does not carry raw TCP on port 8443, so the node needs one. Deleting the
   node releases it.
 - A stopped machine still costs for its disk (about $0.15 per GB-month). A node you forget costs at most about $4 a
-  month; `doctor` lists leftovers and `nodes --delete` removes them.
+  month if nothing deletes it; the [leftover collector](#the-leftover-collector) deletes one 24 hours after it stopped, and `nodes --delete` removes it at once.
 - The kept node (above) is the one node that is meant to stay until its expiry: about $2.30 a month idle.
 - New Fly accounts must add a payment method before machines start.
 
@@ -527,7 +548,7 @@ Start with `satmux-flight doctor`. Common cases:
 | Exit 4, "Fly is unreachable" | Often a stale proxy pointing at a client that is not running: `satmux-flight off`. Or the Wi-Fi sign-in page has not been passed: open `http://captive.apple.com`. |
 | Pages fail after the client crashed | `satmux-flight off` restores your settings. If the saved settings are gone, it switches off a proxy still pointing at this tool's own client ports (8118 and 1080 by default), but only when a recorded `up` session had routed this Mac and no client answers; a proxy on those ports with no such session is reported by `status` and `doctor` and left alone. |
 | Exit 6 | The client could not reach the relay, or the test fetch failed. Check `~/.local/state/satmux-flight/client.log`. UDP VPNs such as Tailscale slow it; pause them. |
-| An old node on your Fly account | `satmux-flight nodes --delete`. |
+| An old node on your Fly account | The collector deletes it once its machines have been stopped for `fly.leftover_after` (24h); `satmux-flight nodes` runs it now, and `nodes --delete` removes the ones you confirm at once. |
 
 ## Privacy
 

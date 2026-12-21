@@ -18,7 +18,7 @@ import (
 )
 
 // NodeCmd manages the kept node: one long-lived Fly app that `up` reuses and that off, the delayed delete and
-// the overdue-node reaper never delete; it ends at its expiry or by `node drop`.
+// the overdue-node reaper never delete; it ends at its expiry, a day after its deadline by the leftover collector, or by `node drop`.
 type NodeCmd struct {
 	Keep   NodeKeepCmd   `cmd:"" help:"Create the kept Fly node, or adopt the one this Mac already has. Costs about $2.30 a month idle."`
 	Drop   NodeDropCmd   `cmd:"" help:"Delete the kept node, or one made on another computer. Asks first."`
@@ -102,7 +102,7 @@ func (n *NodeKeepCmd) Run(a *App) error {
 	if created {
 		verb = "created"
 	}
-	a.say(cfg, "kept node %s %s at %s: %s. Its relay stops serving by itself at %s unless you run `satmux-flight node extend`; the app and its address then stay, and bill, until this computer deletes them (it must be on and running satmux-flight then) or you run `satmux-flight node drop`.",
+	a.say(cfg, "kept node %s %s at %s: %s. Its relay stops serving by itself at %s unless you run `satmux-flight node extend`; the app and its address then stay, and bill, until this computer deletes them (it must be on and running satmux-flight then), any computer running `satmux-flight nodes` deletes them a day later, or you run `satmux-flight node drop`.",
 		k.App, verb, relayAddr(k.Host, k.Port), fly.KeptIdleCost, expiryText(k.Expires))
 	return nil
 }

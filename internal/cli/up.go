@@ -239,6 +239,7 @@ func (u *UpCmd) Run(a *App) error {
 		return rollback(err)
 	}
 	undo.acquired = ep.Created
+	a.quietCollect(cfg, be) // after Up, so the node just made is the current one and is never a leftover
 	if keptClient != nil && fly.KeptNameRE.MatchString(ep.ID) {
 		connectKey = keptClient
 	}

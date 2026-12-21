@@ -288,6 +288,23 @@ func TestKeptForMustBeAShortEnoughDuration(t *testing.T) {
 	}
 }
 
+// Intent (task goal): fly.leftover_after defaults to 24h and takes a length of at least an hour.
+func TestLeftoverAfterDefaultsTo24hAndNeedsAnHour(t *testing.T) {
+	p, e := scratch(t)
+	c, err := Load(p, env(e), nil)
+	if err != nil || c.Get("fly.leftover_after") != "24h" {
+		t.Fatalf("default = %q, %v", c.Get("fly.leftover_after"), err)
+	}
+	if err := Set(p.Config, "fly.leftover_after", "36h"); err != nil {
+		t.Errorf("36h refused: %v", err)
+	}
+	for _, bad := range []string{"soon", "0", "30m", "9999h"} {
+		if err := Set(p.Config, "fly.leftover_after", bad); err == nil {
+			t.Errorf("fly.leftover_after %q accepted", bad)
+		}
+	}
+}
+
 // Intent (task goal): client = satmux by default, hiddify through SATMUX_CLIENT or the --client flag; anything else
 // is refused; hiddify.mode is app by default and takes app or core.
 func TestClientSettings(t *testing.T) {

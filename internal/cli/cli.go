@@ -35,7 +35,7 @@ type CLI struct {
 	Status StatusCmd `cmd:"" help:"Show the client, the relay node, the proxies and the auto-off time."`
 	Doctor DoctorCmd `cmd:"" help:"Check everything flights depend on, with a fix for each problem."`
 	Config ConfigCmd `cmd:"" help:"Show, create or change the config file."`
-	Nodes  NodesCmd  `cmd:"" help:"List the Fly relay nodes in your account, the kept node apart; --delete removes leftovers."`
+	Nodes  NodesCmd  `cmd:"" help:"Delete leftover nodes that stopped long ago, then list the Fly relay nodes in your account, the kept node apart; --delete removes the rest."`
 	Node   NodeCmd   `cmd:"" help:"Keep one long-lived Fly node for flights: keep, drop, export, import."`
 	Phone  PhoneCmd  `cmd:"" help:"Serve an iPhone running Hiddify from the kept node: enable, profile, status, disable."`
 	Router RouterCmd `cmd:"" help:"Run router mode on a GL.iNet router from here: install, up, off, status, doctor, uninstall."`
@@ -232,7 +232,7 @@ func (a *App) buildBackend(cfg *config.Config) (backend.Backend, error) {
 	case "fly":
 		return &fly.Fly{
 			Org: cfg.Get("fly.org"), Region: cfg.Get("fly.region"), KeptRegion: cfg.Get("fly.kept_region"), Image: cfg.Get("fly.image"),
-			Version: a.Version, MemoryMB: cfg.Int("fly.memory_mb"), Port: cfg.Int("port"), KeptTTL: keptTTL(cfg),
+			Version: a.Version, MemoryMB: cfg.Int("fly.memory_mb"), Port: cfg.Int("port"), KeptTTL: keptTTL(cfg), LeftoverAfter: leftoverAfter(cfg),
 			StateDir: cfg.Paths.State, LinuxBinary: os.Getenv("SATMUX_FLIGHT_LINUX_BINARY"),
 			Held:  func() bool { return sessionHeldOnTemp(cfg.Paths.State) },
 			Spawn: func() error { return a.spawnReaper(cfg) },
@@ -257,6 +257,15 @@ func (a *App) buildBackend(cfg *config.Config) (backend.Backend, error) {
 			"SATMUX_FLIGHT_PORT=" + cfg.Get("port"), "SATMUX_FLIGHT_STATE=" + dir, "SATMUX_FLIGHT_REGION=" + cfg.Get("fly.region"),
 		}}, nil
 	}
+}
+
+// leftoverAfter is fly.leftover_after as a length, or zero (the built-in default) when it cannot be read.
+func leftoverAfter(cfg *config.Config) time.Duration {
+	d, err := duration.Parse(cfg.Get("fly.leftover_after"), false)
+	if err != nil {
+		return 0
+	}
+	return d
 }
 
 // keptTTL is fly.kept_for as a length, or zero (the built-in default) when it cannot be read.
