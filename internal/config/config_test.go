@@ -254,7 +254,7 @@ func TestUnsetAbsentKeyIsANoOpAndQuotedDottedKeyIsKept(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, _ := os.ReadFile(p)
-	vals, _, err := readFile2(string(got))
+	vals, _, err := parse(got)
 	if err != nil || vals["fly.region"] != "lhr" || !strings.Contains(string(got), `"fly.region" = "ams"`) {
 		t.Errorf("the table value must be set and the quoted literal kept: %v %q", err, got)
 	}
@@ -265,7 +265,7 @@ func TestUnsetAbsentKeyIsANoOpAndQuotedDottedKeyIsKept(t *testing.T) {
 func TestQuotedDottedKeyNeverShadowsTheTablePath(t *testing.T) {
 	text := "\"fly.region\" = \"nrt\"\n[fly]\nregion = \"cdg\"\n"
 	for i := 0; i < 50; i++ { // map iteration order varies, so a flaw shows within a few rounds
-		vals, unknown, err := readFile2(text)
+		vals, unknown, err := parse([]byte(text))
 		if err != nil {
 			t.Fatal(err)
 		}
