@@ -999,8 +999,8 @@ func TestNodeDropForgetClearsTheRecordWithoutDeleting(t *testing.T) {
 	}
 }
 
-// Intent (captain, "some i cant delete"): a kept node made on another computer can be deleted from this one.
-// nodes says how, node drop names it and deletes it only on a yes, and a bare --yes never deletes it.
+// Intent (captain): a kept node made on another computer can be deleted from this one. nodes says how,
+// node drop names it and deletes it only on a yes, and a bare --yes never deletes it.
 func TestNodeDropOnAComputerWithNoRecordDeletesTheNodeMadeElsewhere(t *testing.T) {
 	_, app := keepNode(t)
 	setup(t) // a second computer on the same Fly account, with no record of the node
@@ -1027,13 +1027,13 @@ func TestNodeDropOnAComputerWithNoRecordDeletesTheNodeMadeElsewhere(t *testing.T
 	}
 }
 
-// Intent (captain's transcript): nodes --delete printed "deleted <app>" twice for one deletion.
+// Intent (captain): nodes --delete printed "deleted <app>" twice for one deletion.
 func TestNodesDeleteReportsEachDeletionOnce(t *testing.T) {
 	setup(t)
 	fakeFly(t, "ok")
-	os.WriteFile(filepath.Join(os.Getenv("FAKE_DIR"), "apps"), []byte("satmux-temp-lax-66c5cb\n"), 0o600)
+	os.WriteFile(filepath.Join(os.Getenv("FAKE_DIR"), "apps"), []byte("satmux-temp-lax-abcdef\n"), 0o600)
 	code, _, errOut := run("nodes", "--delete", "--yes")
-	if n := strings.Count(errOut, "deleted satmux-temp-lax-66c5cb"); code != 0 || n != 1 || fakeApps(t) != "" {
+	if n := strings.Count(errOut, "deleted satmux-temp-lax-abcdef"); code != 0 || n != 1 || fakeApps(t) != "" {
 		t.Fatalf("exit %d, %d deletion lines, apps %q\n%s", code, n, fakeApps(t), errOut)
 	}
 }
