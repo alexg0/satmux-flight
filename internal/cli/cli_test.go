@@ -653,12 +653,7 @@ func TestKeyMismatchRefusalDoesNotDeleteTheNode(t *testing.T) {
 	os.WriteFile(filepath.Join(fake, "apps"), []byte(app+"\n"), 0o600)
 	os.WriteFile(filepath.Join(fake, "machines-"+app), []byte("started\n"), 0o600)
 	os.WriteFile(filepath.Join(fake, "ips-"+app), []byte("203.0.113.5\n"), 0o600)
-	fd := filepath.Join(stateDir(home), "fly")
-	os.MkdirAll(fd, 0o700)
-	os.WriteFile(filepath.Join(fd, "current-app"), []byte(app+"\n"), 0o600)
-	os.WriteFile(filepath.Join(fd, "owned-apps"), []byte(app+"\n"), 0o600)
-	os.WriteFile(filepath.Join(fd, "key-"+app), []byte("hash-of-another-key\n"), 0o600)
-	os.WriteFile(filepath.Join(fd, "id-"+app), []byte("id-"+app+"\n"), 0o600)
+	seedFly(t, home, map[string]any{"current": app, "owned": []string{app}, "keys": map[string]string{app: "hash-of-another-key"}, "ids": map[string]string{app: "id-" + app}})
 	code, _, errOut := run("up", "1h")
 	if code != 5 || !strings.Contains(errOut, "different relay key") {
 		t.Fatalf("exit %d\n%s", code, errOut)
@@ -869,11 +864,7 @@ func TestUnusableConfigWithoutSessionDoesNotEndTheDefaultBackend(t *testing.T) {
 	fake := os.Getenv("FAKE_DIR")
 	app := "satmux-temp-lhr-abc123"
 	os.WriteFile(filepath.Join(fake, "apps"), []byte(app+"\n"), 0o600)
-	fd := filepath.Join(stateDir(home), "fly")
-	os.MkdirAll(fd, 0o700)
-	for f, v := range map[string]string{"current-app": app, "owned-apps": app, "id-" + app: "id-" + app} {
-		os.WriteFile(filepath.Join(fd, f), []byte(v+"\n"), 0o600)
-	}
+	seedFly(t, home, map[string]any{"current": app, "owned": []string{app}, "ids": map[string]string{app: "id-" + app}})
 	cf := filepath.Join(home, ".config", "satmux-flight", "config.toml")
 	os.MkdirAll(filepath.Dir(cf), 0o700)
 	os.WriteFile(cf, []byte("backend = \"manual\"\ncarriers = 0\n"), 0o600)
@@ -895,11 +886,7 @@ func TestTwoOffsAfterAFailedFlyReuseNeverDeleteTheApp(t *testing.T) {
 	os.WriteFile(filepath.Join(fake, "apps"), []byte(app+"\n"), 0o600)
 	os.WriteFile(filepath.Join(fake, "machines-"+app), []byte("started\n"), 0o600)
 	os.WriteFile(filepath.Join(fake, "ips-"+app), []byte("203.0.113.9\n"), 0o600)
-	fd := filepath.Join(stateDir(home), "fly")
-	os.MkdirAll(fd, 0o700)
-	for f, v := range map[string]string{"current-app": app, "owned-apps": app, "id-" + app: "id-" + app} {
-		os.WriteFile(filepath.Join(fd, f), []byte(v+"\n"), 0o600)
-	}
+	seedFly(t, home, map[string]any{"current": app, "owned": []string{app}, "ids": map[string]string{app: "id-" + app}})
 	busyHTTPPort(t)
 	code, _, errOut := run("up", "1h")
 	if code == 0 {
@@ -927,11 +914,7 @@ func heldFlyApp(t *testing.T) (home, fake, app string) {
 	os.WriteFile(filepath.Join(fake, "apps"), []byte(app+"\n"), 0o600)
 	os.WriteFile(filepath.Join(fake, "machines-"+app), []byte("started\n"), 0o600)
 	os.WriteFile(filepath.Join(fake, "ips-"+app), []byte("203.0.113.9\n"), 0o600)
-	fd := filepath.Join(stateDir(home), "fly")
-	os.MkdirAll(fd, 0o700)
-	for f, v := range map[string]string{"current-app": app, "owned-apps": app, "id-" + app: "id-" + app} {
-		os.WriteFile(filepath.Join(fd, f), []byte(v+"\n"), 0o600)
-	}
+	seedFly(t, home, map[string]any{"current": app, "owned": []string{app}, "ids": map[string]string{app: "id-" + app}})
 	return
 }
 
@@ -1003,12 +986,12 @@ func TestOffWithAnUnreadableSessionRecordKeepsTheClientRecords(t *testing.T) {
 func TestReaperLeavesAHeldAppWhoseScheduledDeleteCameDue(t *testing.T) {
 	home, fake, app := heldFlyApp(t)
 	st := stateDir(home)
-	os.WriteFile(filepath.Join(st, "fly", "destroy-at"), []byte("1 "+app+"\n"), 0o600)
+	seedFly(t, home, map[string]any{"destroy": map[string]any{"at": 1, "app": app}})
 	writeSession(st, &session{Pins: map[string]string{"backend": "fly"}, Keep: true})
 	if code, _, errOut := run("_reap"); code != 0 || destroyed(fake) {
 		t.Fatalf("reaper: exit %d destroyed=%v\n%s", code, destroyed(fake), errOut)
 	}
-	if _, err := os.Stat(filepath.Join(st, "fly", "destroy-at")); err != nil {
+	if flyState(home)["destroy"] == nil {
 		t.Error("the held app's schedule was dropped")
 	}
 	os.Remove(filepath.Join(st, "session.json"))
@@ -1022,7 +1005,7 @@ func TestReaperLeavesAHeldAppWhoseScheduledDeleteCameDue(t *testing.T) {
 func TestReaperWaitsForAHoldBeingRecordedAndThenLeavesTheApp(t *testing.T) {
 	home, fake, app := heldFlyApp(t)
 	st := stateDir(home)
-	os.WriteFile(filepath.Join(st, "fly", "destroy-at"), []byte("1 "+app+"\n"), 0o600)
+	seedFly(t, home, map[string]any{"destroy": map[string]any{"at": 1, "app": app}})
 	lk, err := os.OpenFile(filepath.Join(st, "lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		t.Fatal(err)
@@ -1195,26 +1178,24 @@ func stdin(t *testing.T, text string) {
 }
 
 // nodesRig has an expired unseen create proposal and one unrelated leftover app on the stand-in Fly.
-func nodesRig(t *testing.T) (proposal, apps string) {
-	home := setup(t)
+func nodesRig(t *testing.T) (home, apps string) {
+	home = setup(t)
 	fakeFly(t, "ok")
-	fd := filepath.Join(stateDir(home), "fly")
-	os.MkdirAll(fd, 0o700)
-	os.WriteFile(filepath.Join(fd, "create-proposal"), []byte("satmux-temp-lhr-aaaaaa "+strconv.FormatInt(time.Now().Add(-time.Hour).Unix(), 10)+"\n"), 0o600)
+	seedFly(t, home, map[string]any{"create_proposal": map[string]any{"name": "satmux-temp-lhr-aaaaaa", "at": time.Now().Add(-time.Hour).Unix()}})
 	apps = filepath.Join(os.Getenv("FAKE_DIR"), "apps")
 	os.WriteFile(apps, []byte("satmux-temp-lax-abcdef\n"), 0o600)
-	return filepath.Join(fd, "create-proposal"), apps
+	return home, apps
 }
 
 // Intent (review: ambiguous resource state): only y or yes forgets an unconfirmed create or deletes leftovers,
 // each on its own question: "yep" is not consent, and a no to the first does not swallow the second answer.
 func TestNodesDeleteAsksEachQuestionSeparatelyAndNeedsYesOrY(t *testing.T) {
-	proposal, apps := nodesRig(t)
+	home, apps := nodesRig(t)
 	stdin(t, "yep\nyep\n")
 	if code, _, _ := run("nodes", "--delete"); code == 0 {
 		t.Error("yep was taken for consent")
 	}
-	if _, err := os.Stat(proposal); err != nil {
+	if flyState(home)["create_proposal"] == nil {
 		t.Error("the proposal was forgotten without a yes")
 	}
 	if b, _ := os.ReadFile(apps); !strings.Contains(string(b), "satmux-temp-lax-abcdef") {
@@ -1224,7 +1205,7 @@ func TestNodesDeleteAsksEachQuestionSeparatelyAndNeedsYesOrY(t *testing.T) {
 	if code, out, errOut := run("nodes", "--delete"); code != 0 {
 		t.Fatalf("exit %d\n%s%s", code, out, errOut)
 	}
-	if _, err := os.Stat(proposal); err != nil {
+	if flyState(home)["create_proposal"] == nil {
 		t.Error("a no still forgot the proposal")
 	}
 	if b, _ := os.ReadFile(apps); strings.Contains(string(b), "satmux-temp-lax-abcdef") {
@@ -1556,8 +1537,7 @@ func TestReviewHintNamesEachBackendsOwnPath(t *testing.T) {
 	// The verified current Fly app is never offered by nodes --delete, so its hint names the real way to end it.
 	home := os.Getenv("HOME")
 	run("config", "set", "backend", "fly")
-	os.MkdirAll(filepath.Join(stateDir(home), "fly"), 0o700)
-	os.WriteFile(filepath.Join(stateDir(home), "fly", "current-app"), []byte("satmux-abc\n"), 0o600)
+	seedFly(t, home, map[string]any{"current": "satmux-abc"})
 	cfg, err := testApp().load(nil)
 	if err != nil {
 		t.Fatal(err)

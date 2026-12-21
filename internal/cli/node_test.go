@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,8 +33,7 @@ func keepNode(t *testing.T) (home, app string) {
 	if code, _, errOut := run("node", "keep", "--region", "lhr"); code != 0 {
 		t.Fatalf("node keep: exit %d\n%s", code, errOut)
 	}
-	b, _ := os.ReadFile(filepath.Join(stateDir(home), "fly", "kept-app"))
-	return home, strings.TrimSpace(string(b))
+	return home, flyString(home, "kept_app")
 }
 
 func fakeApps(t *testing.T) string {
@@ -105,18 +105,17 @@ func TestNodeExportImportRoundTripAndModes(t *testing.T) {
 	if code, _, errOut := run("node", "import", bundle); code != 0 {
 		t.Fatalf("import: %s", errOut)
 	}
-	keptKeyPath := fly.KeptClientKeyFile(stateDir(home2))
-	if fi, err := os.Stat(keptKeyPath); err != nil || fi.Mode().Perm() != 0o600 {
-		t.Errorf("installed client key: %v %v", fi, err)
+	if fi, err := os.Stat(flyStateFile(home2)); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("the state holding the client key: %v %v", fi, err)
 	}
-	if k, err := keys.Decode(keptFile(home2, "kept-key")); err != nil || k.Token != b.Token || k.HasPrivate() {
+	if k, err := keys.Decode(keptFile(home2, "kept_key")); err != nil || k.Token != b.Token || k.HasPrivate() {
 		t.Errorf("the kept client key must carry the bundle's token and no private key: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(home2, ".config", "satmux-flight", "psk")); err == nil {
 		t.Error("import touched the Mac's own relay key file")
 	}
-	if got, _ := os.ReadFile(filepath.Join(stateDir(home2), "fly", "kept-app")); strings.TrimSpace(string(got)) != app {
-		t.Errorf("second Mac's kept-app = %q", got)
+	if got := flyString(home2, "kept_app"); got != app {
+		t.Errorf("second Mac's kept_app = %q", got)
 	}
 
 	// a third Mac that already has its own different key keeps it: the node's client key goes beside it
@@ -158,7 +157,7 @@ func TestNodeDropAsksUnlessYes(t *testing.T) {
 	if code, _, errOut := run("node", "drop"); code != 0 || strings.Contains(fakeApps(t), app) {
 		t.Fatalf("yes did not delete: %d %s", code, errOut)
 	}
-	if _, err := os.Stat(filepath.Join(stateDir(home), "fly", "kept-app")); !os.IsNotExist(err) {
+	if flyString(home, "kept_app") != "" {
 		t.Error("the kept record stayed after a drop")
 	}
 
@@ -341,7 +340,7 @@ func TestUpRenewsAKeptClientStartedWithTheImportedClientKey(t *testing.T) {
 	if code, _, errOut := run("node", "import", bundle); code != 0 {
 		t.Fatal(errOut)
 	}
-	client, err := keys.Decode(keptFile(home2, "kept-key"))
+	client, err := keys.Decode(keptFile(home2, "kept_key"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -369,7 +368,7 @@ func TestFirstUpOnAnImportingMacRecordsTheClientKeyIdentity(t *testing.T) {
 	if code, _, errOut := run("node", "import", bundle); code != 0 {
 		t.Fatal(errOut)
 	}
-	client, err := keys.Decode(keptFile(home2, "kept-key"))
+	client, err := keys.Decode(keptFile(home2, "kept_key"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -460,7 +459,7 @@ func TestKeptModeAppliesOnlyToFlySessions(t *testing.T) {
 func TestReaperRunsADueTempDeleteDespiteAKeptStartHold(t *testing.T) {
 	home, fake, app := heldFlyApp(t)
 	st := stateDir(home)
-	os.WriteFile(filepath.Join(st, "fly", "destroy-at"), []byte("1 "+app+"\n"), 0o600)
+	seedFly(t, home, map[string]any{"destroy": map[string]any{"at": 1, "app": app}})
 	writeSession(st, &session{Pins: map[string]string{"backend": "fly"}, ID: "satmux-kept-lhr-0a1b2c", Keep: true})
 	if code, _, errOut := run("_reap"); code != 0 || !destroyed(fake) {
 		t.Fatalf("reaper: exit %d destroyed=%v\n%s", code, destroyed(fake), errOut)
@@ -499,7 +498,7 @@ func TestNodeDropDeletesNothingWhenTheConfirmedTargetChanges(t *testing.T) {
 	if !strings.Contains(errBuf.String(), "Delete the kept node") {
 		t.Fatal("drop never asked")
 	}
-	os.WriteFile(filepath.Join(stateDir(home), "fly", "id-"+app), []byte("another-id\n"), 0o600)
+	seedFly(t, home, map[string]any{"ids": map[string]string{app: "another-id"}})
 	w.WriteString("y\n")
 	w.Close()
 	if code := <-done; code == 0 || !strings.Contains(fakeApps(t), app) {
@@ -520,7 +519,7 @@ func runningKeptClientWith(t *testing.T, home, app string, key *keys.Key) (endpo
 	t.Helper()
 	cfg, _ := testApp().load(nil)
 	st := stateDir(home)
-	addr := strings.TrimSpace(strings.Join(strings.Fields(readTestFile(t, filepath.Join(st, "fly", "kept-endpoint"))), ":"))
+	addr := flyString(home, "kept_host") + ":8443"
 	if err := writeSession(st, &session{Pins: pinsOf(cfg), Addr: addr, ID: app}); err != nil {
 		t.Fatal(err)
 	}
@@ -595,8 +594,7 @@ func TestOffOfAKeptSessionLeavesTheThrowawayNodeAlone(t *testing.T) {
 	fa, _ := os.OpenFile(filepath.Join(os.Getenv("FAKE_DIR"), "apps"), os.O_APPEND|os.O_WRONLY, 0o600)
 	fa.WriteString(temp + "\n")
 	fa.Close()
-	os.WriteFile(filepath.Join(st, "fly", "current-app"), []byte(temp), 0o600)
-	os.WriteFile(filepath.Join(st, "fly", "destroy-at"), []byte("4102444800 "+temp), 0o600)
+	seedFly(t, home, map[string]any{"current": temp, "destroy": map[string]any{"at": 4102444800, "app": temp}})
 	code, _, errOut := run("off", "0")
 	if code != 0 || !strings.Contains(errOut, "kept node "+app+" stays") {
 		t.Fatalf("off: %d\n%s", code, errOut)
@@ -604,8 +602,8 @@ func TestOffOfAKeptSessionLeavesTheThrowawayNodeAlone(t *testing.T) {
 	if apps := fakeApps(t); !strings.Contains(apps, temp) || !strings.Contains(apps, app) {
 		t.Errorf("off deleted a node:\n%s", apps)
 	}
-	if got := readTestFile(t, filepath.Join(st, "fly", "destroy-at")); got != "4102444800 "+temp {
-		t.Errorf("the throwaway node's scheduled delete changed: %q", got)
+	if got := flyState(home)["destroy"]; !reflect.DeepEqual(got, map[string]any{"at": 4102444800.0, "app": temp}) {
+		t.Errorf("the throwaway node's scheduled delete changed: %v", got)
 	}
 }
 
@@ -626,7 +624,7 @@ func TestNodeKeepRegionFlagBeatsConfig(t *testing.T) {
 // them instead of writing a bundle that import would reject.
 func TestNodeExportRefusesAnIncompleteRecord(t *testing.T) {
 	home, _ := keepNode(t)
-	os.Remove(filepath.Join(stateDir(home), "fly", "kept-endpoint"))
+	seedFly(t, home, map[string]any{"kept_host": nil})
 	bundle := filepath.Join(t.TempDir(), "b.json")
 	if code, _, errOut := run("node", "export", bundle); code == 0 || !strings.Contains(errOut, "incomplete") {
 		t.Errorf("export of an incomplete record: %d %s", code, errOut)
@@ -666,13 +664,7 @@ func TestNodesWithoutKeptNodeKeepsTheOriginalListing(t *testing.T) {
 	f.WriteString("satmux-temp-lax-abc123\n" + temp + "\n")
 	f.Close()
 	// temp is this computer's current throwaway node, and its machine read fails
-	fd := filepath.Join(stateDir(home), "fly")
-	for n, v := range map[string]string{"current-app": temp, "id-" + temp: "id-" + temp} {
-		os.WriteFile(filepath.Join(fd, n), []byte(v+"\n"), 0o600)
-	}
-	og, _ := os.OpenFile(filepath.Join(fd, "owned-apps"), os.O_APPEND|os.O_WRONLY, 0o600)
-	og.WriteString(temp + "\n")
-	og.Close()
+	seedFly(t, home, map[string]any{"current": temp, "ids": map[string]string{temp: "id-" + temp}, "owned": []string{temp}})
 	ln := standInRelay(t)
 	defer ln.Close()
 	t.Setenv("FAKE_FAIL", "machine list")
@@ -729,13 +721,7 @@ func TestDoctorShowsLeftoversAlongsideAKeptNodeWhoseMachineFails(t *testing.T) {
 	f.WriteString("satmux-temp-lax-abc123\n" + temp + "\n")
 	f.Close()
 	// temp is this computer's current throwaway node, and its machine read fails
-	fd := filepath.Join(stateDir(home), "fly")
-	for n, v := range map[string]string{"current-app": temp, "id-" + temp: "id-" + temp} {
-		os.WriteFile(filepath.Join(fd, n), []byte(v+"\n"), 0o600)
-	}
-	og, _ := os.OpenFile(filepath.Join(fd, "owned-apps"), os.O_APPEND|os.O_WRONLY, 0o600)
-	og.WriteString(temp + "\n")
-	og.Close()
+	seedFly(t, home, map[string]any{"current": temp, "ids": map[string]string{temp: "id-" + temp}, "owned": []string{temp}})
 	ln := standInRelay(t)
 	defer ln.Close()
 	t.Setenv("FAKE_FAIL", "machine list")
@@ -805,11 +791,11 @@ func TestImportOfADifferentKeyRefusesWhileAClientRuns(t *testing.T) {
 	if err := writePIDFile(filepath.Join(st, "client.pid"), c.Process.Pid); err != nil {
 		t.Fatal(err)
 	}
-	before := keptFile(home, "kept-key")
+	before := keptFile(home, "kept_key")
 	if code, _, errOut := run("node", "import", rotated); code == 0 || !strings.Contains(errOut, "off") {
 		t.Fatalf("a running client's key was replaced: %d %s", code, errOut)
 	}
-	if keptFile(home, "kept-key") != before {
+	if keptFile(home, "kept_key") != before {
 		t.Error("the key changed under a running client")
 	}
 	if code, _, errOut := run("node", "import", bundle); code != 0 {
@@ -856,7 +842,7 @@ func TestMakerWithARunningClientRefusesADifferentIdentity(t *testing.T) {
 	if code, _, errOut := run("node", "import", rotated); code == 0 || !strings.Contains(errOut, "off") {
 		t.Fatalf("the maker's running client was given a different identity: %d %s", code, errOut)
 	}
-	if keptFile(home, "kept-key") != "" {
+	if keptFile(home, "kept_key") != "" {
 		t.Error("a client key was written under the running client")
 	}
 }
@@ -871,7 +857,7 @@ func keptDeadlines(t *testing.T, home string) (rec struct {
 	Target  int64  `json:"target"`
 }) {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join(stateDir(home), "fly", "kept-lifecycle"))
+	b, err := json.Marshal(flyState(home)["lifecycle"])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -886,16 +872,10 @@ func expireKept(t *testing.T, home string) {
 	t.Helper()
 	rec := keptDeadlines(t, home)
 	rec.Serving, rec.Cleanup, rec.Target = 1, 1, 0
-	b, _ := json.Marshal(rec)
-	if err := os.WriteFile(filepath.Join(stateDir(home), "fly", "kept-lifecycle"), b, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	seedFly(t, home, map[string]any{"lifecycle": rec})
 }
 
-func keptFile(home, name string) string {
-	b, _ := os.ReadFile(filepath.Join(stateDir(home), "fly", name))
-	return strings.TrimSpace(string(b))
-}
+func keptFile(home, name string) string { return flyString(home, name) }
 
 // Intent (captain): the kept node exits at an expiration time unless extended. node keep --for sets the period,
 // node extend moves it, and the time shows in nodes.
@@ -957,7 +937,7 @@ func TestImportedClientKeyReusesButCannotKeepAndOwnBundleStoresNoCopy(t *testing
 	if code, _, errOut := run("node", "import", bundle); code != 0 {
 		t.Fatalf("import of its own bundle: %s", errOut)
 	}
-	if keptFile(home1, "kept-key") != "" {
+	if keptFile(home1, "kept_key") != "" {
 		t.Error("the maker stored a client copy of its own key")
 	}
 
@@ -983,7 +963,7 @@ func TestImportedClientKeyReusesButCannotKeepAndOwnBundleStoresNoCopy(t *testing
 func TestNodeDropForgetClearsTheRecordWithoutDeleting(t *testing.T) {
 	home, app := keepNode(t)
 	stdin(t, "n\n")
-	if code, _, _ := run("node", "drop", "--forget"); code == 0 || keptFile(home, "kept-app") != app {
+	if code, _, _ := run("node", "drop", "--forget"); code == 0 || keptFile(home, "kept_app") != app {
 		t.Fatalf("a no forgot the record (exit %d)", code)
 	}
 	stdin(t, "y\n")
@@ -991,7 +971,7 @@ func TestNodeDropForgetClearsTheRecordWithoutDeleting(t *testing.T) {
 	if code != 0 || !strings.Contains(errOut, "nothing was deleted") {
 		t.Fatalf("forget: %d %s", code, errOut)
 	}
-	if keptFile(home, "kept-app") != "" || keptFile(home, "kept-lifecycle") != "" {
+	if keptFile(home, "kept_app") != "" || flyState(home)["lifecycle"] != nil {
 		t.Error("the record stayed")
 	}
 	if !strings.Contains(fakeApps(t), app) {
@@ -1046,7 +1026,7 @@ func TestKeptNodeOfALoginThatCannotSeeItIsRetainedByDrop(t *testing.T) {
 	if code, _, _ := run("node", "drop", "--yes"); code == 0 {
 		t.Error("drop succeeded for an app another login cannot see")
 	}
-	if keptFile(home, "kept-app") != app {
+	if keptFile(home, "kept_app") != app {
 		t.Error("the record was dropped although removal was not verified")
 	}
 }
@@ -1091,26 +1071,19 @@ func TestDoctorFetchLeavesAnExpiredKeptSessionAlone(t *testing.T) {
 func TestDoctorFetchLeavesAKeptSessionOfUnknownExpiryAlone(t *testing.T) {
 	t.Run("lifecycle record missing", func(t *testing.T) {
 		doctorFetchLeavesKeptSessionAlone(t, "unknown", func(t *testing.T, home string) {
-			if err := os.Remove(filepath.Join(stateDir(home), "fly", "kept-lifecycle")); err != nil {
-				t.Fatal(err)
-			}
+			seedFly(t, home, map[string]any{"lifecycle": nil})
 		}, "cannot be trusted")
 	})
 	t.Run("first deadline never confirmed", func(t *testing.T) {
 		doctorFetchLeavesKeptSessionAlone(t, "unknown", func(t *testing.T, home string) {
 			rec := keptDeadlines(t, home)
 			rec.Cleanup, rec.Target, rec.Serving = rec.Serving, rec.Serving, 0
-			b, _ := json.Marshal(rec)
-			if err := os.WriteFile(filepath.Join(stateDir(home), "fly", "kept-lifecycle"), b, 0o600); err != nil {
-				t.Fatal(err)
-			}
+			seedFly(t, home, map[string]any{"lifecycle": rec})
 		}, "never confirmed")
 	})
 	t.Run("kept node not recorded here", func(t *testing.T) {
 		doctorFetchLeavesKeptSessionAlone(t, "unknown", func(t *testing.T, home string) {
-			if err := os.Remove(filepath.Join(stateDir(home), "fly", "kept-app")); err != nil {
-				t.Fatal(err)
-			}
+			seedFly(t, home, map[string]any{"kept_app": nil})
 		}, "is unknown")
 	})
 }
@@ -1323,10 +1296,7 @@ func TestAKeptNodeWithAnUntrustedLifecycleIsNotUsedOrExported(t *testing.T) {
 	home, app := keepNode(t)
 	rec := keptDeadlines(t, home)
 	rec.ID = "another"
-	b, _ := json.Marshal(rec)
-	if err := os.WriteFile(filepath.Join(stateDir(home), "fly", "kept-lifecycle"), b, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	seedFly(t, home, map[string]any{"lifecycle": rec})
 	if code, out, errOut := run("nodes"); code != 0 || !strings.Contains(out+errOut, "its lifecycle record cannot be trusted") {
 		t.Errorf("nodes: %d\n%s%s", code, out, errOut)
 	}
@@ -1366,10 +1336,7 @@ func TestAKeptNodeWhoseFirstDeadlineWasNeverConfirmedIsReportedAndNotExported(t 
 	home, _ := keepNode(t)
 	rec := keptDeadlines(t, home)
 	rec.Cleanup, rec.Target, rec.Serving = rec.Serving, rec.Serving, 0
-	b, _ := json.Marshal(rec)
-	if err := os.WriteFile(filepath.Join(stateDir(home), "fly", "kept-lifecycle"), b, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	seedFly(t, home, map[string]any{"lifecycle": rec})
 	if code, out, errOut := run("nodes"); code != 0 || !strings.Contains(out+errOut, "expiry unknown") || !strings.Contains(out+errOut, "never confirmed") {
 		t.Errorf("nodes: %d\n%s%s", code, out, errOut)
 	}

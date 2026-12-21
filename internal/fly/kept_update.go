@@ -22,39 +22,21 @@ type UpdateResult struct {
 	PhoneUpdated            bool
 }
 
-// keptMachines reads the machine list once: the relay machine's states and image ("" when the list shows no
-// image for it, which is an unknown, never a match). The phone machine is not the relay.
-func (f *Fly) keptMachines(ctx context.Context, app string) (states []string, image string, err error) {
-	l, err := f.jsonList(ctx, "fly machine list", "machine", "list", "-a", app, "--json")
-	if err != nil {
-		return nil, "", err
-	}
-	for _, m := range l {
-		if str(m, "name") == PhoneMachineName {
-			continue
-		}
-		if str(m, "state") == "" {
-			return nil, "", backend.Errf(backend.ExitBackend, "", "fly machine list: a machine has no state, so the list cannot be trusted")
-		}
-		states = append(states, str(m, "state"))
-		if cfg, ok := m["config"].(map[string]any); ok && image == "" {
-			image, _ = cfg["image"].(string)
-		}
-	}
-	return states, image, nil
-}
-
 // KeptMachineAndImage names the kept relay machine's states and image for display from one machine list. It is
 // best effort: state "unknown" and an empty image when Fly cannot say, so a failed query never hides anything else.
 func (f *Fly) KeptMachineAndImage(ctx context.Context, app string) (state, image string) {
-	states, image, err := f.keptMachines(ctx, app)
+	ms, err := f.relayMachines(ctx, app)
 	switch {
 	case err != nil:
 		return "unknown", ""
-	case len(states) == 0:
+	case len(ms) == 0:
 		return "none", ""
 	}
-	return strings.Join(states, ","), image
+	var states []string
+	for _, m := range ms {
+		states = append(states, m.State)
+	}
+	return strings.Join(states, ","), relayImage(ms)
 }
 
 // imageTag is the tag of an image reference ("" when it has none or is pinned only by digest).
@@ -158,10 +140,11 @@ func (f *Fly) UpdateKept(ctx context.Context) (UpdateResult, error) {
 		return res, keptRetained(k.App, rows)
 	}
 	want := f.image()
-	_, have, err := f.keptMachines(ctx, k.App)
+	ms, err := f.relayMachines(ctx, k.App)
 	if err != nil {
 		return res, err
 	}
+	have := relayImage(ms)
 	if have == "" && f.Image != "build" {
 		return res, backend.Errf(backend.ExitBackend, "run `satmux-flight nodes` to see it",
 			"Fly lists no image for the relay machine of %s, so it cannot be told whether it is on this version; nothing was changed", k.App)
@@ -184,11 +167,11 @@ func (f *Fly) UpdateKept(ctx context.Context) (UpdateResult, error) {
 		return res, f.relayDone(res, err)
 	}
 	if pm != nil {
-		res.PhoneBefore, res.PhoneAfter = pm.image, pm.image
-		if pm.image != phone.Image {
+		res.PhoneBefore, res.PhoneAfter = pm.Image, pm.Image
+		if pm.Image != phone.Image {
 			// A machine update changes the image and nothing else: the config secret, port, metadata and the
 			// stopped state stay as they are.
-			if r := f.run(ctx, slow, "", "machine", "update", pm.id, "-a", k.App, "--image", phone.Image, "--skip-start", "--yes"); r.err != nil {
+			if r := f.run(ctx, slow, "", "machine", "update", pm.ID, "-a", k.App, "--image", phone.Image, "--skip-start", "--yes"); r.err != nil {
 				return res, f.relayDone(res, f.fail("fly machine update", r))
 			}
 			res.PhoneUpdated = true

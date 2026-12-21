@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -24,8 +22,6 @@ const phoneSecret = "SINGBOX_CONFIG"
 
 const (
 	phoneConfigPath = "/etc/sing-box/config.json"
-	// phoneRecord is the fly state file that names the phone machine this computer set up.
-	phoneRecord = "phone-machine"
 )
 
 // PhoneInfo is what `phone status` shows.
@@ -37,30 +33,6 @@ type PhoneInfo struct {
 	State   string
 	Image   string
 	Enabled bool // this computer's record names the machine
-}
-
-type phoneMachine struct{ id, state, image string }
-
-// phoneMachine reads the app's machine list for the phone machine. An error means unknown, never absent.
-func (f *Fly) phoneMachine(ctx context.Context, app string) (*phoneMachine, error) {
-	l, err := f.jsonList(ctx, "fly machine list", "machine", "list", "-a", app, "--json")
-	if err != nil {
-		return nil, err
-	}
-	for _, m := range l {
-		if str(m, "name") != PhoneMachineName {
-			continue
-		}
-		pm := &phoneMachine{id: str(m, "id"), state: str(m, "state")}
-		if cfg, ok := m["config"].(map[string]any); ok {
-			pm.image, _ = cfg["image"].(string)
-		}
-		if pm.id == "" || pm.state == "" {
-			return nil, backend.Errf(backend.ExitBackend, "", "fly machine list: the phone machine has no id or state, so the list cannot be trusted")
-		}
-		return pm, nil
-	}
-	return nil, nil
 }
 
 // keptForPhone is the recorded kept node, checked on Fly: the phone machine joins that app and no other.
@@ -98,7 +70,7 @@ func (f *Fly) PhoneEnable(ctx context.Context, key string) (PhoneInfo, bool, err
 	if err != nil {
 		return info, created, err
 	}
-	if err := f.writeFile(phoneRecord, info.ID); err != nil {
+	if err := f.update(func(s *state) { s.Phone = info.ID }); err != nil {
 		return PhoneInfo{}, false, err
 	}
 	return info, created, nil
@@ -111,7 +83,7 @@ func (f *Fly) addPhoneMachine(ctx context.Context, app, host, key string) (Phone
 		return PhoneInfo{}, false, err
 	}
 	if have != nil {
-		return PhoneInfo{App: app, Host: host, Port: phone.Port, ID: have.id, State: have.state, Image: have.image, Enabled: true}, false, nil
+		return PhoneInfo{App: app, Host: host, Port: phone.Port, ID: have.ID, State: have.State, Image: have.Image, Enabled: true}, false, nil
 	}
 	cfg, err := phone.ServerConfig(key)
 	if err != nil {
@@ -138,7 +110,7 @@ func (f *Fly) addPhoneMachine(ctx context.Context, app, host, key string) (Phone
 	if made == nil {
 		return PhoneInfo{}, false, backend.Errf(backend.ExitBackend, "run `satmux-flight phone status`", "fly machine run finished but the phone machine is not listed")
 	}
-	return PhoneInfo{App: app, Host: host, Port: phone.Port, ID: made.id, State: made.state, Image: made.image, Enabled: true}, true, nil
+	return PhoneInfo{App: app, Host: host, Port: phone.Port, ID: made.ID, State: made.State, Image: made.Image, Enabled: true}, true, nil
 }
 
 // ensurePhone gives every node the sing-box machine when the caller set a key (PhoneKey): the throwaway node
@@ -174,7 +146,7 @@ func (f *Fly) PhoneConnectionsOn(ctx context.Context, app string) (int, error) {
 	if pm == nil {
 		return 0, nil
 	}
-	return f.PhoneConnections(ctx, app, PhoneInfo{ID: pm.id, State: pm.state})
+	return f.PhoneConnections(ctx, app, PhoneInfo{ID: pm.ID, State: pm.State})
 }
 
 // PhoneStatus reads the phone machine on the kept app. It changes nothing.
@@ -189,14 +161,14 @@ func (f *Fly) PhoneStatus(ctx context.Context) (PhoneInfo, error) {
 		return info, err
 	}
 	if pm != nil {
-		info.ID, info.State, info.Image = pm.id, pm.state, pm.image
+		info.ID, info.State, info.Image = pm.ID, pm.State, pm.Image
 	}
-	info.Enabled = pm != nil && f.readFile(phoneRecord) == pm.id
+	info.Enabled = pm != nil && f.st().Phone == pm.ID
 	return info, nil
 }
 
 // PhoneRecorded is the id of the phone machine this computer set up, or "".
-func (f *Fly) PhoneRecorded() string { return f.readFile(phoneRecord) }
+func (f *Fly) PhoneRecorded() string { return f.st().Phone }
 
 // PhoneConnections counts established connections to the phone server's port by asking the running machine.
 // The machine is not woken for it: a stopped machine has none by definition.
@@ -241,7 +213,7 @@ func (f *Fly) PhoneDisable(ctx context.Context) (removed bool, err error) {
 		return false, err
 	}
 	if pm != nil {
-		if r := f.run(ctx, quick, "", "machine", "destroy", "--force", pm.id, "-a", k.App); r.err != nil {
+		if r := f.run(ctx, quick, "", "machine", "destroy", "--force", pm.ID, "-a", k.App); r.err != nil {
 			return false, f.fail("fly machine destroy", r)
 		}
 		removed = true
@@ -250,7 +222,7 @@ func (f *Fly) PhoneDisable(ctx context.Context) (removed bool, err error) {
 		// The machine is already gone, and the secret may never have been staged: say so and finish the record.
 		f.logf("could not remove the staged secret %s: %s", phoneSecret, lastLine(redact(r, "").text()))
 	}
-	if err := os.Remove(filepath.Join(f.dir(), phoneRecord)); err != nil && !os.IsNotExist(err) {
+	if err := f.update(func(s *state) { s.Phone = "" }); err != nil {
 		return removed, err
 	}
 	return removed, nil

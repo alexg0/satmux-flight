@@ -93,7 +93,7 @@ func TestUpAndOffRunTheCollectorOnceAnHour(t *testing.T) {
 		t.Errorf("off ran the collector again within the hour: %q", b)
 	}
 	// once the hour has passed, off runs it
-	os.Remove(filepath.Join(stateDir(os.Getenv("HOME")), "fly", "sweep-last"))
+	seedFly(t, os.Getenv("HOME"), map[string]any{"sweep": nil})
 	run("off", "0")
 	if b, _ := os.ReadFile(apps); strings.Contains(string(b), "cccccc") {
 		t.Errorf("off did not run the collector when it was due: %q", b)

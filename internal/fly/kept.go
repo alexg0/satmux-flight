@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/alexg0/satmux-flight/internal/backend"
@@ -44,10 +43,6 @@ const keptMemoryMB = 256
 // keptPort is the kept node's relay port. It is fixed, whatever the temp-node `port` setting says, so the
 // address a bundle advertises is always the one the machine listens on.
 const keptPort = 8443
-
-// keptProposal records an unconfirmed kept create. It is a file of its own so that an interrupted `node keep`
-// never holds the temporary nodes' create, delete or cleanup.
-const keptProposal = "kept-create-proposal"
 
 func (f *Fly) portFor(app string) int {
 	if KeptNameRE.MatchString(app) {
@@ -121,23 +116,24 @@ type lifecycle struct {
 	Target int64 `json:"target"`
 }
 
-const lifecycleFile = "kept-lifecycle"
-
 // errNoLifecycle marks a recorded kept node with no lifecycle record at all: its deadline and who may delete it
 // are unknown, which is not the same as having none.
 var errNoLifecycle = errors.New("there is no lifecycle record for it")
 
-// readLifecycle reads the stored record as it is. A missing file is os.ErrNotExist; a file that cannot be read
-// or parsed is any other error, which no caller may treat as "no record": the record may be the only thing
-// that schedules the deletion of a node that bills.
+// readLifecycle reads the stored record as it is. No record is os.ErrNotExist; one that cannot be parsed is any
+// other error, which no caller may treat as "no record": the record may be the only thing that schedules the
+// deletion of a node that bills.
 func (f *Fly) readLifecycle() (lifecycle, error) {
-	b, err := os.ReadFile(filepath.Join(f.dir(), lifecycleFile))
+	raw, err := f.load()
 	if err != nil {
 		return lifecycle{}, err
 	}
+	if len(raw.Lifecycle) == 0 {
+		return lifecycle{}, os.ErrNotExist
+	}
 	var l lifecycle
-	if err := json.Unmarshal(b, &l); err != nil {
-		return lifecycle{}, fmt.Errorf("the lifecycle record %s is damaged: %w", lifecycleFile, err)
+	if err := json.Unmarshal(raw.Lifecycle, &l); err != nil {
+		return lifecycle{}, fmt.Errorf("the lifecycle record in %s is damaged: %w", stateFile, err)
 	}
 	return l, nil
 }
@@ -152,53 +148,30 @@ func (f *Fly) lifecycleOf(app string) (lifecycle, bool, error) {
 	if err != nil {
 		return lifecycle{}, false, err
 	}
-	id := f.readFile("id-" + app)
+	id := f.idOf(app)
 	if l.App != app || l.ID != id || id == "" {
-		return lifecycle{}, false, fmt.Errorf("the lifecycle record %s names %q (id %q), not the %s (id %q) recorded here", lifecycleFile, l.App, l.ID, app, id)
+		return lifecycle{}, false, fmt.Errorf("the lifecycle record in %s names %q (id %q), not the %s (id %q) recorded here", stateFile, l.App, l.ID, app, id)
 	}
 	return l, true, nil
 }
 
-// saveLifecycle replaces the record in one rename.
 func (f *Fly) saveLifecycle(l lifecycle) error {
 	b, err := json.Marshal(l)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(f.dir(), 0o700); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(f.dir(), ".lifecycle-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(append(b, '\n')); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), filepath.Join(f.dir(), lifecycleFile))
+	return f.update(func(s *state) { s.Lifecycle = b })
 }
 
 // Kept returns the recorded kept node, or nil. The name is checked on every read, so a damaged or edited
 // record never names an app the kept rules do not allow.
 func (f *Fly) Kept() *KeptInfo {
-	app := f.readFile("kept-app")
+	s := f.st()
+	app := s.KeptApp
 	if !KeptNameRE.MatchString(app) {
 		return nil
 	}
-	k := &KeptInfo{App: app}
-	if fs := strings.Fields(f.readFile("kept-endpoint")); len(fs) == 2 {
-		k.Host = fs[0]
-	}
-	k.Port = keptPort
+	k := &KeptInfo{App: app, Host: s.KeptHost, Port: keptPort}
 	l, ok, lerr := f.lifecycleOf(app)
 	k.Damaged = lerr
 	if !ok && lerr == nil {
@@ -219,17 +192,17 @@ func (f *Fly) Kept() *KeptInfo {
 }
 
 // recordRepairHint says how to repair a lifecycle record this computer cannot use. `node drop --forget` finds
-// its target through the kept-app pointer, so it is offered only while that pointer exists; without it nothing
+// its target through the kept pointer, so it is offered only while that pointer exists; without it nothing
 // verified names the app, and nothing here clears the record on an unverified name.
 func (f *Fly) recordRepairHint() string {
 	if f.Kept() != nil {
 		return "repair the file, or run `satmux-flight node drop --forget` to forget this computer's record"
 	}
-	return "repair " + filepath.Join(f.dir(), lifecycleFile) + " so it names the kept node's app and Fly id, then run again; if that app is no longer wanted, delete it in the Fly dashboard first, because nothing here can verify and remove it"
+	return "repair the lifecycle record in " + filepath.Join(f.dir(), stateFile) + " so it names the kept node's app and Fly id, then run again; if that app is no longer wanted, delete it in the Fly dashboard first, because nothing here can verify and remove it"
 }
 
 // idConflictHint says what to do when a bundle is for another Fly app than the one recorded here under the same
-// name. Editing the lifecycle file cannot clear it, and nothing is deleted or rewritten on a name alone.
+// name. Editing the lifecycle record cannot clear it, and nothing is deleted or rewritten on a name alone.
 func (f *Fly) idConflictHint() string {
 	if f.Kept() != nil {
 		return "if the earlier app is gone, run `satmux-flight node drop --forget`, then import again"
@@ -237,7 +210,7 @@ func (f *Fly) idConflictHint() string {
 	return "import a bundle exported for the app recorded here, or recover this computer's original record; if that earlier app is gone, confirm it on Fly before clearing this computer's records, because a list that does not show it may only be hiding it"
 }
 
-// restorePointer writes the kept-app pointer back from a surviving lifecycle record, so every check that works
+// restorePointer writes the kept pointer back from a surviving lifecycle record, so every check that works
 // from the pointer (keep, the deleting process) applies to the node the record describes, visible on Fly or not.
 // It does nothing while a pointer exists or when there is no record, and refuses a record that names an app the
 // kept rules do not allow, so nothing is made or deleted over it.
@@ -253,9 +226,9 @@ func (f *Fly) restorePointer() (restored bool, err error) {
 		return false, err
 	}
 	if !KeptNameRE.MatchString(l.App) {
-		return false, fmt.Errorf("the lifecycle record %s names %q, which is not a kept node's name", lifecycleFile, l.App)
+		return false, fmt.Errorf("the lifecycle record in %s names %q, which is not a kept node's name", stateFile, l.App)
 	}
-	if err := f.writeFile("kept-app", l.App); err != nil {
+	if err := f.update(func(s *state) { s.KeptApp = l.App }); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -286,7 +259,7 @@ func (f *Fly) commitDeadline(app string) error {
 		return err
 	}
 	if !ok {
-		if f.readFile("id-"+app) == "" {
+		if f.idOf(app) == "" {
 			return nil
 		}
 		return errors.New("no lifecycle record for " + app)
@@ -298,46 +271,25 @@ func (f *Fly) commitDeadline(app string) error {
 	return f.saveLifecycle(l)
 }
 
-func (f *Fly) writeKeptEndpoint(host string, port int) error {
-	return f.writeFile("kept-endpoint", fmt.Sprintf("%s %d", host, port))
+func (f *Fly) writeKeptEndpoint(host string) error {
+	return f.update(func(s *state) { s.KeptHost = host })
 }
 
-// KeptClientKeyFile is the file holding the client part of a kept node's relay key on a computer that imported
-// the node. Its own relay key file is never touched by an import.
-func KeptClientKeyFile(stateDir string) string { return filepath.Join(stateDir, "fly", "kept-key") }
+// KeptClientKey is the client-only key this computer imported for the kept node, or "" when it has none. Its
+// own relay key file is never touched by an import.
+func (f *Fly) KeptClientKey() string { return f.st().KeptKey }
 
-// KeptClientKey is the client-only key this computer imported for the kept node, or "" when it has none.
-func (f *Fly) KeptClientKey() string { return f.readFile("kept-key") }
-
-// forgetKept removes every local record of the kept app. It touches nothing on Fly. It returns every record
-// that could not be removed, so a caller never reports a clean forget over a pointer that is still there; run
-// again, it removes what is left.
+// forgetKept removes every local record of the kept app, in one write. It touches nothing on Fly, and if the
+// write fails nothing is removed, so the same command finds the record and can run again.
 func (f *Fly) forgetKept(app string) error {
-	var errs []error
-	rm := func(n string) {
-		if err := os.Remove(filepath.Join(f.dir(), n)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			errs = append(errs, err)
+	return f.update(func(s *state) {
+		s.Lifecycle, s.KeptKey, s.KeptHost, s.Phone = nil, "", "", ""
+		if s.Destroy != nil && s.Destroy.App == app {
+			s.Destroy = nil
 		}
-	}
-	// The pointer and the Fly id go last: while either remains, the same command finds the record and can run
-	// again, and no record about a removed node is left behind a missing pointer.
-	for _, n := range []string{lifecycleFile, "kept-key", "kept-endpoint", phoneRecord, "key-" + app, f.allocFile(app)} {
-		rm(n)
-	}
-	if _, pend, ok := f.pending(); ok && pend == app {
-		rm("destroy-at")
-	}
-	if err := f.disownErr(app); err != nil {
-		errs = append(errs, err)
-	}
-	if len(errs) > 0 {
-		return errors.Join(errs...)
-	}
-	rm("id-" + app)
-	if len(errs) == 0 {
-		rm("kept-app")
-	}
-	return errors.Join(errs...)
+		s.forgetApp(app)
+		s.KeptApp = ""
+	})
 }
 
 // upKept reuses the recorded kept node for Up. ok is false when Up should go on to make a temporary node:
@@ -379,7 +331,7 @@ func (f *Fly) upKept(ctx context.Context, rows [][2]string, key string) (ep back
 	if kc := f.KeptClientKey(); kc != "" {
 		key = kc // the client part imported for this node; this computer's own key is for throwaway nodes
 	}
-	if have := f.readFile("key-" + k.App); have != f.keyID(k.App, key) {
+	if have := f.keyOf(k.App); have != f.keyID(k.App, key) {
 		f.logf("the kept node %s uses a different relay key than this Mac's; making a temporary node (`satmux-flight node import` shares the kept node's key)", k.App)
 		return ep, false, nil
 	}
@@ -412,7 +364,7 @@ func (f *Fly) upKept(ctx context.Context, rows [][2]string, key string) (ep back
 	if ip != k.Host {
 		// Exports read this local copy, so a start that could not record the address Fly shows now would let
 		// export publish the old one: refuse instead of succeeding quietly.
-		if err := f.writeKeptEndpoint(ip, keptPort); err != nil {
+		if err := f.writeKeptEndpoint(ip); err != nil {
 			e := backend.Errf(backend.ExitBackend, "check that the state folder is writable, then run `satmux-flight up` again",
 				"the kept node %s now answers at %s but this computer could not record it: %v", k.App, ip, err)
 			e.Untouched = true
@@ -453,7 +405,7 @@ func (f *Fly) armExpiry(app string) error {
 		return err // an unreadable record is never replaced
 	}
 	d := f.now().Add(f.keptPeriod()).Unix()
-	return f.saveLifecycle(lifecycle{App: app, ID: f.readFile("id-" + app), Maker: true, Cleanup: d, Target: d})
+	return f.saveLifecycle(lifecycle{App: app, ID: f.idOf(app), Maker: true, Cleanup: d, Target: d})
 }
 
 // keptPeriod is how long a deadline set now lasts.
@@ -483,16 +435,16 @@ func (f *Fly) Keep(ctx context.Context, key string) (k KeptInfo, created bool, e
 	if err != nil {
 		return k, false, err // cannot see Fly: never guess "none" and create a duplicate
 	}
-	if p, _ := f.stamped(keptProposal); p != "" && f.sameApp(rows, p) {
+	if p := f.st().KeptProposal.name(); p != "" && f.sameApp(rows, p) {
 		// The create finished: Fly lists the app with the id this tool recorded when it made it. Only the
 		// later records (ownership, pointer, hold cleanup) may be missing, so they are completed, never remade.
-		if err := f.addOwned(p); err != nil {
-			return k, false, err
-		}
-		if f.Kept() == nil {
-			if err := f.writeFile("kept-app", p); err != nil {
-				return k, false, err
+		if err := f.update(func(s *state) {
+			s.own(p)
+			if !KeptNameRE.MatchString(s.KeptApp) {
+				s.KeptApp = p
 			}
+		}); err != nil {
+			return k, false, err
 		}
 		l, ok, lerr := f.lifecycleOf(p)
 		if lerr != nil {
@@ -503,9 +455,9 @@ func (f *Fly) Keep(ctx context.Context, key string) (k KeptInfo, created bool, e
 				return k, false, err
 			}
 		}
-		_ = os.Remove(filepath.Join(f.dir(), keptProposal))
+		_ = f.update(func(s *state) { s.KeptProposal = nil })
 	}
-	if open, appeared := f.reconcileFile(rows, keptProposal); open != "" {
+	if open, appeared := reconcileStamp(rows, f.st().KeptProposal); open != "" {
 		return k, false, keptUnverified(open, appeared)
 	}
 	// A lifecycle record that survived the loss of the pointer still describes a node that may bill and that
@@ -551,14 +503,14 @@ func (f *Fly) Keep(ctx context.Context, key string) (k KeptInfo, created bool, e
 		if err != nil {
 			return k, false, err
 		}
-		if app, err = f.createApp(ctx, existing, "satmux-kept", region, "kept-app"); err != nil {
+		if app, err = f.createApp(ctx, existing, "satmux-kept", region, true); err != nil {
 			return k, false, err
 		}
 		created = true
 		if err := f.armExpiry(app); err != nil {
 			return k, created, err
 		}
-		_ = os.Remove(filepath.Join(f.dir(), keptProposal))
+		_ = f.update(func(s *state) { s.KeptProposal = nil })
 	} else {
 		f.logf("using the kept node %s", app)
 	}
@@ -573,7 +525,7 @@ func (f *Fly) Keep(ctx context.Context, key string) (k KeptInfo, created bool, e
 		e.Untouched = true
 		return k, created, e
 	}
-	if have := f.readFile("key-" + app); have != "" && have != f.keyID(app, key) {
+	if have := f.keyOf(app); have != "" && have != f.keyID(app, key) {
 		e := backend.Errf(backend.ExitBackend, "use the key file this node was made with (`satmux-flight node import`), or delete the node with `satmux-flight node drop`",
 			"the kept node %s was set up with a different relay key; it was left unchanged", app)
 		e.Untouched = true
@@ -606,7 +558,7 @@ func (f *Fly) Keep(ctx context.Context, key string) (k KeptInfo, created bool, e
 		return k, created, err
 	}
 	f.publishDeadline(ctx, app)
-	if err := f.writeKeptEndpoint(ip, keptPort); err != nil {
+	if err := f.writeKeptEndpoint(ip); err != nil {
 		return k, created, err
 	}
 	info := f.Kept()
@@ -757,7 +709,7 @@ func (f *Fly) ForgetKept(app, id string) error {
 	}
 	defer unlock()
 	k := f.Kept()
-	if k == nil || k.App != app || f.readFile("id-"+app) != id {
+	if k == nil || k.App != app || f.idOf(app) != id {
 		return backend.Errf(backend.ExitUsage, "run `satmux-flight node drop --forget` again",
 			"the kept node changed since you were asked about %s; nothing was forgotten", app)
 	}
@@ -835,7 +787,7 @@ func (f *Fly) DropKept(ctx context.Context, app, id string) (string, error) {
 	if k == nil {
 		return "", backend.Errf(backend.ExitUsage, "", "no kept node is recorded on this computer")
 	}
-	if k.App != app || f.readFile("id-"+app) != id || id == "" {
+	if k.App != app || f.idOf(app) != id || id == "" {
 		return "", backend.Errf(backend.ExitUsage, "run `satmux-flight node drop` again",
 			"the kept node changed since you were asked about %s; nothing was deleted", app)
 	}
@@ -872,7 +824,7 @@ func (f *Fly) DropKept(ctx context.Context, app, id string) (string, error) {
 // person and DropKept then requires.
 func (f *Fly) KeptID() (app, id string) {
 	if k := f.Kept(); k != nil {
-		return k.App, f.readFile("id-" + k.App)
+		return k.App, f.idOf(k.App)
 	}
 	return "", ""
 }
@@ -916,7 +868,7 @@ func (f *Fly) ImportKept(ctx context.Context, b Bundle, ownKey string) (addr str
 	}
 	// What this computer already holds for the app is judged from its own files, never from the pointer alone:
 	// a lost pointer must not let an import replace the maker's surviving record.
-	if have := f.readFile("id-" + b.App); have != "" && have != b.ID {
+	if have := f.idOf(b.App); have != "" && have != b.ID {
 		return "", backend.Errf(backend.ExitUsage, f.idConflictHint(),
 			"this computer's record of %s is for a different app than the bundle's; nothing was changed", b.App)
 	}
@@ -967,45 +919,27 @@ func (f *Fly) ImportKept(ctx context.Context, b Bundle, ownKey string) (addr str
 	if o, derr := keys.Decode(ownKey); derr == nil && o.Identity() == client.Identity() {
 		own = true
 	}
-	undoRecords, err := f.snapshot("id-"+b.App, "owned-apps", "key-"+b.App, "kept-endpoint", "kept-app", lifecycleFile, "kept-key")
+	// One write, so a failure leaves this computer's earlier records exactly as they were.
+	lc, err := json.Marshal(lifecycle{App: b.App, ID: id, Serving: b.Expires, Cleanup: b.Expires})
 	if err != nil {
 		return "", err
 	}
-	defer func() {
-		if err == nil {
-			return
+	if err := f.update(func(s *state) {
+		put(&s.IDs, b.App, id)
+		s.own(b.App)
+		put(&s.Keys, b.App, client.Identity())
+		s.KeptKey = ""
+		if !own {
+			s.KeptKey = client.Encode()
 		}
-		for _, rerr := range undoRecords() {
-			err = fmt.Errorf("%w; and an earlier record could not be put back: %v", err, rerr)
+		// The computer that made the node owns its expiry; a bundle, which may be older than an extension,
+		// never moves it. An importer follows the bundle.
+		if !makerHere {
+			s.Lifecycle = lc
 		}
-	}()
-	if err := f.recordID(b.App, id); err != nil {
-		return "", err
-	}
-	if err := f.addOwned(b.App); err != nil {
-		return "", err
-	}
-	if err := f.writeFile("key-"+b.App, client.Identity()); err != nil {
-		return "", err
-	}
-	if own {
-		if err := os.Remove(filepath.Join(f.dir(), "kept-key")); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return "", err
-		}
-	} else if err := f.writeFile("kept-key", client.Encode()); err != nil {
-		return "", err
-	}
-	// The computer that made the node owns its expiry; a bundle, which may be older than an extension, never
-	// moves it. An importer follows the bundle.
-	if !makerHere {
-		if err := f.saveLifecycle(lifecycle{App: b.App, ID: id, Serving: b.Expires, Cleanup: b.Expires}); err != nil {
-			return "", err
-		}
-	}
-	if err := f.writeKeptEndpoint(ip, keptPort); err != nil {
-		return "", err
-	}
-	if err := f.writeFile("kept-app", b.App); err != nil {
+		s.KeptHost = ip
+		s.KeptApp = b.App
+	}); err != nil {
 		return "", err
 	}
 	return ip, nil
@@ -1150,45 +1084,7 @@ func ReadBundle(path string) (Bundle, error) {
 
 // KeyMatches reports whether key is the relay key the kept node was set up with.
 func (f *Fly) KeyMatches(app, key string) bool {
-	return f.readFile("key-"+app) == f.keyID(app, key)
-}
-
-// snapshot remembers the named state files and returns a function that puts back each one that has changed
-// since, or removes it if it did not exist, returning every failure. A file that cannot be read is an error:
-// it is never taken for an absent one, since restoring it as absent would delete a record.
-func (f *Fly) snapshot(names ...string) (func() []error, error) {
-	type saved struct {
-		name string
-		data []byte
-		had  bool
-	}
-	var all []saved
-	for _, n := range names {
-		d, err := os.ReadFile(filepath.Join(f.dir(), n))
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("cannot read the record %s, so nothing was changed: %w", n, err)
-		}
-		all = append(all, saved{n, d, err == nil})
-	}
-	return func() []error {
-		var errs []error
-		for _, sv := range all {
-			p := filepath.Join(f.dir(), sv.name)
-			cur, err := os.ReadFile(p)
-			switch {
-			case err == nil && sv.had && string(cur) == string(sv.data):
-			case sv.had:
-				if err := os.WriteFile(p, sv.data, 0o600); err != nil {
-					errs = append(errs, fmt.Errorf("%s: %w", sv.name, err))
-				}
-			case err == nil:
-				if err := os.Remove(p); err != nil {
-					errs = append(errs, fmt.Errorf("%s: %w", sv.name, err))
-				}
-			}
-		}
-		return errs
-	}, nil
+	return f.keyOf(app) == f.keyID(app, key)
 }
 
 // KeptSnapshot reads the recorded kept node's name, address and Fly id together under the node lock, so no
@@ -1209,7 +1105,7 @@ func (f *Fly) KeptSnapshot() (KeptInfo, string, error) {
 	if k.Unconfirmed {
 		return *k, "", fmt.Errorf("%s has no confirmed expiry, so nothing is exported: %w", k.App, errUnconfirmed)
 	}
-	id := f.readFile("id-" + k.App)
+	id := f.idOf(k.App)
 	if id == "" || k.Host == "" {
 		return *k, id, fmt.Errorf("the record of %s is incomplete (no address or Fly id); run `satmux-flight node keep` to repair it", k.App)
 	}

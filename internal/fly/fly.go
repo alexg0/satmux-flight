@@ -207,66 +207,6 @@ func (f *Fly) Check(ctx context.Context) error {
 	return backend.Errf(backend.ExitBackend, "", "fly auth whoami failed: %s", backend.LastLines(r.text(), 4))
 }
 
-// ---- state files
-
-func (f *Fly) readFile(name string) string {
-	b, _ := os.ReadFile(filepath.Join(f.dir(), name))
-	return strings.TrimSpace(string(b))
-}
-
-func (f *Fly) writeFile(name, data string) error {
-	if err := os.MkdirAll(f.dir(), 0o700); err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(f.dir(), name), []byte(data+"\n"), 0o600)
-}
-
-func (f *Fly) owned(app string) bool {
-	for _, l := range strings.Split(f.readFile("owned-apps"), "\n") {
-		if strings.TrimSpace(l) == app {
-			return true
-		}
-	}
-	return false
-}
-
-// disown removes app from the journal once it is deleted, so a name never stays "ours" after the resource it
-// named is gone.
-func (f *Fly) disown(app string) { _ = f.disownErr(app) }
-
-func (f *Fly) disownErr(app string) error {
-	if !f.owned(app) {
-		return nil
-	}
-	var keep []string
-	for _, l := range strings.Split(f.readFile("owned-apps"), "\n") {
-		if l = strings.TrimSpace(l); l != "" && l != app {
-			keep = append(keep, l)
-		}
-	}
-	data := strings.Join(keep, "\n")
-	if data != "" {
-		data += "\n"
-	}
-	return os.WriteFile(filepath.Join(f.dir(), "owned-apps"), []byte(data), 0o600)
-}
-
-func (f *Fly) addOwned(app string) error {
-	if f.owned(app) {
-		return nil
-	}
-	fh, err := os.OpenFile(filepath.Join(f.dir(), "owned-apps"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	defer fh.Close()
-	_, err = fmt.Fprintln(fh, app)
-	return err
-}
-
-// Current is the app recorded as this machine's node, or "".
-func (f *Fly) Current() string { return f.readFile("current-app") }
-
 func keyHash(key string) string {
 	h := sha256.Sum256([]byte(key))
 	return hex.EncodeToString(h[:8])
@@ -292,34 +232,17 @@ func (f *Fly) lock() (func(), error) {
 // show it yet is not proof it never happened.
 const settleWindow = 10 * time.Minute
 
-// stamped reads a "<name> <unix time>" file.
-func (f *Fly) stamped(file string) (name string, at time.Time) {
-	fs := strings.Fields(f.readFile(file))
-	if len(fs) != 2 {
-		return "", time.Time{}
-	}
-	n, err := strconv.ParseInt(fs[1], 10, 64)
-	if err != nil {
-		return "", time.Time{}
-	}
-	return fs[0], time.Unix(n, 0)
-}
-
-func (f *Fly) stamp(file, name string) error {
-	return f.writeFile(file, fmt.Sprintf("%s %d", name, f.now().Unix()))
-}
-
 // reconcile settles an interrupted create against Fly's app list. A proposed name that shows up proves an app
 // of that name exists, not that this tool made it, so it is never adopted: the proposal stays open and is
 // reported as unverified until the person deletes that app (`nodes --delete`), and no second app is made
 // meanwhile. One that does not show yet also stays open; only the person's confirmation (ForgetUnconfirmed)
 // ends it, so an automatic retry can never repeat a create that may have happened.
 func (f *Fly) reconcile(rows [][2]string) (open string, appeared bool) {
-	return f.reconcileFile(rows, "create-proposal")
+	return reconcileStamp(rows, f.st().CreateProposal)
 }
 
-func (f *Fly) reconcileFile(rows [][2]string, file string) (open string, appeared bool) {
-	p, _ := f.stamped(file)
+func reconcileStamp(rows [][2]string, s *stamp) (open string, appeared bool) {
+	p := s.name()
 	if p == "" {
 		return "", false
 	}
@@ -338,17 +261,22 @@ func (f *Fly) ExpiredProposal(ctx context.Context) (string, error) {
 	return name, err
 }
 
-func (f *Fly) expired(ctx context.Context) (file, name string, err error) {
+func (f *Fly) expired(ctx context.Context) (kept bool, name string, err error) {
 	var rows [][2]string
 	read := false
-	for _, file := range []string{"create-proposal", keptProposal} {
-		p, at := f.stamped(file)
-		if p == "" || f.now().Sub(at) < settleWindow {
+	s := f.st()
+	for _, kept := range []bool{false, true} {
+		st := s.CreateProposal
+		if kept {
+			st = s.KeptProposal
+		}
+		p := st.name()
+		if p == "" || f.now().Sub(time.Unix(st.At, 0)) < settleWindow {
 			continue
 		}
 		if !read {
 			if rows, err = f.appRows(ctx); err != nil {
-				return "", "", err
+				return false, "", err
 			}
 			read = true
 		}
@@ -357,10 +285,10 @@ func (f *Fly) expired(ctx context.Context) (file, name string, err error) {
 			listed = listed || r[0] == p
 		}
 		if !listed { // a listed one is a leftover: deleting it settles the proposal
-			return file, p, nil
+			return kept, p, nil
 		}
 	}
-	return "", "", nil
+	return false, "", nil
 }
 
 // ForgetUnconfirmed drops the proposal ExpiredProposal named, once the person has confirmed it. No automatic
@@ -371,14 +299,20 @@ func (f *Fly) ForgetUnconfirmed(ctx context.Context, name string) error {
 		return err
 	}
 	defer unlock()
-	file, cur, err := f.expired(ctx)
+	kept, cur, err := f.expired(ctx)
 	if err != nil || cur == "" || cur != name {
 		if err == nil {
 			err = fmt.Errorf("the unconfirmed create of %s is no longer expired and unseen", name)
 		}
 		return err
 	}
-	if err := os.Remove(filepath.Join(f.dir(), file)); err != nil {
+	if err := f.update(func(s *state) {
+		if kept {
+			s.KeptProposal = nil
+		} else {
+			s.CreateProposal = nil
+		}
+	}); err != nil {
 		return fmt.Errorf("could not forget the unconfirmed create of %s: %w", name, err)
 	}
 	return nil
@@ -397,7 +331,7 @@ func unverified(open string, appeared bool) error {
 // sameApp is true when app is in the list and still has the id recorded when this tool made it. Without a
 // recorded id nothing proves it is ours, so it is never the same app.
 func (f *Fly) sameApp(rows [][2]string, app string) bool {
-	rec := f.readFile("id-" + app)
+	rec := f.idOf(app)
 	if rec == "" {
 		return false
 	}
@@ -409,40 +343,15 @@ func (f *Fly) sameApp(rows [][2]string, app string) bool {
 	return false
 }
 
-// allocFile holds a pending IPv4 request for one app. It records that app's id, so it is read only for that
-// app and never touched by another app's reads, requests or deletion.
-func (f *Fly) allocFile(app string) string { return "alloc-pending-" + app }
-
 // idUnreadable is true when app is listed but either its id on Fly or the id this tool recorded is empty:
 // the app is visible yet cannot be compared, which is neither a deletion nor a replacement.
 func (f *Fly) idUnreadable(rows [][2]string, app string) bool {
 	for _, r := range rows {
 		if r[0] == app {
-			return r[1] == "" || f.readFile("id-"+app) == ""
+			return r[1] == "" || f.idOf(app) == ""
 		}
 	}
 	return false
-}
-
-// recordID keeps Fly's id for an app of ours; later deletes act only on the app that still has this id.
-func (f *Fly) recordID(app, id string) error {
-	if id == "" {
-		return fmt.Errorf("Fly gave no id for %s, so it cannot be told apart from another app of that name", app)
-	}
-	return f.writeFile("id-"+app, id)
-}
-
-// pending returns the scheduled delete: when and which app.
-func (f *Fly) pending() (time.Time, string, bool) {
-	fs := strings.Fields(f.readFile("destroy-at"))
-	if len(fs) != 2 {
-		return time.Time{}, "", false
-	}
-	n, err := strconv.ParseInt(fs[0], 10, 64)
-	if err != nil {
-		return time.Time{}, "", false
-	}
-	return time.Unix(n, 0), fs[1], true
 }
 
 // ---- queries (JSON keys vary in case between flyctl versions)
@@ -530,24 +439,6 @@ func (f *Fly) ipv4(ctx context.Context, app string) (string, error) {
 		}
 	}
 	return found, nil
-}
-
-func (f *Fly) machineStates(ctx context.Context, app string) ([]string, error) {
-	l, err := f.jsonList(ctx, "fly machine list", "machine", "list", "-a", app, "--json")
-	if err != nil {
-		return nil, err
-	}
-	var st []string
-	for _, m := range l {
-		if str(m, "name") == PhoneMachineName {
-			continue // the phone server is not the relay: it must not make a relay-less app look healthy
-		}
-		if str(m, "state") == "" {
-			return nil, backend.Errf(backend.ExitBackend, "", "fly machine list: a machine has no state, so the list cannot be trusted")
-		}
-		st = append(st, str(m, "state"))
-	}
-	return st, nil
 }
 
 func healthy(states []string) bool {
@@ -735,8 +626,7 @@ func (f *Fly) up(ctx context.Context, key string, created *bool) (backend.Endpoi
 	}
 	if app != "" && !f.sameApp(rows, app) {
 		f.logf("%s no longer exists on Fly, or is a different app now", app)
-		_ = os.Remove(filepath.Join(f.dir(), "current-app"))
-		f.disown(app)
+		_ = f.update(func(s *state) { s.Current = ""; s.disown(app) })
 		app = ""
 	}
 	if app == "" { // adopt a node of ours that the state lost track of, rather than make a second
@@ -749,7 +639,7 @@ func (f *Fly) up(ctx context.Context, key string, created *bool) (backend.Endpoi
 			}
 			if NameRE.MatchString(n) && f.owned(n) && f.sameApp(rows, n) {
 				app = n
-				_ = f.writeFile("current-app", app)
+				_ = f.update(func(s *state) { s.Current = app })
 				break
 			}
 		}
@@ -764,7 +654,7 @@ func (f *Fly) up(ctx context.Context, key string, created *bool) (backend.Endpoi
 		} else {
 			f.logf("pending delete cancelled")
 		}
-		_ = os.Remove(filepath.Join(f.dir(), "destroy-at"))
+		_ = f.update(func(s *state) { s.Destroy = nil })
 	}
 
 	region := ""
@@ -773,7 +663,7 @@ func (f *Fly) up(ctx context.Context, key string, created *bool) (backend.Endpoi
 			return backend.Endpoint{}, err
 		}
 		var cerr error
-		if app, cerr = f.createApp(ctx, existing, "satmux-temp", region, "current-app"); cerr != nil {
+		if app, cerr = f.createApp(ctx, existing, "satmux-temp", region, false); cerr != nil {
 			return backend.Endpoint{}, cerr
 		}
 		*created = true
@@ -823,7 +713,7 @@ func (f *Fly) destroyApp(ctx context.Context, app, shownID string, explicit bool
 		if r[0] != app {
 			continue
 		}
-		want := f.readFile("id-" + app)
+		want := f.idOf(app)
 		if !explicit && want == "" {
 			return backend.Errf(backend.ExitBackend, "run `satmux-flight nodes` to see it", "refusing to delete %s: no id was recorded when it was created, so it cannot be told apart from another app of that name", app)
 		}
@@ -840,13 +730,7 @@ func (f *Fly) destroyApp(ctx context.Context, app, shownID string, explicit bool
 			return f.fail("fly apps destroy", r)
 		}
 	}
-	if f.Current() == app {
-		_ = os.Remove(filepath.Join(f.dir(), "current-app"))
-	}
-	_ = os.Remove(filepath.Join(f.dir(), "key-"+app))
-	_ = os.Remove(filepath.Join(f.dir(), "id-"+app))
-	_ = os.Remove(filepath.Join(f.dir(), f.allocFile(app)))
-	f.disown(app)
+	_ = f.update(func(s *state) { s.forgetApp(app) })
 	f.logf("deleted %s", app)
 	return nil
 }
@@ -864,7 +748,7 @@ func (f *Fly) StatusFrom(ctx context.Context, rowsOf func(context.Context) ([][2
 		sb.WriteString("node: none")
 		// With no current-app pointer, a listed app from the ownership journal whose id cannot be compared
 		// still blocks a new one (see Up): say so rather than "none".
-		if f.readFile("owned-apps") != "" {
+		if len(f.st().Owned) > 0 {
 			rows, err := rowsOf(ctx)
 			if err != nil {
 				return "", err
@@ -919,7 +803,7 @@ func (f *Fly) Down(ctx context.Context, delay time.Duration) (string, error) {
 		return "", err
 	}
 	defer unlock()
-	if f.readFile("create-proposal") != "" {
+	if f.st().CreateProposal != nil {
 		rows, err := f.appRows(ctx)
 		if err != nil {
 			return "", err
@@ -941,11 +825,11 @@ func (f *Fly) Down(ctx context.Context, delay time.Duration) (string, error) {
 		if err := f.destroyApp(ctx, app, "", false); err != nil {
 			return "", err
 		}
-		_ = os.Remove(filepath.Join(f.dir(), "destroy-at"))
+		_ = f.update(func(s *state) { s.Destroy = nil })
 		return "deleted " + app, nil
 	}
 	at := f.now().Add(delay)
-	if err := f.writeFile("destroy-at", fmt.Sprintf("%d %s", at.Unix(), app)); err != nil {
+	if err := f.update(func(s *state) { s.Destroy = &destroy{At: at.Unix(), App: app} }); err != nil {
 		return "", err
 	}
 	if f.Spawn != nil {
@@ -963,7 +847,7 @@ func (f *Fly) Destroy(ctx context.Context) error {
 	}
 	defer unlock()
 	if app := f.Current(); app != "" {
-		_ = os.Remove(filepath.Join(f.dir(), "destroy-at"))
+		_ = f.update(func(s *state) { s.Destroy = nil })
 		return f.destroyApp(ctx, app, "", false)
 	}
 	return nil
@@ -1045,7 +929,7 @@ func (f *Fly) reapTemp(ctx context.Context) (pending bool, err error) {
 	if KeptNameRE.MatchString(app) {
 		// A kept node is never on a delete schedule; a record that says so is stale and is dropped, not run.
 		f.logf("%s is a kept node; the scheduled delete was discarded", app)
-		_ = os.Remove(filepath.Join(f.dir(), "destroy-at"))
+		_ = f.update(func(s *state) { s.Destroy = nil })
 		return false, nil
 	}
 	if at.After(f.now()) {
@@ -1057,10 +941,10 @@ func (f *Fly) reapTemp(ctx context.Context) (pending bool, err error) {
 		return false, nil
 	}
 	if err := f.destroyApp(ctx, app, "", false); err != nil {
-		_ = f.writeFile("destroy-at", fmt.Sprintf("%d %s", f.now().Add(time.Minute).Unix(), app))
+		_ = f.update(func(s *state) { s.Destroy = &destroy{At: f.now().Add(time.Minute).Unix(), App: app} })
 		return true, err
 	}
-	_ = os.Remove(filepath.Join(f.dir(), "destroy-at"))
+	_ = f.update(func(s *state) { s.Destroy = nil })
 	return false, nil
 }
 
@@ -1136,8 +1020,8 @@ func (f *Fly) DeleteLeftovers(ctx context.Context, confirmed []Node) ([]string, 
 		if err := f.destroyApp(ctx, n.App, n.ID, true); err != nil {
 			return gone, err
 		}
-		if p, _ := f.stamped("create-proposal"); p == n.App {
-			_ = os.Remove(filepath.Join(f.dir(), "create-proposal")) // the app it proposed is gone
+		if f.st().CreateProposal.name() == n.App {
+			_ = f.update(func(s *state) { s.CreateProposal = nil }) // the app it proposed is gone
 		}
 		gone = append(gone, n.App)
 	}
@@ -1147,7 +1031,7 @@ func (f *Fly) DeleteLeftovers(ctx context.Context, confirmed []Node) ([]string, 
 // createApp proposes a name "<prefix>-<region>-<6 hex>", creates it and, once Fly's list shows it with an id,
 // records it as ours and points the pointer file at it. See reconcile for why a name is only a proposal until
 // then.
-func (f *Fly) createApp(ctx context.Context, existing []string, prefix, region, pointer string) (string, error) {
+func (f *Fly) createApp(ctx context.Context, existing []string, prefix, region string, kept bool) (string, error) {
 	app := ""
 	for app == "" || slices.Contains(existing, app) { // never propose the name of an app that already exists
 		var b [3]byte
@@ -1160,11 +1044,14 @@ func (f *Fly) createApp(ctx context.Context, existing []string, prefix, region, 
 	// The name is only a proposal until the create is confirmed: if flyctl dies after Fly made the app, the
 	// next up or off finds the proposal open and refuses to create another (see reconcile). A proposal
 	// never makes any app ours.
-	proposal := "create-proposal"
-	if prefix == "satmux-kept" {
-		proposal = keptProposal // an interrupted kept create must never hold the temp lifecycle
-	}
-	if err := f.stamp(proposal, app); err != nil {
+	if err := f.update(func(s *state) {
+		st := f.stampNow(app)
+		if kept {
+			s.KeptProposal = &st // an interrupted kept create must never hold the temp lifecycle
+		} else {
+			s.CreateProposal = &st
+		}
+	}); err != nil {
 		return "", err
 	}
 	if r := f.run(ctx, quick, "", "apps", "create", app, "--org", f.Org); r.err != nil {
@@ -1186,19 +1073,19 @@ func (f *Fly) createApp(ctx context.Context, existing []string, prefix, region, 
 		return "", backend.Errf(backend.ExitBackend, "wait a few minutes and run `satmux-flight up` again",
 			"%s was created but Fly's list does not show it yet; it is kept pending", app)
 	}
-	if err := f.recordID(app, id); err != nil {
+	// A kept proposal stays open until Keep has armed the maker's deletion for this id: a stop between the
+	// two would otherwise leave a matching app that no retry could ever grant that authority.
+	if err := f.update(func(s *state) {
+		put(&s.IDs, app, id)
+		s.own(app)
+		if kept {
+			s.KeptApp = app
+		} else {
+			s.Current = app
+			s.CreateProposal = nil
+		}
+	}); err != nil {
 		return "", err
-	}
-	if err := f.addOwned(app); err != nil {
-		return "", err
-	}
-	if err := f.writeFile(pointer, app); err != nil {
-		return "", err
-	}
-	if prefix != "satmux-kept" {
-		// A kept proposal stays open until Keep has armed the maker's deletion for this id: a stop between the
-		// two would otherwise leave a matching app that no retry could ever grant that authority.
-		_ = os.Remove(filepath.Join(f.dir(), proposal))
 	}
 	return app, nil
 }
@@ -1207,7 +1094,7 @@ func (f *Fly) createApp(ctx context.Context, existing []string, prefix, region, 
 // that was missing, and returns the IPv4. Temporary and kept nodes share it.
 func (f *Fly) provision(ctx context.Context, app, region, key string) (string, error) {
 	needDeploy := false
-	if have := f.readFile("key-" + app); have != "" && have != f.keyID(app, key) {
+	if have := f.keyOf(app); have != "" && have != f.keyID(app, key) {
 		// Staging the new key and redeploying would replace the key of a node an earlier session may still use.
 		e := backend.Errf(backend.ExitBackend,
 			"restore the earlier key file; or end that app yourself with `fly apps destroy "+app+"`, then run `satmux-flight off --release` and `up` again",
@@ -1219,7 +1106,7 @@ func (f *Fly) provision(ctx context.Context, app, region, key string) (string, e
 	if err != nil {
 		return "", err
 	}
-	if f.readFile("key-"+app) != f.keyID(app, key) || expiry != "" && unsettled {
+	if f.keyOf(app) != f.keyID(app, key) || expiry != "" && unsettled {
 		// SATMUX_FLIGHT_KEY on stdin only; the value never reaches an argument list or a log.
 		if r := f.run(ctx, quick, "SATMUX_FLIGHT_KEY="+key+"\n"+expiry+"\n", "secrets", "import", "--stage", "-a", app); r.err != nil {
 			return "", f.fail("fly secrets import", redact(r, key))
@@ -1231,15 +1118,15 @@ func (f *Fly) provision(ctx context.Context, app, region, key string) (string, e
 		return "", err
 	}
 	if ip != "" {
-		_ = os.Remove(filepath.Join(f.dir(), f.allocFile(app)))
+		_ = f.update(func(s *state) { delete(s.Allocs, app) })
 	} else {
 		// An allocation that failed ambiguously may still have been billed: until the list shows it, or the
 		// node is ended, no second address is requested.
-		if p, _ := f.stamped(f.allocFile(app)); p != "" && p == f.readFile("id-"+app) {
+		if p := f.st().Allocs[app].Name; p != "" && p == f.idOf(app) {
 			return "", backend.Errf(backend.ExitBackend, "wait a few minutes and run `satmux-flight up` again; if the address never appears, check it with `fly ips list -a "+app+"`, and end the app yourself with `fly apps destroy "+app+"` and run `satmux-flight off --release`",
 				"an earlier address request for %s is not confirmed yet; no second address is requested until it is", app)
 		}
-		if err := f.stamp(f.allocFile(app), f.readFile("id-"+app)); err != nil {
+		if err := f.update(func(s *state) { put(&s.Allocs, app, f.stampNow(s.IDs[app])) }); err != nil {
 			return "", err
 		}
 		if r := f.run(ctx, quick, "", "ips", "allocate-v4", "--yes", "-a", app); r.err != nil {
@@ -1258,7 +1145,7 @@ func (f *Fly) provision(ctx context.Context, app, region, key string) (string, e
 		if err := f.deploy(ctx, app, region); err != nil {
 			return "", err
 		}
-		if err := f.writeFile("key-"+app, f.keyID(app, key)); err != nil {
+		if err := f.update(func(s *state) { put(&s.Keys, app, f.keyID(app, key)) }); err != nil {
 			return "", err
 		}
 	}

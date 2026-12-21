@@ -280,7 +280,7 @@ func TestDelayedDeleteCancelAndOverdue(t *testing.T) {
 		t.Errorf("retry should delete: pending=%v err=%v apps=%v", pend, err, r.apps())
 	}
 	if r.f.Current() != "" {
-		t.Error("current-app still recorded after delete")
+		t.Error("current app still recorded after delete")
 	}
 }
 
@@ -409,16 +409,18 @@ func TestAutomaticDeleteNeedsARecordedIDAndAddressRequestStaysPending(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	os.Remove(filepath.Join(r.f.dir(), "id-"+ep.ID))
+	r.f.update(func(s *state) { delete(s.IDs, ep.ID) })
 	if _, err := r.f.Down(ctx, 0); err == nil || r.count("apps destroy") != 0 {
 		t.Fatalf("deleted an app with no recorded id: err=%v\n%s", err, strings.Join(r.calls(), "\n"))
 	}
 	r2 := newRig(t)
 	t.Setenv("FAKE_NO_IP", "1")
-	r2.f.stamp(r2.f.allocFile("satmux-temp-cdg-aaaaaa"), "id-satmux-temp-cdg-aaaaaa")
-	r2.f.writeFile("current-app", "satmux-temp-cdg-aaaaaa")
-	r2.f.addOwned("satmux-temp-cdg-aaaaaa")
-	r2.f.recordID("satmux-temp-cdg-aaaaaa", "id-satmux-temp-cdg-aaaaaa")
+	r2.f.update(func(s *state) {
+		put(&s.Allocs, "satmux-temp-cdg-aaaaaa", r2.f.stampNow("id-satmux-temp-cdg-aaaaaa"))
+		s.Current = "satmux-temp-cdg-aaaaaa"
+		s.own("satmux-temp-cdg-aaaaaa")
+		put(&s.IDs, "satmux-temp-cdg-aaaaaa", "id-satmux-temp-cdg-aaaaaa")
+	})
 	os.WriteFile(filepath.Join(r2.fake, "apps"), []byte("satmux-temp-cdg-aaaaaa\n"), 0o600)
 	r2.now = r2.now.Add(3 * settleWindow)
 	if _, err := r2.f.Up(ctx, testKey); err == nil || r2.count("ips allocate-v4") != 0 {
@@ -434,13 +436,13 @@ func TestDeletingALeftoverKeepsTheCurrentAppsPendingAddress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.f.stamp(r.f.allocFile(ep.ID), r.f.readFile("id-"+ep.ID))
+	r.f.update(func(s *state) { put(&s.Allocs, ep.ID, r.f.stampNow(s.IDs[ep.ID])) })
 	os.WriteFile(filepath.Join(r.fake, "apps"), []byte(ep.ID+"\nsatmux-temp-lax-abcdef\n"), 0o600)
 	nodes, _ := r.f.Nodes(ctx)
 	if _, err := r.f.DeleteLeftovers(ctx, nodes[1:]); err != nil {
 		t.Fatal(err)
 	}
-	if p, _ := r.f.stamped(r.f.allocFile(ep.ID)); p == "" {
+	if p := r.f.st().Allocs[ep.ID].Name; p == "" {
 		t.Errorf("the current app's pending address request was dropped: %q", p)
 	}
 }
@@ -473,7 +475,7 @@ func TestListedAppWithLostLocalIDIsKept(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	os.Remove(filepath.Join(r.f.dir(), "id-"+ep.ID))
+	r.f.update(func(s *state) { delete(s.IDs, ep.ID) })
 	if _, err := r.f.Up(ctx, testKey); err == nil || r.count("apps create") != 1 || r.f.Current() != ep.ID || !r.f.owned(ep.ID) {
 		t.Fatalf("err=%v creates=%d current=%q", err, r.count("apps create"), r.f.Current())
 	}
@@ -492,7 +494,7 @@ func TestLostPointerWithListedOwnedAppOfUnknownIDHoldsAcquisition(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	os.Remove(filepath.Join(r.f.dir(), "current-app"))
+	r.f.update(func(s *state) { s.Current = "" })
 	t.Setenv("FAKE_NO_ID", "1")
 	if _, err := r.f.Up(ctx, testKey); err == nil || r.count("apps create") != 1 {
 		t.Fatalf("a second app was made or the hold was skipped: err=%v creates=%d", err, r.count("apps create"))
@@ -510,8 +512,8 @@ func TestLostPointerWithListedOwnedAppOfUnknownIDHoldsAcquisition(t *testing.T) 
 	}
 }
 
-// Intent (one IPv4): confirming an address and deleting an app each remove that app's pending marker from the
-// state folder only: a same-named file in the working directory and another app's marker stay.
+// Intent (one IPv4): confirming an address and deleting an app each remove that app's pending request from the
+// state; another app's request stays.
 func TestPendingAddressMarkerIsRemovedFromStateOnly(t *testing.T) {
 	r := newRig(t)
 	ctx := context.Background()
@@ -519,32 +521,26 @@ func TestPendingAddressMarkerIsRemovedFromStateOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wd := t.TempDir()
-	t.Chdir(wd)
-	decoy := filepath.Join(wd, r.f.allocFile(ep.ID))
-	os.WriteFile(decoy, []byte("keep"), 0o600)
-	other := r.f.allocFile("satmux-temp-lax-abcdef")
-	r.f.stamp(other, "id-other")
-	marker := filepath.Join(r.f.dir(), r.f.allocFile(ep.ID))
-	r.f.stamp(r.f.allocFile(ep.ID), r.f.readFile("id-"+ep.ID))
-	if _, err := r.f.Up(ctx, testKey); err != nil { // the address is listed: the pending marker is confirmed away
+	other := "satmux-temp-lax-abcdef"
+	r.f.update(func(s *state) {
+		put(&s.Allocs, other, r.f.stampNow("id-other"))
+		put(&s.Allocs, ep.ID, r.f.stampNow(s.IDs[ep.ID]))
+	})
+	if _, err := r.f.Up(ctx, testKey); err != nil { // the address is listed: the pending request is confirmed away
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(marker); err == nil {
-		t.Error("confirming the address left the marker in the state folder")
+	if _, pending := r.f.st().Allocs[ep.ID]; pending {
+		t.Error("confirming the address left the pending request in the state")
 	}
-	r.f.stamp(r.f.allocFile(ep.ID), r.f.readFile("id-"+ep.ID))
+	r.f.update(func(s *state) { put(&s.Allocs, ep.ID, r.f.stampNow(s.IDs[ep.ID])) })
 	if _, err := r.f.Down(ctx, 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(marker); err == nil {
-		t.Error("deleting the app left the marker in the state folder")
+	if _, pending := r.f.st().Allocs[ep.ID]; pending {
+		t.Error("deleting the app left the pending request in the state")
 	}
-	if _, err := os.Stat(decoy); err != nil {
-		t.Error("a same-named file outside the state folder was removed")
-	}
-	if p, _ := r.f.stamped(other); p == "" {
-		t.Error("another app's marker was removed")
+	if r.f.st().Allocs[other].Name == "" {
+		t.Error("another app's pending request was removed")
 	}
 }
 
@@ -553,7 +549,7 @@ func TestPendingAddressMarkerIsRemovedFromStateOnly(t *testing.T) {
 func TestExpiredProposalIsReadOnlyUntilForgotten(t *testing.T) {
 	r := newRig(t)
 	ctx := context.Background()
-	r.f.stamp("create-proposal", "satmux-temp-lhr-aaaaaa")
+	r.f.update(func(s *state) { st := r.f.stampNow("satmux-temp-lhr-aaaaaa"); s.CreateProposal = &st })
 	if n, err := r.f.ExpiredProposal(ctx); err != nil || n != "" {
 		t.Fatalf("an unexpired proposal was offered: %q %v", n, err)
 	}
@@ -561,7 +557,7 @@ func TestExpiredProposalIsReadOnlyUntilForgotten(t *testing.T) {
 		t.Fatal("an unexpired proposal was forgotten")
 	}
 	r.now = r.now.Add(settleWindow + time.Minute)
-	if n, _ := r.f.ExpiredProposal(ctx); n == "" || r.f.readFile("create-proposal") == "" {
+	if n, _ := r.f.ExpiredProposal(ctx); n == "" || r.f.st().CreateProposal.name() == "" {
 		t.Fatalf("lookup must offer it and leave it in place: %q", n)
 	}
 }
