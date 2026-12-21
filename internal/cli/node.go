@@ -208,6 +208,38 @@ type NodeExportCmd struct {
 	Force bool   `help:"Replace an existing file."`
 }
 
+// keptBundle is the bundle for the kept node this Mac knows, built from local records only. The caller holds the
+// state lock, so name, address and Fly id are read together and the bundle never mixes two nodes' records.
+func (a *App) keptBundle(cfg *config.Config, f *fly.Fly) (fly.Bundle, error) {
+	snap, id, err := f.KeptSnapshot()
+	if err != nil {
+		return fly.Bundle{}, usageErr("%v", err)
+	}
+	k := &snap
+	own, _, err := keys.LoadOrCreate(cfg.Paths.Key)
+	if err != nil {
+		return fly.Bundle{}, fmt.Errorf("key file %s: %w", cfg.Paths.Key, err)
+	}
+	key := own
+	if kc := f.KeptClientKey(); kc != "" {
+		if key, err = keys.Decode(kc); err != nil {
+			return fly.Bundle{}, fmt.Errorf("the kept node's client key is damaged: %w", err)
+		}
+	}
+	if !f.KeyMatches(k.App, key.Encode()) {
+		return fly.Bundle{}, usageErr("this Mac's relay key is not the one %s was set up with, so its bundle would not connect", k.App)
+	}
+	pin, err := key.Pin()
+	if err != nil {
+		return fly.Bundle{}, err
+	}
+	var expires int64
+	if !k.Expires.IsZero() {
+		expires = k.Expires.Unix()
+	}
+	return fly.Bundle{Version: 2, App: k.App, ID: id, Address: k.Host, Port: k.Port, Token: key.Token, Pin: pin, Cert: key.Cert, Expires: expires}, nil
+}
+
 // Run writes the bundle with mode 0600. It reads only local records, so it works without a Fly login.
 func (n *NodeExportCmd) Run(a *App) error {
 	cfg, f, err := a.flyFor(map[string]string{"backend": "fly"})
@@ -219,38 +251,14 @@ func (n *NodeExportCmd) Run(a *App) error {
 		return err
 	}
 	defer unlock()
-	// Name, address and Fly id are read together, so the bundle never mixes two nodes' records.
-	snap, id, err := f.KeptSnapshot()
-	if err != nil {
-		return usageErr("%v", err)
-	}
-	k := &snap
-	own, _, err := keys.LoadOrCreate(cfg.Paths.Key)
-	if err != nil {
-		return fmt.Errorf("key file %s: %w", cfg.Paths.Key, err)
-	}
-	key := own
-	if kc := f.KeptClientKey(); kc != "" {
-		if key, err = keys.Decode(kc); err != nil {
-			return fmt.Errorf("the kept node's client key is damaged: %w", err)
-		}
-	}
-	if !f.KeyMatches(k.App, key.Encode()) {
-		return usageErr("this Mac's relay key is not the one %s was set up with, so its bundle would not connect", k.App)
-	}
-	pin, err := key.Pin()
+	b, err := a.keptBundle(cfg, f)
 	if err != nil {
 		return err
-	}
-	var expires int64
-	if !k.Expires.IsZero() {
-		expires = k.Expires.Unix()
 	}
 	path := n.Path
 	if path == "" {
 		path = "satmux-kept.json"
 	}
-	b := fly.Bundle{Version: 2, App: k.App, ID: id, Address: k.Host, Port: k.Port, Token: key.Token, Pin: pin, Cert: key.Cert, Expires: expires}
 	if err := fly.WriteBundle(path, b, n.Force); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return usageErr("%s exists; choose another path or add --force", path)

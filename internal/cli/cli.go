@@ -36,12 +36,15 @@ type CLI struct {
 	Config ConfigCmd `cmd:"" help:"Show, create or change the config file."`
 	Nodes  NodesCmd  `cmd:"" help:"List the Fly relay nodes in your account, the kept node apart; --delete removes leftovers."`
 	Node   NodeCmd   `cmd:"" help:"Keep one long-lived Fly node for flights: keep, drop, export, import."`
+	Router RouterCmd `cmd:"" help:"Run router mode on a GL.iNet router from here: install, up, off, status, doctor, uninstall."`
+	Run    RunCmd    `cmd:"" help:"Run the client in the foreground from a kept-node bundle (what the router's client service runs)."`
 	Bench  BenchCmd  `cmd:"" help:"Time a few URLs direct and through the running client."`
 
-	Relay  RelayCmd  `cmd:"" help:"Run the relay (the same binary runs on Fly or your own server)." group:"internal"`
-	Daemon DaemonCmd `cmd:"" name:"_daemon" hidden:""`
-	Client ClientCmd `cmd:"" name:"_client" hidden:""`
-	Reap   ReapCmd   `cmd:"" name:"_reap" hidden:""`
+	Relay  RelayCmd        `cmd:"" help:"Run the relay (the same binary runs on Fly or your own server)." group:"internal"`
+	Device RouterDeviceCmd `cmd:"" name:"_router" hidden:""`
+	Daemon DaemonCmd       `cmd:"" name:"_daemon" hidden:""`
+	Client ClientCmd       `cmd:"" name:"_client" hidden:""`
+	Reap   ReapCmd         `cmd:"" name:"_reap" hidden:""`
 }
 
 // exitError carries an exit code.

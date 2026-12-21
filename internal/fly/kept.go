@@ -1012,11 +1012,20 @@ type Bundle struct {
 	Expires int64  `json:"expires,omitempty"`
 }
 
+// Marshal is the file's text: indented JSON ending in a newline.
+func (b Bundle) Marshal() ([]byte, error) {
+	data, err := json.MarshalIndent(b, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(data, '\n'), nil
+}
+
 // WriteBundle writes b to path with mode 0600. The bytes are staged in a 0600 file of their own and published
 // in one step, so a reader never sees a partial file, an old file is never truncated into new credentials, and
 // without force an existing file is never replaced.
 func WriteBundle(path string, b Bundle, force bool) error {
-	data, err := json.MarshalIndent(b, "", "  ")
+	data, err := b.Marshal()
 	if err != nil {
 		return err
 	}
@@ -1029,7 +1038,7 @@ func WriteBundle(path string, b Bundle, force bool) error {
 		tmp.Close()
 		return err
 	}
-	if _, err := tmp.Write(append(data, '\n')); err != nil {
+	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
 		return err
 	}
