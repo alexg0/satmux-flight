@@ -21,7 +21,7 @@ import (
 // the overdue-node reaper never delete; it ends at its expiry or by `node drop`.
 type NodeCmd struct {
 	Keep   NodeKeepCmd   `cmd:"" help:"Create the kept Fly node, or adopt the one this Mac already has. Costs about $2.30 a month idle."`
-	Drop   NodeDropCmd   `cmd:"" help:"Delete the kept node. Asks first."`
+	Drop   NodeDropCmd   `cmd:"" help:"Delete the kept node, or one made on another computer. Asks first."`
 	Extend NodeExtendCmd `cmd:"" help:"Start a fresh period for the kept node, so it is deleted later; only on the computer that made it."`
 	Export NodeExportCmd `cmd:"" help:"Write a 0600 client bundle (address, port, token, pin, certificate and expiry; no private key) for the router or a second Mac."`
 	Import NodeImportCmd `cmd:"" help:"Share a kept node made elsewhere, from a bundle written by node export."`
@@ -46,7 +46,12 @@ func (a *App) flyFor(extra map[string]string) (*config.Config, *fly.Fly, error) 
 
 func askYes(in io.Reader, w io.Writer, prompt string) bool {
 	fmt.Fprint(w, prompt)
-	ans, _ := bufio.NewReader(in).ReadString('\n')
+	return readYes(bufio.NewReader(in))
+}
+
+// readYes accepts only y or yes. Several questions share one reader, so an answer typed ahead is not lost.
+func readYes(in *bufio.Reader) bool {
+	ans, _ := in.ReadString('\n')
 	s := strings.ToLower(strings.TrimSpace(ans))
 	return s == "y" || s == "yes"
 }
@@ -147,8 +152,9 @@ func (n *NodeExtendCmd) Run(a *App) error {
 
 // NodeDropCmd deletes the kept node.
 type NodeDropCmd struct {
-	Yes    bool `short:"y" help:"Do not ask."`
-	Forget bool `help:"Only forget this computer's record, deleting nothing: for a node already gone, or one only another login can see."`
+	App    string `arg:"" optional:"" help:"A kept node made on another computer, by the name that nodes shows; without it, the kept node recorded here, or else each one made elsewhere."`
+	Yes    bool   `short:"y" help:"Do not ask. A node made on another computer must then be named."`
+	Forget bool   `help:"Only forget this computer's record, deleting nothing: for a node already gone, or one only another login can see."`
 }
 
 // Run deletes the node after asking. The name and Fly id shown to the person are the ones deleted: after the
@@ -160,8 +166,11 @@ func (n *NodeDropCmd) Run(a *App) error {
 		return err
 	}
 	app, id := f.KeptID()
-	if app == "" {
-		return usageErr("no kept node is recorded on this computer (`satmux-flight nodes` lists what is on Fly)")
+	if n.Forget && (app == "" || n.App != "" && n.App != app) {
+		return usageErr("no record of that kept node is on this computer, so there is nothing to forget (`satmux-flight nodes` lists what is on Fly)")
+	}
+	if app == "" || n.App != "" && n.App != app {
+		return n.dropElsewhere(a, cfg, f)
 	}
 	prompt := fmt.Sprintf("Delete the kept node %s? It will have to be made again with `node keep`. [y/N] ", app)
 	if n.Forget {
@@ -199,6 +208,65 @@ func (n *NodeDropCmd) Run(a *App) error {
 		return err
 	}
 	a.say(cfg, "%s", msg)
+	return nil
+}
+
+// dropElsewhere deletes kept nodes this computer has no record of, each after its own question. Deleting one
+// without a question needs its name, so a scripted `node drop --yes` on a computer with no kept node never ends
+// a node that another computer, a router or a phone relies on.
+func (n *NodeDropCmd) dropElsewhere(a *App, cfg *config.Config, f *fly.Fly) error {
+	if n.Yes && n.App == "" {
+		return usageErr("no kept node is recorded on this computer; one made on another computer is deleted without a question only by name: `satmux-flight node drop <name> --yes` (`satmux-flight nodes` lists them)")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	if err := f.Check(ctx); err != nil {
+		return err
+	}
+	others, err := f.KeptElsewhere(ctx)
+	if err != nil {
+		return err
+	}
+	var targets [][2]string
+	for _, o := range others {
+		if n.App == "" || o[0] == n.App {
+			targets = append(targets, o)
+		}
+	}
+	if len(targets) == 0 {
+		if n.App != "" {
+			return usageErr("%s is not a kept node in this Fly account that this computer has no record of (`satmux-flight nodes` lists what is on Fly)", n.App)
+		}
+		return usageErr("no kept node is recorded on this computer, and this Fly account has no other (`satmux-flight nodes` lists what is on Fly)")
+	}
+	in := bufio.NewReader(a.In)
+	deleted := 0
+	for _, t := range targets {
+		if t[1] == "" {
+			a.printf("%s is listed without a Fly id, so it cannot be confirmed and is not deleted", t[0])
+			continue
+		}
+		if !n.Yes {
+			fmt.Fprintf(a.Err, "Delete the kept node %s? It was made on another computer; every computer, router and phone using it stops working. [y/N] ", t[0])
+			if !readYes(in) {
+				continue
+			}
+		}
+		unlock, err := lockState(cfg)
+		if err != nil {
+			return err
+		}
+		msg, err := f.DropElsewhere(ctx, t[0], t[1])
+		unlock()
+		if err != nil {
+			return err
+		}
+		a.say(cfg, "%s", msg)
+		deleted++
+	}
+	if deleted == 0 {
+		return &exitError{backend.ExitUsage, errors.New("nothing deleted")}
+	}
 	return nil
 }
 
