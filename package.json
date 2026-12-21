@@ -1,6 +1,6 @@
 {
   "name": "satmux-flight",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "One command to make airplane Wi-Fi usable: a throwaway satmux relay on Fly.io, routed from your Mac.",
   "license": "MIT",
   "author": "Alexander Goldstein",
