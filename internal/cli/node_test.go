@@ -376,10 +376,9 @@ func TestFirstUpOnAnImportingMacRecordsTheClientKeyIdentity(t *testing.T) {
 	if own.Fingerprint() == client.Fingerprint() {
 		t.Fatal("the importing Mac must have a different own key")
 	}
-	endpoint := filepath.Join(stateDir(home2), "client.endpoint")
+	st2 := stateDir(home2)
 	t.Cleanup(func() { // a start that failed may leave its client holding the ports the next run needs
-		endRecorded(filepath.Join(stateDir(home2), "client.pid"), "_daemon")
-		endRecorded(filepath.Join(stateDir(home2), "client.child"), "_client")
+		endRecorded(st2)
 		time.Sleep(500 * time.Millisecond)
 	})
 	seen := make(chan string, 1)
@@ -391,14 +390,14 @@ func TestFirstUpOnAnImportingMacRecordsTheClientKeyIdentity(t *testing.T) {
 			case <-stop:
 				return
 			case <-time.After(20 * time.Millisecond):
-				if b, err := os.ReadFile(endpoint); err == nil && len(b) > 0 {
+				if s := readSession(st2); s != nil && s.Client != "" {
 					select {
-					case seen <- strings.TrimSpace(string(b)):
+					case seen <- s.Client:
 					default:
 					}
 					// Ending the client lets the start fail in seconds instead of waiting for carriers.
 					time.Sleep(200 * time.Millisecond)
-					endRecorded(filepath.Join(stateDir(home2), "client.pid"), "_daemon")
+					endRecorded(st2)
 					return
 				}
 			}
@@ -410,7 +409,7 @@ func TestFirstUpOnAnImportingMacRecordsTheClientKeyIdentity(t *testing.T) {
 	case got := <-seen:
 		fields := strings.Split(got, "|")
 		if len(fields) < 2 || fields[1] != client.Fingerprint() {
-			t.Errorf("client.endpoint %q does not carry the client key's fingerprint %q (own key %q, app %s)", got, client.Fingerprint(), own.Fingerprint(), app)
+			t.Errorf("the session's client identity %q does not carry the client key's fingerprint %q (own key %q, app %s)", got, client.Fingerprint(), own.Fingerprint(), app)
 		}
 	default:
 		t.Fatal("the first start never recorded the client's identity")
@@ -507,7 +506,7 @@ func TestNodeDropDeletesNothingWhenTheConfirmedTargetChanges(t *testing.T) {
 }
 
 // runningKeptClient fakes a client that is running against the kept node, as `up` left it.
-func runningKeptClient(t *testing.T, home, app string) (endpointFile string) {
+func runningKeptClient(t *testing.T, home, app string) (recordFile string) {
 	t.Helper()
 	cfg, _ := testApp().load(nil)
 	key, _, _ := keys.LoadOrCreate(cfg.Paths.Key)
@@ -515,14 +514,11 @@ func runningKeptClient(t *testing.T, home, app string) (endpointFile string) {
 }
 
 // runningKeptClientWith is runningKeptClient for a client started with the given connecting key.
-func runningKeptClientWith(t *testing.T, home, app string, key *keys.Key) (endpointFile string) {
+func runningKeptClientWith(t *testing.T, home, app string, key *keys.Key) (recordFile string) {
 	t.Helper()
 	cfg, _ := testApp().load(nil)
 	st := stateDir(home)
 	addr := flyString(home, "kept_host") + ":8443"
-	if err := writeSession(st, &session{Pins: pinsOf(cfg), Addr: addr, ID: app}); err != nil {
-		t.Fatal(err)
-	}
 	c := exec.Command("bash", "-c", `exec -a "$0" sleep 60`, "satmux-flight _daemon --addr "+addr+" --http "+httpAddr(cfg))
 	if err := c.Start(); err != nil {
 		t.Fatal(err)
@@ -530,13 +526,15 @@ func runningKeptClientWith(t *testing.T, home, app string, key *keys.Key) (endpo
 	go c.Wait()
 	t.Cleanup(func() { c.Process.Kill() })
 	time.Sleep(300 * time.Millisecond)
-	if err := writePIDFile(filepath.Join(st, "client.pid"), c.Process.Pid); err != nil {
+	rec, err := recordProc(c.Process.Pid)
+	if err != nil {
 		t.Fatal(err)
 	}
 	ident := strings.Join([]string{addr, key.Fingerprint(), httpAddr(cfg), socksAddr(cfg), cfg.Get("carriers"), ""}, "|")
-	endpointFile = filepath.Join(st, "client.endpoint")
-	os.WriteFile(endpointFile, []byte(ident+"\n"), 0o600)
-	return endpointFile
+	if err := writeSession(st, &session{Pins: pinsOf(cfg), Addr: addr, ID: app, Daemon: rec, Client: ident}); err != nil {
+		t.Fatal(err)
+	}
+	return sessionPath(st)
 }
 
 func readTestFile(t *testing.T, p string) string {
@@ -778,9 +776,6 @@ func TestImportOfADifferentKeyRefusesWhileAClientRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := stateDir(home)
-	if err := writeSession(st, &session{Pins: pinsOf(cfg), Addr: "203.0.113.5:8443", ID: app}); err != nil {
-		t.Fatal(err)
-	}
 	c := exec.Command("bash", "-c", `exec -a "$0" sleep 60`, "satmux-flight _daemon --addr 203.0.113.5:8443 --http "+httpAddr(cfg))
 	if err := c.Start(); err != nil {
 		t.Fatal(err)
@@ -788,7 +783,11 @@ func TestImportOfADifferentKeyRefusesWhileAClientRuns(t *testing.T) {
 	go c.Wait()
 	t.Cleanup(func() { c.Process.Kill() })
 	time.Sleep(300 * time.Millisecond)
-	if err := writePIDFile(filepath.Join(st, "client.pid"), c.Process.Pid); err != nil {
+	rec, err := recordProc(c.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSession(st, &session{Pins: pinsOf(cfg), Addr: "203.0.113.5:8443", ID: app, Daemon: rec}); err != nil {
 		t.Fatal(err)
 	}
 	before := keptFile(home, "kept_key")
@@ -826,9 +825,6 @@ func TestMakerWithARunningClientRefusesADifferentIdentity(t *testing.T) {
 	}
 	cfg, _ := testApp().load(nil)
 	st := stateDir(home)
-	if err := writeSession(st, &session{Pins: pinsOf(cfg), Addr: "203.0.113.5:8443", ID: app}); err != nil {
-		t.Fatal(err)
-	}
 	c := exec.Command("bash", "-c", `exec -a "$0" sleep 60`, "satmux-flight _daemon --addr 203.0.113.5:8443 --http "+httpAddr(cfg))
 	if err := c.Start(); err != nil {
 		t.Fatal(err)
@@ -836,7 +832,11 @@ func TestMakerWithARunningClientRefusesADifferentIdentity(t *testing.T) {
 	go c.Wait()
 	t.Cleanup(func() { c.Process.Kill() })
 	time.Sleep(300 * time.Millisecond)
-	if err := writePIDFile(filepath.Join(st, "client.pid"), c.Process.Pid); err != nil {
+	rec, err := recordProc(c.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSession(st, &session{Pins: pinsOf(cfg), Addr: "203.0.113.5:8443", ID: app, Daemon: rec}); err != nil {
 		t.Fatal(err)
 	}
 	if code, _, errOut := run("node", "import", rotated); code == 0 || !strings.Contains(errOut, "off") {
@@ -1113,7 +1113,7 @@ func doctorFetchLeavesKeptSessionAlone(t *testing.T, name string, damage func(*t
 	if err := writeSession(st, &session{Pins: pinsOf(cfg), Addr: addr, ID: app}); err != nil {
 		t.Fatal(err)
 	}
-	// A supervisor and a verified client child: the child answers the status and proxy requests on the
+	// A supervisor that is also the verified client: it answers the status and proxy requests on the
 	// session's ports and logs every request that is not the status read, so a fetch through it shows.
 	proxied := filepath.Join(t.TempDir(), "proxied.log")
 	script := `
@@ -1134,25 +1134,22 @@ host, port = sys.argv[3].rsplit(":", 1)
 shost, sport = sys.argv[4].rsplit(":", 1)
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((shost, int(sport))); s.listen(4)
 http.server.ThreadingHTTPServer((host, int(port)), H).serve_forever()`
-	sup := exec.Command("bash", "-c", `exec -a "$0" sleep 60`, "satmux-flight _daemon --addr "+addr+" --http "+httpAddr(cfg))
 	// The words the session looks for are ordinary arguments, because the interpreter may rewrite argv[0].
-	child := exec.Command("python3", "-c", script, "_client", "--http "+httpAddr(cfg), httpAddr(cfg), socksAddr(cfg), proxied)
-	for _, c := range []*exec.Cmd{sup, child} {
-		if err := c.Start(); err != nil {
-			t.Fatal(err)
-		}
-		exited := make(chan struct{})
-		go func() { c.Wait(); close(exited) }()
-		t.Cleanup(func() { c.Process.Kill(); <-exited }) // the next run needs the ports free
+	sup := exec.Command("python3", "-c", script, "_daemon", "--http "+httpAddr(cfg), httpAddr(cfg), socksAddr(cfg), proxied)
+	if err := sup.Start(); err != nil {
+		t.Fatal(err)
 	}
+	exited := make(chan struct{})
+	go func() { sup.Wait(); close(exited) }()
+	t.Cleanup(func() { sup.Process.Kill(); <-exited }) // the next run needs the ports free
 	time.Sleep(700 * time.Millisecond)
-	if err := writePIDFile(filepath.Join(st, "client.pid"), sup.Process.Pid); err != nil {
+	supRec, err := recordProc(sup.Process.Pid)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := writePIDFile(filepath.Join(st, "client.child"), child.Process.Pid); err != nil {
+	if err := writeSession(st, &session{Pins: pinsOf(cfg), Addr: addr, ID: app, Daemon: supRec, Client: addr + "|x"}); err != nil {
 		t.Fatal(err)
 	}
-	os.WriteFile(filepath.Join(st, "client.endpoint"), []byte(addr+"|x\n"), 0o600)
 	if _, ok, err := ownedStatus(cfg); err != nil || !ok {
 		t.Fatalf("the stand-in client is not seen as this session's verified client: verified=%v err=%v", ok, err)
 	}
@@ -1228,11 +1225,13 @@ func TestRelayStopsServingAtItsDeadline(t *testing.T) {
 	}
 }
 
-// endRecorded kills the process a pid file names, only while it is the live process that file recorded (same
-// start time) and its command line holds every marker, so a stale or reused pid is never signaled.
-func endRecorded(path string, markers ...string) {
-	if pid := procOwned(path, markers...); pid != 0 {
-		syscall.Kill(pid, syscall.SIGKILL)
+// endRecorded kills the supervisor a session record names, only while it is the live process that was recorded
+// (same start time) and its command line says _daemon, so a stale or reused pid is never signaled.
+func endRecorded(st string) {
+	if s := readSession(st); s != nil && s.Daemon != nil {
+		if pid := ownedProc(s.Daemon.PID, s.Daemon.Start, "_daemon"); pid != 0 {
+			syscall.Kill(pid, syscall.SIGKILL)
+		}
 	}
 }
 

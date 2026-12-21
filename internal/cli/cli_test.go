@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/alexg0/satmux-flight/internal/backend"
 	"github.com/alexg0/satmux-flight/internal/client"
 	"github.com/alexg0/satmux-flight/internal/config"
 	"github.com/alexg0/satmux-flight/internal/doctor"
@@ -152,6 +151,34 @@ func plugin(t *testing.T, name, body string) (logFile string) {
 
 func stateDir(home string) string { return filepath.Join(home, ".local", "state", "satmux-flight") }
 
+// recordInSession edits the session record, making a bare one when none exists, so a test can give a session the
+// supervisor, client identity or deadline that `up` records.
+func recordInSession(t *testing.T, st string, change func(*session)) {
+	t.Helper()
+	os.MkdirAll(st, 0o700)
+	s := readSession(st)
+	if s == nil {
+		s = &session{Pins: map[string]string{}}
+	}
+	change(s)
+	if err := writeSession(st, s); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// recordSupervisor records pid, with its real start time, as the session's supervisor.
+func recordSupervisor(t *testing.T, st string, pid int) {
+	t.Helper()
+	rec, err := recordProc(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recordInSession(t, st, func(s *session) { s.Daemon = rec })
+}
+
+// hiddifyCoreArgv0 is a command line that stopDaemon recognizes as Hiddify's core on the default HTTP port.
+const hiddifyCoreArgv0 = "hiddify-core run -c profile.json --in-proxy-port 8118"
+
 // Intent (spec): off undoes the session that up started. A session started on one backend is ended on that
 // backend even if the config now names another, and a failed end is retried by running off again.
 func TestOffUsesTheBackendThatStartedTheSession(t *testing.T) {
@@ -163,8 +190,7 @@ func TestOffUsesTheBackendThatStartedTheSession(t *testing.T) {
 	fakeFly(t, "ok") // the config's own backend is fly; it must not be asked to end anything
 	st := stateDir(home)
 	os.MkdirAll(st, 0o700)
-	writeSession(st, &session{Pins: map[string]string{"backend": "pinned", "port": "8443"}})
-	os.WriteFile(filepath.Join(st, "deadline"), []byte("9999999999\n"), 0o600)
+	writeSession(st, &session{Pins: map[string]string{"backend": "pinned", "port": "8443"}, Deadline: 9999999999})
 
 	code, _, errOut := run("off", "0")
 	if code != backendExit5 {
@@ -173,8 +199,8 @@ func TestOffUsesTheBackendThatStartedTheSession(t *testing.T) {
 	if readSession(st) == nil {
 		t.Fatal("session record dropped although the node was not ended; a retry could no longer find it")
 	}
-	if _, err := os.Stat(filepath.Join(st, "deadline")); err != nil {
-		t.Error("deadline dropped before the node was ended")
+	if s := readSession(st); s == nil || s.Deadline != 9999999999 {
+		t.Errorf("deadline dropped before the node was ended: %+v", s)
 	}
 	os.Remove(fail)
 	if code, _, errOut := run("off", "0"); code != 0 {
@@ -485,7 +511,7 @@ func TestForeignPidIsNotTheSupervisor(t *testing.T) {
 	go sleeper.Wait()
 	st := stateDir(home)
 	os.MkdirAll(st, 0o700)
-	os.WriteFile(filepath.Join(st, "client.pid"), []byte(strconv.Itoa(sleeper.Process.Pid)+"\n"), 0o600)
+	recordInSession(t, st, func(s *session) { s.Daemon = &procRec{PID: sleeper.Process.Pid} }) // an unrelated process: no start time
 	cfg, err := testApp().load(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -547,9 +573,9 @@ func TestRecoveryNeedsARecordedRoutedSession(t *testing.T) {
 	}
 }
 
-// Intent (review: shutdown order): stopping the client also ends the client process the supervisor started,
-// even when the supervisor is already gone or stuck, so no client is left behind; another instance of the
-// supervisor on other ports is not taken for this one.
+// Intent (review: shutdown order): stopping the client also ends Hiddify's core, the one client process the
+// supervisor starts, even when the supervisor is already gone or stuck, so no client is left behind; another
+// instance of the supervisor on other ports is not taken for this one.
 func TestStopDaemonEndsTheClientChildAndIgnoresOtherInstances(t *testing.T) {
 	home := setup(t)
 	start := func(argv0 string) *exec.Cmd {
@@ -561,7 +587,7 @@ func TestStopDaemonEndsTheClientChildAndIgnoresOtherInstances(t *testing.T) {
 		t.Cleanup(func() { c.Process.Kill() })
 		return c
 	}
-	child := start("satmux-flight _client --addr 1.2.3.4:8443 --http 127.0.0.1:8118")
+	child := start(hiddifyCoreArgv0)
 	other := start("satmux-flight _daemon --addr 5.6.7.8:8443 --http 127.0.0.1:9999")
 	st := stateDir(home)
 	os.MkdirAll(st, 0o700)
@@ -573,9 +599,7 @@ func TestStopDaemonEndsTheClientChildAndIgnoresOtherInstances(t *testing.T) {
 	if err := writePIDFile(filepath.Join(st, "client.child"), child.Process.Pid); err != nil {
 		t.Fatal(err)
 	}
-	if err := writePIDFile(filepath.Join(st, "client.pid"), other.Process.Pid); err != nil {
-		t.Fatal(err)
-	}
+	recordSupervisor(t, st, other.Process.Pid)
 	if err := stopDaemon(cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -591,7 +615,7 @@ func TestStopDaemonEndsTheClientChildAndIgnoresOtherInstances(t *testing.T) {
 // never lets off signal that process; the first is reported and kept, the second is treated as already gone.
 func TestStopDaemonNeverSignalsAnUnverifiedProcess(t *testing.T) {
 	home := setup(t)
-	c := exec.Command("bash", "-c", `exec -a "$0" sleep 30`, "satmux-flight _client --addr 1.2.3.4:8443 --http 127.0.0.1:8118")
+	c := exec.Command("bash", "-c", `exec -a "$0" sleep 30`, hiddifyCoreArgv0)
 	if err := c.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -609,7 +633,7 @@ func TestStopDaemonNeverSignalsAnUnverifiedProcess(t *testing.T) {
 	if _, err := os.Stat(path); err != nil {
 		t.Error("the unverified record was forgotten")
 	}
-	if err := stopPID(c.Process.Pid, "Mon Jan  1 00:00:00 2001", "_client"); err != nil || !pidAlive(c.Process.Pid) {
+	if err := stopPID(c.Process.Pid, "Mon Jan  1 00:00:00 2001", "--in-proxy-port"); err != nil || !pidAlive(c.Process.Pid) {
 		t.Fatalf("stopPID signalled a process whose start time differs from the record: err=%v alive=%v", err, pidAlive(c.Process.Pid))
 	}
 	os.WriteFile(path, []byte(strconv.Itoa(c.Process.Pid)+"\tMon Jan  1 00:00:00 2001\n"), 0o600)
@@ -759,16 +783,16 @@ func TestRenewalWithChangedSettingsIsRefusedBeforeTheBackend(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	st := stateDir(home)
 	os.MkdirAll(st, 0o700)
-	if err := writePIDFile(filepath.Join(st, "client.pid"), c.Process.Pid); err != nil {
+	rec, err := recordProc(c.Process.Pid)
+	if err != nil {
 		t.Fatal(err)
 	}
-	os.WriteFile(filepath.Join(st, "client.endpoint"), []byte("1.2.3.4:8443|some-other-key|127.0.0.1:8118|127.0.0.1:1080|4|\n"), 0o600)
 	pcfg, err := testApp().load(map[string]string{"backend": "renew"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	before := &session{Pins: pinsOf(pcfg), Addr: "1.2.3.4:8443", ID: "n1"}
-	writeSession(st, before)
+	writeSession(st, &session{Pins: pinsOf(pcfg), Addr: "1.2.3.4:8443", ID: "n1", Daemon: rec,
+		Client: "1.2.3.4:8443|some-other-key|127.0.0.1:8118|127.0.0.1:1080|4|"})
 	code, _, errOut := run("--backend", "renew", "up", "1h")
 	if code != 2 || !strings.Contains(errOut, "already running with other settings") {
 		t.Fatalf("exit %d\n%s", code, errOut)
@@ -959,10 +983,8 @@ func TestOffWithAnUnreadableSessionRecordKeepsTheClientRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
-	for _, f := range []string{"client.pid", "client.child"} {
-		if err := writePIDFile(filepath.Join(st, f), cmd.Process.Pid); err != nil {
-			t.Fatal(err)
-		}
+	if err := writePIDFile(filepath.Join(st, "client.child"), cmd.Process.Pid); err != nil {
+		t.Fatal(err)
 	}
 	os.WriteFile(filepath.Join(st, "session.json"), []byte("{not json"), 0o600)
 	if code, _, errOut := run("off"); code == 0 || !strings.Contains(errOut, "left alone") {
@@ -971,7 +993,7 @@ func TestOffWithAnUnreadableSessionRecordKeepsTheClientRecords(t *testing.T) {
 		strings.Contains(errOut, "then delete") || strings.Contains(errOut, "and run `satmux-flight off`") || !strings.Contains(errOut, "does not identify a target") {
 		t.Errorf("the guidance must keep the record, not tell people to remove it first:\n%s", errOut)
 	}
-	for _, f := range []string{"client.pid", "client.child", "session.json"} {
+	for _, f := range []string{"client.child", "session.json"} {
 		if _, err := os.Stat(filepath.Join(st, f)); err != nil {
 			t.Errorf("%s was removed: %v", f, err)
 		}
@@ -1121,7 +1143,7 @@ func TestDoctorWithAnUnverifiedAnswerIsNeitherDownNorReady(t *testing.T) {
 // field (reported) and from a different start time (already gone), covered above.
 func TestStopDaemonKeepsRecordsWhenInspectionFails(t *testing.T) {
 	home := setup(t)
-	c := exec.Command("bash", "-c", `exec -a "$0" sleep 30`, "satmux-flight _client --addr 1.2.3.4:8443 --http 127.0.0.1:8118")
+	c := exec.Command("bash", "-c", `exec -a "$0" sleep 30`, hiddifyCoreArgv0)
 	if err := c.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -1137,8 +1159,7 @@ func TestStopDaemonKeepsRecordsWhenInspectionFails(t *testing.T) {
 	}
 	path := filepath.Join(st, "client.child")
 	os.WriteFile(path, []byte(strconv.Itoa(c.Process.Pid)+"\t"+start+"\n"), 0o600)
-	pidFile := filepath.Join(st, "client.pid")
-	os.WriteFile(pidFile, []byte(strconv.Itoa(c.Process.Pid)+"\t"+start+"\n"), 0o600)
+	recordInSession(t, st, func(s *session) { s.Daemon = &procRec{PID: c.Process.Pid, Start: start} })
 
 	broken := t.TempDir()
 	os.WriteFile(filepath.Join(broken, "ps"), []byte("#!/bin/sh\nexit 1\n"), 0o700)
@@ -1146,14 +1167,15 @@ func TestStopDaemonKeepsRecordsWhenInspectionFails(t *testing.T) {
 	if err := stopDaemon(cfg); err == nil || !pidAlive(c.Process.Pid) {
 		t.Fatalf("inspection failed: err=%v alive=%v", err, pidAlive(c.Process.Pid))
 	}
-	for _, f := range []string{path, pidFile} {
-		if _, err := os.Stat(f); err != nil {
-			t.Errorf("%s was forgotten although the process could not be inspected", filepath.Base(f))
-		}
+	if _, err := os.Stat(path); err != nil {
+		t.Error("client.child was forgotten although the process could not be inspected")
+	}
+	if s := readSession(st); s == nil || s.Daemon == nil {
+		t.Error("the supervisor's record was forgotten although the process could not be inspected")
 	}
 
 	os.Remove(filepath.Join(broken, "ps"))
-	os.Remove(pidFile)
+	recordInSession(t, st, func(s *session) { s.Daemon = nil })
 	if err := stopDaemon(cfg); err != nil {
 		t.Fatalf("retry with a working ps: %v", err)
 	}
@@ -1224,13 +1246,19 @@ func TestStopDaemonKeepsUnreadableRecordsAndUnknownProcesses(t *testing.T) {
 	if err := stopDaemon(cfg); err != nil {
 		t.Fatalf("no records: %v", err)
 	}
-	bad := filepath.Join(st, "client.pid")
+	bad := sessionPath(st)
 	os.WriteFile(bad, []byte("garbage\n"), 0o600)
 	child := filepath.Join(st, "client.child")
 	os.WriteFile(child, []byte("1\tMon Jan  1 00:00:00 2001\n"), 0o600)
 	if err := stopDaemon(cfg); err == nil {
 		t.Error("a malformed record was treated as nothing to stop")
 	}
+	os.Remove(bad)
+	os.WriteFile(child, []byte("garbage\n"), 0o600)
+	if err := stopDaemon(cfg); err == nil {
+		t.Error("a malformed process record was treated as nothing to stop")
+	}
+	os.WriteFile(bad, []byte("garbage\n"), 0o600)
 	for _, f := range []string{bad, child} {
 		if _, err := os.Stat(f); err != nil {
 			t.Errorf("%s was removed", filepath.Base(f))
@@ -1346,7 +1374,7 @@ func TestStartlessRecordIsClassifiedFromOneReading(t *testing.T) {
 	st := stateDir(home)
 	os.MkdirAll(st, 0o700)
 	cfg, _ := testApp().load(nil)
-	c := exec.Command("bash", "-c", `exec -a "$0" sleep 30`, "satmux-flight _client --addr 1.2.3.4:8443 --http 127.0.0.1:8118")
+	c := exec.Command("bash", "-c", `exec -a "$0" sleep 30`, hiddifyCoreArgv0)
 	if err := c.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -1488,7 +1516,7 @@ func TestEmptyCommandLineReadIsUnknownForBothStopPaths(t *testing.T) {
 	st := stateDir(home)
 	os.MkdirAll(st, 0o700)
 	cfg, _ := testApp().load(nil)
-	c := exec.Command("bash", "-c", `exec -a "$0" sleep 30`, "satmux-flight _client --addr 1.2.3.4:8443 --http 127.0.0.1:8118")
+	c := exec.Command("bash", "-c", `exec -a "$0" sleep 30`, hiddifyCoreArgv0)
 	if err := c.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -1576,27 +1604,24 @@ func TestReviewHintNamesAVerifiedCurrentFlyApp(t *testing.T) {
 
 // Intent (review: final session write): when the record of a successful start cannot be written, the start is
 // undone by the real failed-start rollback with the write fault still in place: the Mac's proxy settings are
-// back as they were, the client processes are gone, the deadline is removed, a node this attempt made is ended
-// and one it only found stays, and nothing is announced as on. A renewal that changes nothing keeps its routing
-// and client; one that newly routes puts the settings and the earlier deadline bytes back and keeps the client.
+// back as they were, the client is gone, no record of the start remains, a node this attempt made is ended
+// and one it only found stays, and nothing is announced as on. A renewal that changes nothing keeps its routing,
+// client and earlier deadline; one that newly routes puts the settings back and keeps the client.
 func TestRecordStartUndoesWithTheWriteStillFailing(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("system proxies are macOS only")
 	}
-	const oldDeadline = "9999999999\n"
+	const oldDeadline = 9999999999
 	const original = "No|10.9.9.9|3128\n"
 	type fx struct {
-		cfg         *config.Config
-		undo        *startUndo
-		calls, st   string
-		ns          string
-		app         *App
-		sess        *session
-		daemon      *exec.Cmd
-		child       *exec.Cmd
-		announced   bool
-		prevBytes   []byte
-		hadDeadline bool
+		cfg       *config.Config
+		undo      *startUndo
+		calls, st string
+		ns        string
+		app       *App
+		sess      *session
+		daemon    *exec.Cmd
+		announced bool
 	}
 	proc := func(t *testing.T, argv0 string) *exec.Cmd {
 		c := exec.Command("bash", "-c", `exec -a "$0" sleep 60`, argv0)
@@ -1629,39 +1654,37 @@ func TestRecordStartUndoesWithTheWriteStillFailing(t *testing.T) {
 		st := stateDir(home)
 		os.MkdirAll(st, 0o700)
 		pins := pinsOf(cfg)
-		sess := &session{Pins: pins, Addr: "127.0.0.1:1", ID: "flaky-1", Keep: held}
-		if err := writeSession(st, sess); err != nil {
-			t.Fatal(err)
-		}
 		daemon := proc(t, "satmux-flight _daemon --addr 1.2.3.4:8443 --http "+httpAddr(cfg))
-		child := proc(t, "satmux-flight _client --addr 1.2.3.4:8443 --http "+httpAddr(cfg))
 		time.Sleep(300 * time.Millisecond)
-		if err := writePIDFile(filepath.Join(st, "client.pid"), daemon.Process.Pid); err != nil {
+		rec, err := recordProc(daemon.Process.Pid)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if err := writePIDFile(filepath.Join(st, "client.child"), child.Process.Pid); err != nil {
+		earlier := &session{Pins: pins, Addr: "127.0.0.1:1", ID: "flaky-1", Keep: held, Daemon: rec}
+		if renewal {
+			earlier.Deadline = oldDeadline
+		}
+		if err := writeSession(st, earlier); err != nil {
 			t.Fatal(err)
 		}
-		// The routing this start installed, and the deadline it armed over the earlier one.
+		// The routing this start installed.
 		t.Cleanup(func() { router(cfg, a).Restore() })
 		tg := route.Target{HTTPAddr: httpAddr(cfg), SOCKSAddr: socksAddr(cfg), GhSocket: filepath.Join(st, "gh.sock"), RelayHost: "203.0.113.9"}
 		if err := router(cfg, a).Enable(route.Options{System: true}, tg); err != nil {
 			t.Fatal(err)
 		}
-		os.WriteFile(filepath.Join(st, "deadline"), []byte("1\n"), 0o600)
-		f := &fx{cfg: cfg, st: st, ns: ns, calls: calls, app: a, daemon: daemon, child: child, hadDeadline: renewal, prevBytes: []byte(oldDeadline),
-			sess: &session{Pins: pins, Addr: "127.0.0.1:1", ID: "flaky-1", Routed: true, Services: []string{"Wi-Fi"}}}
+		f := &fx{cfg: cfg, st: st, ns: ns, calls: calls, app: a, daemon: daemon,
+			sess: &session{Pins: pins, Addr: "127.0.0.1:1", ID: "flaky-1", Routed: true, Services: []string{"Wi-Fi"}, Daemon: rec, Deadline: 1}}
 		f.undo = &startUndo{a: a, cfg: cfg, be: be, pins: pins, acquired: !held, working: renewal}
 		os.MkdirAll(sessionPath(st)+".tmp", 0o700) // the record can no longer be written
 		return f
 	}
 	record := func(f *fx, working, newRouting bool) error {
-		return f.app.recordStart(f.cfg, working, newRouting, f.sess, func() { f.announced = true },
-			func() error { return putDeadlineBack(f.cfg, f.prevBytes, f.hadDeadline) }, f.undo.rollback)
+		return f.app.recordStart(f.cfg, working, newRouting, f.sess, func() { f.announced = true }, f.undo.rollback)
 	}
 	downs := func(f *fx) int { b, _ := os.ReadFile(f.calls); return strings.Count(string(b), "down") }
 	web := func(f *fx) string { b, _ := os.ReadFile(filepath.Join(f.ns, "Wi_Fi.web")); return string(b) }
-	deadline := func(f *fx) string { b, _ := os.ReadFile(filepath.Join(f.st, "deadline")); return string(b) }
+	deadline := func(f *fx) int64 { return deadlineOf(f.cfg) }
 	routedOn := func(f *fx) bool { return strings.HasPrefix(web(f), "Yes|127.0.0.1|") }
 	t.Run("new node made by this attempt", func(t *testing.T) {
 		f := setupFx(t, false, false)
@@ -1674,16 +1697,14 @@ func TestRecordStartUndoesWithTheWriteStillFailing(t *testing.T) {
 		if web(f) != original {
 			t.Errorf("the Mac's proxy settings were not put back: %q", web(f))
 		}
-		if pidAlive(f.daemon.Process.Pid) || pidAlive(f.child.Process.Pid) {
+		if pidAlive(f.daemon.Process.Pid) {
 			t.Error("the client was left running")
 		}
 		if downs(f) != 1 {
 			t.Errorf("the confirmed-new node was not ended: %d down calls", downs(f))
 		}
-		for _, n := range []string{"deadline", "session.json"} {
-			if _, err := os.Stat(filepath.Join(f.st, n)); err == nil {
-				t.Errorf("%s was left behind", n)
-			}
+		if _, err := os.Stat(sessionPath(f.st)); err == nil {
+			t.Error("the session record was left behind")
 		}
 	})
 	t.Run("node only found", func(t *testing.T) {
@@ -1691,8 +1712,8 @@ func TestRecordStartUndoesWithTheWriteStillFailing(t *testing.T) {
 		if err := record(f, false, true); err == nil || f.announced {
 			t.Fatalf("err=%v announced=%v", err, f.announced)
 		}
-		if web(f) != original || pidAlive(f.child.Process.Pid) {
-			t.Errorf("settings %q, client alive %v", web(f), pidAlive(f.child.Process.Pid))
+		if web(f) != original || pidAlive(f.daemon.Process.Pid) {
+			t.Errorf("settings %q, client alive %v", web(f), pidAlive(f.daemon.Process.Pid))
 		}
 		if downs(f) != 0 {
 			t.Error("a node this attempt did not confirm making was ended")
@@ -1700,7 +1721,7 @@ func TestRecordStartUndoesWithTheWriteStillFailing(t *testing.T) {
 		if s := readSession(f.st); s == nil || !s.Keep {
 			t.Errorf("the hold is gone: %+v", s)
 		}
-		if _, err := os.Stat(filepath.Join(f.st, "deadline")); err == nil {
+		if deadline(f) != 0 {
 			t.Error("the deadline was left armed")
 		}
 	})
@@ -1709,8 +1730,8 @@ func TestRecordStartUndoesWithTheWriteStillFailing(t *testing.T) {
 		if err := record(f, true, false); err != nil || !f.announced || downs(f) != 0 {
 			t.Errorf("err=%v announced=%v downs=%d", err, f.announced, downs(f))
 		}
-		if !routedOn(f) || !pidAlive(f.child.Process.Pid) || deadline(f) != "1\n" {
-			t.Errorf("routing %q, client alive %v, deadline %q: nothing should have been undone", web(f), pidAlive(f.child.Process.Pid), deadline(f))
+		if !routedOn(f) || !pidAlive(f.daemon.Process.Pid) || deadline(f) != oldDeadline {
+			t.Errorf("routing %q, client alive %v, deadline %d: nothing should have been undone", web(f), pidAlive(f.daemon.Process.Pid), deadline(f))
 		}
 	})
 	t.Run("renewal that newly routes", func(t *testing.T) {
@@ -1723,63 +1744,34 @@ func TestRecordStartUndoesWithTheWriteStillFailing(t *testing.T) {
 			t.Errorf("the routing this renewal installed is still on: %q", web(f))
 		}
 		if deadline(f) != oldDeadline {
-			t.Errorf("the earlier deadline is not back: %q", deadline(f))
+			t.Errorf("the earlier deadline was replaced: %d", deadline(f))
 		}
-		if !pidAlive(f.daemon.Process.Pid) || !pidAlive(f.child.Process.Pid) {
+		if !pidAlive(f.daemon.Process.Pid) {
 			t.Error("the working client was stopped")
-		}
-	})
-	t.Run("renewal whose deadline cannot be put back says so", func(t *testing.T) {
-		f := setupFx(t, false, true)
-		f.hadDeadline = false // the earlier state was no file, so putting it back means removing it
-		os.Remove(filepath.Join(f.st, "deadline"))
-		os.MkdirAll(filepath.Join(f.st, "deadline", "inner"), 0o755)
-		err := record(f, true, true)
-		var be *backend.Error
-		if !errors.As(err, &be) || strings.Contains(be.Hint, "saved settings are kept") || !strings.Contains(be.Hint, "were restored") {
-			t.Errorf("the hint must say the settings were restored, not that they are kept: %v", err)
-		}
-		if err == nil || f.announced || strings.Contains(err.Error(), "deadline is back") || !strings.Contains(err.Error(), "could not be put back") {
-			t.Fatalf("the error claimed more than happened: %v", err)
-		}
-		if web(f) != original || !pidAlive(f.child.Process.Pid) {
-			t.Errorf("settings %q, client alive %v", web(f), pidAlive(f.child.Process.Pid))
 		}
 	})
 	t.Run("write succeeds", func(t *testing.T) {
 		f := setupFx(t, false, false)
 		os.RemoveAll(sessionPath(f.st) + ".tmp")
 		var got *session
-		err := f.app.recordStart(f.cfg, false, true, f.sess, func() { got = readSession(f.st) }, func() error { return nil }, f.undo.rollback)
-		if err != nil || got == nil || !got.Routed || got.ID != "flaky-1" || got.Keep {
+		err := f.app.recordStart(f.cfg, false, true, f.sess, func() { got = readSession(f.st) }, f.undo.rollback)
+		if err != nil || got == nil || !got.Routed || got.ID != "flaky-1" || got.Keep || got.Deadline != 1 {
 			t.Errorf("err=%v the record at announcement was %+v", err, got)
 		}
-		if !routedOn(f) || !pidAlive(f.child.Process.Pid) {
+		if !routedOn(f) || !pidAlive(f.daemon.Process.Pid) {
 			t.Error("a start that recorded fine was undone")
 		}
 	})
 }
 
-// Intent (review: unreadable deadline and unreadable session): an auto-off deadline that cannot be read stops
-// `up` before anything is acquired and is left as it was; and status over a session record that cannot be read
-// shows the client and node as unknown, in text and JSON, and addresses no backend.
-func TestUpRefusesAnUnreadableDeadlineAndStatusShowsUnknownOwnership(t *testing.T) {
+// Intent (review: unreadable session): status over a session record that cannot be read shows the client and
+// node as unknown, in text and JSON, and addresses no backend.
+func TestStatusShowsUnknownOwnershipForAnUnreadableSession(t *testing.T) {
 	home := setup(t)
 	calls := plugin(t, "flaky", `case "$1" in up) cat >/dev/null; echo "ENDPOINT 127.0.0.1 1 flaky-1 new";; esac`)
 	t.Setenv("SATMUX_BACKEND", "flaky")
 	st := stateDir(home)
-	os.MkdirAll(filepath.Join(st, "deadline", "inner"), 0o755) // exists but cannot be read as a file
-	if code, _, errOut := run("up", "--no-route"); code == 0 || !strings.Contains(errOut, "auto-off deadline") {
-		t.Errorf("exit %d\n%s", code, errOut)
-	}
-	if b, _ := os.ReadFile(calls); strings.Contains(string(b), "up") {
-		t.Errorf("a node was asked for over an unreadable deadline: %s", b)
-	}
-	if fi, err := os.Stat(filepath.Join(st, "deadline")); err != nil || !fi.IsDir() {
-		t.Errorf("the deadline was removed or replaced: %v", err)
-	}
-	os.RemoveAll(filepath.Join(st, "deadline"))
-
+	os.MkdirAll(st, 0o700)
 	os.WriteFile(sessionPath(st), []byte("{not json"), 0o600)
 	os.Remove(calls)
 	// Something answers on the configured port, but with no pins it is not known to be ours: it must not even be

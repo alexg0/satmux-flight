@@ -23,7 +23,7 @@ import (
 	"github.com/alexg0/satmux-flight/internal/keys"
 )
 
-// clientFlags are shared by the supervisor and the client process it starts.
+// clientFlags say where satmux's own client connects and listens.
 type clientFlags struct {
 	Addr     string `required:"" help:"Relay host:port."`
 	Carriers int    `default:"4"`
@@ -32,11 +32,9 @@ type clientFlags struct {
 	GhSock   string `name:"gh-sock"`
 }
 
-// DaemonCmd supervises the client: it restarts it if it dies and runs the auto-off deadline.
+// DaemonCmd runs the client and supervises it: it restarts it if it fails and runs the auto-off deadline.
+// satmux's own client is a goroutine of this process; Hiddify's core is a child process.
 type DaemonCmd struct{ clientFlags }
-
-// ClientCmd is the client process itself.
-type ClientCmd struct{ clientFlags }
 
 func logger() *slog.Logger { return slog.New(slog.NewTextHandler(os.Stderr, nil)) }
 
@@ -47,14 +45,11 @@ func (d *DaemonCmd) Run(a *App) error {
 		return err
 	}
 	log := logger()
-	if err := writePIDFile(stPath(cfg, "client.pid"), os.Getpid()); err != nil {
-		return err
-	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 
-	args := append(a.globalArgs(), "_client", "--addr", d.Addr, "--carriers", strconv.Itoa(d.Carriers), "--http", d.HTTP, "--socks", d.SOCKS, "--gh-sock", d.GhSock)
-	var child *exec.Cmd
+	var child *exec.Cmd            // Hiddify's core, when that is the client
+	var stopOwn context.CancelFunc // ends satmux's own client
 	exited := make(chan error, 1)
 	// Hiddify's app is run by the person, so there is no client of ours to supervise: only the deadline.
 	// Hiddify's core replaces the satmux client; gh reaches it through the same socket, served here.
@@ -91,24 +86,26 @@ func (d *DaemonCmd) Run(a *App) error {
 				return
 			}
 		} else {
-			child = exec.Command(a.Self, args...)
-			child.Stdout, child.Stderr = os.Stderr, os.Stderr
-			if err := child.Start(); err != nil {
-				exited <- err
-				return
-			}
+			own, cancel := context.WithCancel(ctx)
+			stopOwn = cancel
+			// The client's listeners close with its context, so a failed client must not stay half up.
+			go func() { err := d.runClient(own, cfg, log); cancel(); exited <- err }()
+			return
 		}
 		c := child
 		go func() { exited <- c.Wait() }()
-		// Without the child's pid file `off` could not find a client left behind, so a failure ends the child.
+		// Without the core's pid file `off` could not find a core left behind, so a failure ends the core.
 		if err := writePIDFile(stPath(cfg, "client.child"), child.Process.Pid); err != nil {
-			log.Error("cannot record the client's pid; stopping it", "err", err)
+			log.Error("cannot record the core's pid; stopping it", "err", err)
 			_ = child.Process.Kill()
 		}
 	}
 	// killChild ends the client and confirms it is gone; a client that survives is an error, so the shutdown
 	// that called it keeps its retry state and never ends the node while a client still runs.
 	killChild := func() error {
+		if stopOwn != nil {
+			stopOwn() // the client's listeners close with its context; a later `up` waits on the ports it binds
+		}
 		if child == nil || child.Process == nil {
 			return nil
 		}
@@ -153,7 +150,6 @@ func (d *DaemonCmd) Run(a *App) error {
 			shutdownReason = ""
 			return false
 		}
-		_ = os.Remove(stPath(cfg, "client.pid"))
 		_ = os.Remove(stPath(cfg, "client.child"))
 		return true
 	}
@@ -179,7 +175,7 @@ func (d *DaemonCmd) Run(a *App) error {
 			startChild()
 			badSince = time.Now()
 		case <-tick.C:
-			expired := func() bool { dl := readInt(stPath(cfg, "deadline")); return dl > 0 && time.Now().Unix() >= dl }
+			expired := func() bool { dl := deadlineOf(cfg); return dl > 0 && time.Now().Unix() >= dl }
 			if shutdownReason == "" && expired() {
 				shutdownReason = "timeout"
 			}
@@ -202,7 +198,7 @@ func (d *DaemonCmd) Run(a *App) error {
 			// It also checks this supervisor still owns the session: a retry must not dismantle one that a
 			// later `up` replaced.
 			guard := func() bool {
-				return readPID(stPath(cfg, "client.pid")) == os.Getpid() && (shutdownReason != "timeout" || expired())
+				return daemonPID(cfg) == os.Getpid() && (shutdownReason != "timeout" || expired())
 			}
 			if shutdown(guard) {
 				return nil
@@ -235,17 +231,14 @@ func restartOutcome(st client.Status, verified bool, err error, failingFor time.
 	return restartPending
 }
 
-func readInt(path string) int64 {
-	n, _ := strconv.ParseInt(strings.TrimSpace(readFile(path)), 10, 64)
-	return n
-}
-
-// Run runs the client until stopped.
-func (c *ClientCmd) Run(a *App) error {
-	cfg, err := a.loadActive(nil)
-	if err != nil {
-		return err
-	}
+// runClient runs satmux's own client until ctx ends or it fails. A panic is an error like any other, so the
+// supervisor restarts the client as it did when the client was a process of its own.
+func (d *DaemonCmd) runClient(ctx context.Context, cfg *config.Config, log *slog.Logger) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("client panicked: %v", r)
+		}
+	}()
 	key, _, err := keys.LoadOrCreate(cfg.Paths.Key)
 	if err != nil {
 		return err
@@ -256,13 +249,11 @@ func (c *ClientCmd) Run(a *App) error {
 			key = kk
 		}
 	}
-	ep, err := key.Endpoint(c.Addr)
+	ep, err := key.Endpoint(d.Addr)
 	if err != nil {
 		return err
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	defer stop()
-	return engine.RunClient(ctx, engine.ClientOptions{Endpoint: ep, Carriers: c.Carriers, HTTP: c.HTTP, SOCKS: c.SOCKS, GhSocket: c.GhSock, Log: logger()})
+	return engine.RunClient(ctx, engine.ClientOptions{Endpoint: ep, Carriers: d.Carriers, HTTP: d.HTTP, SOCKS: d.SOCKS, GhSocket: d.GhSock, Log: log})
 }
 
 // RelayCmd runs the relay. On Fly the key arrives in SATMUX_FLIGHT_KEY.

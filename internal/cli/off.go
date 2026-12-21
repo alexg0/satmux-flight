@@ -182,13 +182,15 @@ func (a *App) teardown(ctx context.Context, cfg *config.Config, delay time.Durat
 		}
 		a.say(cfg, "%s", msg)
 	}
-	names := []string{"deadline", "client.endpoint", "endpoint", "session.json"}
 	if sess != nil && sess.Keep {
-		names = names[:3] // the hold outlives the teardown, so a second `off` cannot end the node either
+		// The hold outlives the teardown, so a second `off` cannot end the node either.
+		sess.Daemon, sess.Client, sess.Deadline = nil, "", 0
+		if err := writeSession(cfg.Paths.State, sess); err != nil {
+			return true, fmt.Errorf("could not clear the stopped client from the held session: %w", err)
+		}
+		return true, nil
 	}
-	for _, n := range names {
-		_ = os.Remove(stPath(cfg, n))
-	}
+	_ = os.Remove(sessionPath(cfg.Paths.State))
 	return true, nil
 }
 
@@ -207,7 +209,7 @@ func (a *App) release(cfg *config.Config) error {
 	case sess == nil || !sess.Keep:
 		a.say(cfg, "no node is being held")
 		return nil
-	case daemonPID(cfg) != 0 || fileExists(stPath(cfg, "client.pid")) || fileExists(stPath(cfg, "client.child")):
+	case daemonPID(cfg) != 0 || sess.Daemon != nil || fileExists(stPath(cfg, "client.child")):
 		return usageErr("a client is still running or its record remains; run `satmux-flight off` first")
 	case sess.Routed || router(cfg, a).Active():
 		return usageErr("this Mac's settings are still routed or saved; run `satmux-flight off` first, which restores them")

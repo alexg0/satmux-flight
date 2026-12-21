@@ -48,14 +48,6 @@ func clientLabel(cfg *config.Config) string {
 
 func hiddifyDir(cfg *config.Config) string { return stPath(cfg, "hiddify") }
 
-// childMarkers are what a client process's command line must hold, whichever client it is.
-func childMarkers(cfg *config.Config) []string {
-	if coreMode(cfg) {
-		return hiddify.CoreMarkers(cfg.Int("http_port"))
-	}
-	return []string{"_client", "--http " + httpAddr(cfg)}
-}
-
 // refuseHiddifyBackend says why a backend other than fly cannot serve Hiddify: only fly nodes run the sing-box
 // machine that Hiddify connects to.
 func refuseHiddifyBackend(cfg *config.Config) error {

@@ -146,7 +146,7 @@ func (s *StatusCmd) Run(a *App) error {
 			o.LocalProxyError = lerr.Error()
 		}
 	}
-	if dl := readInt(stPath(cfg, "deadline")); dl > 0 {
+	if dl := deadlineOf(cfg); dl > 0 {
 		left := time.Until(time.Unix(dl, 0))
 		o.AutoOff = fmt.Sprintf("%s (%s left)", time.Unix(dl, 0).Format("2006-01-02 15:04 MST"), left.Round(time.Second))
 	}

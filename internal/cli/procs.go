@@ -20,6 +20,7 @@ import (
 
 	"github.com/alexg0/satmux-flight/internal/client"
 	"github.com/alexg0/satmux-flight/internal/config"
+	"github.com/alexg0/satmux-flight/internal/hiddify"
 	"github.com/alexg0/satmux-flight/internal/route"
 )
 
@@ -77,6 +78,11 @@ func writePIDFile(path string, pid int) error {
 // started at the recorded time. A record without a start time proves nothing and returns 0.
 func procOwned(path string, markers ...string) int {
 	pid, start := readProc(path)
+	return ownedProc(pid, start, markers...)
+}
+
+// ownedProc is procOwned for a record already read.
+func ownedProc(pid int, start string, markers ...string) int {
 	if start == "" || !pidIs(pid, markers...) || procStart(pid) != start {
 		return 0
 	}
@@ -130,7 +136,20 @@ func daemonPID(cfg *config.Config) int { return daemonPIDAt(cfg, httpAddr(cfg)) 
 // daemonPIDAt looks for the supervisor listening on http. The listener address is part of the identity:
 // another instance of this program on other ports is not this session's supervisor.
 func daemonPIDAt(cfg *config.Config, http string) int {
-	return procOwned(stPath(cfg, "client.pid"), "_daemon", "--http "+http)
+	s := readSession(cfg.Paths.State)
+	if s == nil || s.Daemon == nil {
+		return 0
+	}
+	return ownedProc(s.Daemon.PID, s.Daemon.Start, "_daemon", "--http "+http)
+}
+
+// clientPID is the process that holds the proxy ports: the supervisor itself runs satmux's client, while
+// Hiddify's core is a child it started, recorded in client.child.
+func clientPID(cfg *config.Config) int {
+	if coreMode(cfg) {
+		return procOwned(stPath(cfg, "client.child"), hiddify.CoreMarkers(cfg.Int("http_port"))...)
+	}
+	return daemonPID(cfg)
 }
 
 // session is what `up` started, kept so `off`, `status` and the supervisor act on the target that was really
@@ -145,6 +164,18 @@ type session struct {
 	// Keep marks a failed start that did not confirm making its node: no teardown, timed or manual, may end the
 	// node through the backend, because it may be one that was found or whose creation is uncertain.
 	Keep bool `json:"keep,omitempty"`
+	// Daemon is the supervisor `up` started. Its start time tells it from a later process given the same pid.
+	Daemon *procRec `json:"daemon,omitempty"`
+	// Client is the identity of the running client (relay, key, ports, carriers, gh socket): a later `up` that
+	// asks for another one is refused until `off`.
+	Client string `json:"client,omitempty"`
+	// Deadline is when the supervisor turns everything off, in Unix seconds; 0 means none is armed.
+	Deadline int64 `json:"deadline,omitempty"`
+}
+
+type procRec struct {
+	PID   int    `json:"pid"`
+	Start string `json:"start"`
 }
 
 // pinKeys are the settings that decide which node a session lives on and how its client listens.
@@ -153,6 +184,14 @@ var pinKeys = []string{"backend", "port", "ssh.host", "ssh.dir", "ssh.binary", "
 
 // targetKeys are the pins that name the node itself; two sessions with different values here are different nodes.
 var targetKeys = []string{"backend", "port", "ssh.host", "ssh.dir", "manual.host", "manual.port"}
+
+// deadlineOf is the armed auto-off time in Unix seconds, or 0.
+func deadlineOf(cfg *config.Config) int64 {
+	if s := readSession(cfg.Paths.State); s != nil {
+		return s.Deadline
+	}
+	return 0
+}
 
 func sessionPath(state string) string { return filepath.Join(state, "session.json") }
 
@@ -192,6 +231,28 @@ func keptFlySession(s *session) bool {
 func sessionHeldOnTemp(state string) bool {
 	s, err := readSessionStrict(state)
 	return err != nil || s != nil && s.Keep && !keptFlySession(s)
+}
+
+// recordProc captures a process's pid and start time for the session record.
+func recordProc(pid int) (*procRec, error) {
+	start := procStart(pid)
+	if start == "" {
+		return nil, fmt.Errorf("cannot read the start time of process %d", pid)
+	}
+	return &procRec{PID: pid, Start: start}, nil
+}
+
+// updateSession changes the recorded session in place, so the fields a caller does not mean to touch survive.
+func updateSession(state string, change func(*session)) error {
+	s, err := readSessionStrict(state)
+	if err != nil {
+		return err
+	}
+	if s == nil {
+		return errors.New("there is no session record to update")
+	}
+	change(s)
+	return writeSession(state, s)
 }
 
 func writeSession(state string, s *session) error {
@@ -308,44 +369,59 @@ func (a *App) spawnReaper(cfg *config.Config) error {
 // stopDaemon asks the supervisor to stop (it stops the client too) and waits up to 5 s, then kills it. It
 // reports a supervisor that is still running afterwards, so `off` never claims a stop that failed.
 //
-// A supervisor blocked on the state lock (an auto-off racing a manual off) cannot stop its child, so the
-// child's own pid file is followed too, after the supervisor is gone and can no longer restart it.
+// A supervisor blocked on the state lock (an auto-off racing a manual off) cannot stop Hiddify's core, so the
+// core's own pid file is followed too, after the supervisor is gone and can no longer restart it.
 func stopDaemon(cfg *config.Config) error {
-	daemon := []string{"_daemon", "--http " + httpAddr(cfg)}
-	child := childMarkers(cfg)
-	for _, t := range []struct {
+	sess, err := readSessionStrict(cfg.Paths.State)
+	if err != nil {
+		return err
+	}
+	type record struct {
 		file    string
+		pid     int
+		start   string
 		markers []string
-	}{{"client.pid", daemon}, {"client.child", child}} {
-		pid, start, err := readProcStrict(stPath(cfg, t.file))
-		if err != nil {
-			return err
-		}
-		switch {
-		case pid <= 0:
-		case start == "":
+	}
+	var recs []record
+	if sess != nil && sess.Daemon != nil {
+		recs = append(recs, record{"the session record", sess.Daemon.PID, sess.Daemon.Start, []string{"_daemon", "--http " + httpAddr(cfg)}})
+	}
+	pid, start, err := readProcStrict(stPath(cfg, "client.child"))
+	if err != nil {
+		return err
+	}
+	if pid > 0 {
+		recs = append(recs, record{"client.child", pid, start, hiddify.CoreMarkers(cfg.Int("http_port"))})
+	}
+	for _, t := range recs {
+		if t.start == "" {
 			// Alive, with this tool's command line, but no recorded start time: it cannot be told apart from
 			// another instance, so it is neither signalled nor forgotten. A live process whose command line
 			// cannot be read is the same: unknown, not absent.
-			if pidAlive(pid) {
-				cmd, err := cmdOf(pid)
+			if pidAlive(t.pid) {
+				cmd, err := cmdOf(t.pid)
 				if err != nil {
-					return fmt.Errorf("cannot inspect process %d from the record %s; it was left running and the record kept", pid, t.file)
+					return fmt.Errorf("cannot inspect process %d from the record %s; it was left running and the record kept", t.pid, t.file)
 				}
 				if hasMarkers(cmd, t.markers) {
-					return fmt.Errorf("process %d looks like this session's %s but its identity was not recorded; stop it yourself, then run off again", pid, t.markers[0])
+					return fmt.Errorf("process %d looks like this session's %s but its identity was not recorded; stop it yourself, then run off again", t.pid, t.markers[0])
 				}
 			}
-		default:
-			// stopPID separates a process that is gone or is another one (nothing to do) from one that cannot be
-			// inspected (an error, with the records kept).
-			if err := stopPID(pid, start, t.markers...); err != nil {
-				return err
-			}
+			continue
+		}
+		// stopPID separates a process that is gone or is another one (nothing to do) from one that cannot be
+		// inspected (an error, with the records kept).
+		if err := stopPID(t.pid, t.start, t.markers...); err != nil {
+			return err
 		}
 	}
-	_ = os.Remove(stPath(cfg, "client.pid"))
 	_ = os.Remove(stPath(cfg, "client.child"))
+	if sess != nil && (sess.Daemon != nil || sess.Client != "") {
+		// A record that stays names a process that is gone, which every lookup checks, so a failed write is no
+		// reason to report the stop as failed.
+		sess.Daemon, sess.Client = nil, ""
+		_ = writeSession(cfg.Paths.State, sess)
+	}
 	return nil
 }
 
@@ -425,17 +501,17 @@ func listeners(addr string) ([]int, bool) {
 	return pids, true
 }
 
-// clientOwnsListeners is true when the supervisor's own client process listens on both proxy ports, so a
+// clientOwnsListeners is true when the client process (clientPID) listens on both proxy ports, so a
 // status answer or a fetch cannot come from another program that holds them. known is false where lsof is
 // missing; callers then rely on the other checks.
 func clientOwnsListeners(cfg *config.Config) (owns, known bool) {
-	child := procOwned(stPath(cfg, "client.child"), childMarkers(cfg)...)
+	owner := clientPID(cfg)
 	for _, addr := range []string{httpAddr(cfg), socksAddr(cfg)} {
 		pids, ok := listeners(addr)
 		if !ok {
 			return false, false
 		}
-		if child == 0 || !slices.Contains(pids, child) {
+		if owner == 0 || !slices.Contains(pids, owner) {
 			return false, true
 		}
 	}
