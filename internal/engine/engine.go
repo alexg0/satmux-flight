@@ -85,7 +85,7 @@ func RunClient(ctx context.Context, o ClientOptions) error {
 		return fmt.Errorf("start client: %w", err)
 	}
 	if o.GhSocket != "" {
-		stop, err := serveGh(o.GhSocket, c.HTTPAddr(), o.Log)
+		stop, err := ServeGh(o.GhSocket, c.HTTPAddr(), o.Log)
 		if err != nil {
 			return err
 		}
@@ -99,14 +99,9 @@ func RunClient(ctx context.Context, o ClientOptions) error {
 // ghTLS is nil in production, so GitHub's certificate is verified against the system roots. Tests set it.
 var ghTLS *tls.Config
 
-// serveGh answers gh's http_unix_socket. gh sends plain HTTP over the socket with the real host in the Host
-// header; each request is sent on as HTTPS through the local proxy, so TLS to GitHub is verified on the Mac.
-func serveGh(path, proxyAddr string, log *slog.Logger) (func(), error) {
-	return ServeGh(path, proxyAddr, log)
-}
-
-// ServeGh serves gh's socket in front of any local HTTP proxy, so a client that is not satmux's (Hiddify's core)
-// can carry gh too.
+// ServeGh answers gh's http_unix_socket. gh sends plain HTTP over the socket with the real host in the Host
+// header; each request is sent on as HTTPS through any local HTTP proxy (satmux's or Hiddify's core), so TLS to
+// GitHub is verified on the Mac.
 func ServeGh(path, proxyAddr string, log *slog.Logger) (func(), error) {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {

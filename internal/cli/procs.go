@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -434,7 +435,7 @@ func clientOwnsListeners(cfg *config.Config) (owns, known bool) {
 		if !ok {
 			return false, false
 		}
-		if child == 0 || !contains(pids, child) {
+		if child == 0 || !slices.Contains(pids, child) {
 			return false, true
 		}
 	}
@@ -457,15 +458,6 @@ func ownedStatus(cfg *config.Config) (st client.Status, verified bool, err error
 }
 
 const unverifiedNote = "the program answering could not be confirmed as this session's client (lsof is missing)"
-
-func contains(l []int, n int) bool {
-	for _, x := range l {
-		if x == n {
-			return true
-		}
-	}
-	return false
-}
 
 func httpAddr(cfg *config.Config) string { return fmt.Sprintf("127.0.0.1:%d", cfg.Int("http_port")) }
 

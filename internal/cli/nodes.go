@@ -71,12 +71,6 @@ func (n *NodesCmd) Run(a *App) error {
 	}
 	fmt.Fprintln(a.Err, f.SweepSummary())
 	in := bufio.NewReader(a.In)
-	// yes accepts only y or yes; one reader serves both questions so a second answer typed ahead is not lost.
-	yes := func() bool {
-		ans, _ := in.ReadString('\n')
-		s := strings.ToLower(strings.TrimSpace(ans))
-		return s == "y" || s == "yes"
-	}
 	if n.Delete {
 		if name, err := f.ExpiredProposal(ctx); err != nil {
 			return err
@@ -89,7 +83,7 @@ func (n *NodesCmd) Run(a *App) error {
 					again = "`node keep`"
 				}
 				fmt.Fprintf(a.Err, "Fly never showed %s, which an earlier create tried to make. Forget it, so %s may create a new app? [y/N] ", name, again)
-				ok = yes()
+				ok = readYes(in)
 			}
 			if ok {
 				if err := f.ForgetUnconfirmed(ctx, name); err != nil {
@@ -141,7 +135,7 @@ func (n *NodesCmd) Run(a *App) error {
 	}
 	if !n.Yes {
 		fmt.Fprintf(a.Err, "Delete %s? [y/N] ", strings.Join(left, ", "))
-		if !yes() {
+		if !readYes(in) {
 			return &exitError{backend.ExitUsage, fmt.Errorf("nothing deleted")}
 		}
 	}

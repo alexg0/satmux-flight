@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -87,4 +88,16 @@ type Backend interface {
 	Down(ctx context.Context, delay time.Duration) (string, error)
 	// Destroy deletes a node this tool created, now.
 	Destroy(ctx context.Context) error
+}
+
+// ShellQuote quotes s as one word for a POSIX shell.
+func ShellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+
+// LastLines returns the last n lines of s with surrounding whitespace trimmed, for error messages.
+func LastLines(s string, n int) string {
+	l := strings.Split(strings.TrimSpace(s), "\n")
+	if len(l) > n {
+		l = l[len(l)-n:]
+	}
+	return strings.Join(l, "\n")
 }

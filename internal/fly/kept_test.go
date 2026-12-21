@@ -585,11 +585,11 @@ func TestKeptStateListsRecordedAndForeignNodesApart(t *testing.T) {
 	if err != nil || len(nodes) != 0 || st.Recorded == nil || st.Recorded.App != k.App || !st.OnFly || len(st.Others) != 1 || st.Others[0] != "satmux-kept-sjc-aaaaaa" {
 		t.Errorf("%+v %+v %v", nodes, st, err)
 	}
-	if m := r.f.KeptMachine(context.Background(), k.App); m != "stopped" {
+	if m, _ := r.f.KeptMachineAndImage(context.Background(), k.App); m != "stopped" {
 		t.Errorf("machine %q", m)
 	}
 	t.Setenv("FAKE_FAIL", "machine list") // a failed machine query must not hide anything else
-	if m := r.f.KeptMachine(context.Background(), k.App); m != "unknown" {
+	if m, _ := r.f.KeptMachineAndImage(context.Background(), k.App); m != "unknown" {
 		t.Errorf("machine %q", m)
 	}
 }

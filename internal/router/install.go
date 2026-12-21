@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+
+	"github.com/alexg0/satmux-flight/internal/backend"
 )
 
 // Remote runs a shell command on the router with stdin, returning its output.
@@ -23,8 +25,6 @@ type SSH struct {
 	// Out, when set, also receives the remote command's output as it arrives, for commands that take a while.
 	Out io.Writer
 }
-
-func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
 // Run implements Remote. The script is one argument to the remote shell.
 func (s SSH) Run(ctx context.Context, stdin io.Reader, script string) (string, error) {
@@ -47,17 +47,9 @@ func (s SSH) Run(ctx context.Context, stdin io.Reader, script string) (string, e
 		if msg == "" {
 			msg = strings.TrimSpace(o.String())
 		}
-		return o.String(), fmt.Errorf("ssh %s: %w: %s", s.Host, err, lastLines(msg, 4))
+		return o.String(), fmt.Errorf("ssh %s: %w: %s", s.Host, err, backend.LastLines(msg, 4))
 	}
 	return o.String(), nil
-}
-
-func lastLines(s string, n int) string {
-	lines := strings.Split(strings.TrimSpace(s), "\n")
-	if len(lines) > n {
-		lines = lines[len(lines)-n:]
-	}
-	return strings.Join(lines, "\n")
 }
 
 // Info is what Probe learns about a router before anything is copied to it.
@@ -153,7 +145,7 @@ func Install(ctx context.Context, r Remote, info Info, p Payload, log func(strin
 		// The file replaces the live one only after the router's own sha256sum matches, so a damaged transfer
 		// never overwrites a working program, bundle or init script.
 		script := fmt.Sprintf(`umask 077; mkdir -p %[1]s && cat > %[2]s.new && chmod %[3]s %[2]s.new && got=$(sha256sum %[2]s.new | cut -d' ' -f1) && echo "$got" && [ "$got" = %[4]s ] && mv -f %[2]s.new %[2]s || { rm -f %[2]s.new; exit 1; }`,
-			quote(dir(path)), quote(path), mode, quote(want))
+			backend.ShellQuote(dir(path)), backend.ShellQuote(path), mode, backend.ShellQuote(want))
 		out, err := r.Run(ctx, bytes.NewReader(data), script)
 		if got := strings.TrimSpace(out); got != "" && got != want {
 			return fmt.Errorf("%s arrived with SHA-256 %s, not %s; the router's copy was left as it was", what, got, want)
@@ -217,7 +209,7 @@ case "$v" in *%[2]s) ;; *) echo "unexpected: $v" >&2; exit 1;; esac
 mkdir -p %[3]s
 mv -f %[1]s/x/usr/share/licenses/sing-box/LICENSE %[4]s
 mv -f %[1]s/x/usr/bin/sing-box %[5]s.new && mv -f %[5]s.new %[5]s
-echo ok`, stage, SingboxVersion, ConfDir, LicensePath, SingboxBin, quote(SHA256(payload)))
+echo ok`, stage, SingboxVersion, ConfDir, LicensePath, SingboxBin, backend.ShellQuote(SHA256(payload)))
 	out, err := r.Run(ctx, bytes.NewReader(payload), script)
 	if err != nil {
 		return fmt.Errorf("unpacking sing-box on the router: %w", err)
@@ -242,7 +234,7 @@ func Uninstall(ctx context.Context, r Remote, log func(string, ...any)) error {
 	log("removing satmux-flight, sing-box and the node bundle from the router")
 	var qs []string
 	for _, p := range rm {
-		qs = append(qs, quote(p))
+		qs = append(qs, backend.ShellQuote(p))
 	}
 	_, err := r.Run(ctx, nil, "rm -rf "+strings.Join(qs, " "))
 	return err

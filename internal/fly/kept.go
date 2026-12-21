@@ -1042,19 +1042,6 @@ func (f *Fly) keptStateFrom(rows [][2]string) KeptState {
 	return st
 }
 
-// KeptMachine names the kept machine's states for display. It is best effort: "unknown" when Fly cannot say,
-// so a failed machine query never hides anything else.
-func (f *Fly) KeptMachine(ctx context.Context, app string) string {
-	states, err := f.machineStates(ctx, app)
-	switch {
-	case err != nil:
-		return "unknown"
-	case len(states) == 0:
-		return "none"
-	}
-	return strings.Join(states, ",")
-}
-
 // ProbeKept opens a raw TCP connection to the kept node's relay port. Fly starts a stopped machine on it, so
 // this costs a few seconds of machine time.
 func ProbeKept(ctx context.Context, k KeptInfo, timeout time.Duration) error {

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,39 +36,41 @@ type Key struct {
 	Kind    Kind
 	Default string
 	Help    string
+	// Check, when set, validates a value of this key beyond its Kind and returns it normalized.
+	Check func(string) (string, error)
 }
 
 // Keys lists every setting in file order. Sections are the part of Name before the dot.
 var Keys = []Key{
-	{"backend", String, "fly", "fly | ssh | manual | the name of a satmux-flight-backend-<name> plugin"},
-	{"client", String, "satmux", "satmux | hiddify: what carries this computer's traffic; hiddify needs the fly backend and Hiddify installed"},
-	{"duration", String, "5h", "auto-off after this long, e.g. 90m, 5h, 2h30m"},
-	{"delete_after", String, "30m", "delete a throwaway node this long after `off`; 0 deletes at once; a kept node is deleted only at its own expiry (fly.kept_for)"},
-	{"port", Int, "8443", "port the relay listens on"},
-	{"carriers", Int, "4", "parallel connections to the relay"},
-	{"http_port", Int, "8118", "local HTTP proxy port"},
-	{"socks_port", Int, "1080", "local SOCKS5 port"},
-	{"fly.region", String, "auto", "auto, or one of iad sjc lhr fra sin nrt; auto picks the one nearest the internet exit"},
-	{"fly.kept_region", String, "auto", "region of the kept node `node keep` makes: auto, or a code such as lhr; used only when it is created"},
-	{"fly.kept_for", String, "168h", "how long a new kept node lives before it is deleted unless extended with `node extend`, e.g. 72h or 168h; at most 720h"},
-	{"fly.leftover_after", String, "24h", "delete a throwaway node this long after every machine in it stopped, whichever computer made it, when it is not this computer's current node; at least 1h, at most 720h"},
-	{"fly.org", String, "personal", "Fly organization that owns the node"},
-	{"fly.image", String, "", "relay image; empty uses the release image for this version, \"build\" builds one from SATMUX_FLIGHT_LINUX_BINARY"},
-	{"fly.memory_mb", Int, "256", "machine memory in MB"},
-	{"ssh.host", String, "", "user@host of a Linux server you run"},
-	{"ssh.dir", String, ".satmux-flight", "folder on the server for the relay and its key"},
-	{"ssh.binary", String, "", "Linux relay binary to copy when this machine is not Linux of the same architecture"},
-	{"manual.host", String, "", "host of a relay you run yourself"},
-	{"manual.port", Int, "8443", "port of that relay"},
-	{"router.host", String, "root@192.168.8.1", "user@host of the GL.iNet router that `router` commands manage, as ssh reaches it"},
-	{"router.lan", String, "br-lan", "the router's LAN bridge whose TCP goes through the relay"},
-	{"router.direct_domains", String, "", "comma-separated domain suffixes that bypass the relay, added to the built-in airline sign-in names"},
-	{"route.system", Bool, "true", "macOS system proxies on every service except Tailscale"},
-	{"route.git", Bool, "true", "git http.proxy while on"},
-	{"route.gh", Bool, "true", "gh through a local socket while on"},
-	{"route.launchd", Bool, "false", "launchd proxy environment variables while on"},
-	{"hiddify.mode", String, "app", "app | core, with client = hiddify: app imports the profile into the Hiddify app, which you connect (it covers every app); core runs Hiddify's own core as a local proxy, started and stopped by satmux-flight"},
-	{"hiddify.path", String, "", "where Hiddify is installed when it is not in the usual place: the Hiddify.app folder, or the core program (Hiddify Core's Hiddify, or HiddifyCli)"},
+	{"backend", String, "fly", "fly | ssh | manual | the name of a satmux-flight-backend-<name> plugin", nil},
+	{"client", String, "satmux", "satmux | hiddify: what carries this computer's traffic; hiddify needs the fly backend and Hiddify installed", oneOf("satmux", "hiddify")},
+	{"duration", String, "5h", "auto-off after this long, e.g. 90m, 5h, 2h30m", checkDuration(false, 0)},
+	{"delete_after", String, "30m", "delete a throwaway node this long after `off`; 0 deletes at once; a kept node is deleted only at its own expiry (fly.kept_for)", checkDuration(true, 0)},
+	{"port", Int, "8443", "port the relay listens on", intRange(1, 65535)},
+	{"carriers", Int, "4", "parallel connections to the relay", intRange(1, 64)},
+	{"http_port", Int, "8118", "local HTTP proxy port", intRange(1, 65535)},
+	{"socks_port", Int, "1080", "local SOCKS5 port", intRange(1, 65535)},
+	{"fly.region", String, "auto", "auto, or one of iad sjc lhr fra sin nrt; auto picks the one nearest the internet exit", nil},
+	{"fly.kept_region", String, "auto", "region of the kept node `node keep` makes: auto, or a code such as lhr; used only when it is created", nil},
+	{"fly.kept_for", String, "168h", "how long a new kept node lives before it is deleted unless extended with `node extend`, e.g. 72h or 168h; at most 720h", checkDuration(false, 0)},
+	{"fly.leftover_after", String, "24h", "delete a throwaway node this long after every machine in it stopped, whichever computer made it, when it is not this computer's current node; at least 1h, at most 720h", checkDuration(false, time.Hour)},
+	{"fly.org", String, "personal", "Fly organization that owns the node", nil},
+	{"fly.image", String, "", "relay image; empty uses the release image for this version, \"build\" builds one from SATMUX_FLIGHT_LINUX_BINARY", nil},
+	{"fly.memory_mb", Int, "256", "machine memory in MB", intRange(128, 16384)},
+	{"ssh.host", String, "", "user@host of a Linux server you run", nil},
+	{"ssh.dir", String, ".satmux-flight", "folder on the server for the relay and its key", nil},
+	{"ssh.binary", String, "", "Linux relay binary to copy when this machine is not Linux of the same architecture", nil},
+	{"manual.host", String, "", "host of a relay you run yourself", nil},
+	{"manual.port", Int, "8443", "port of that relay", intRange(1, 65535)},
+	{"router.host", String, "root@192.168.8.1", "user@host of the GL.iNet router that `router` commands manage, as ssh reaches it", nil},
+	{"router.lan", String, "br-lan", "the router's LAN bridge whose TCP goes through the relay", nil},
+	{"router.direct_domains", String, "", "comma-separated domain suffixes that bypass the relay, added to the built-in airline sign-in names", nil},
+	{"route.system", Bool, "true", "macOS system proxies on every service except Tailscale", nil},
+	{"route.git", Bool, "true", "git http.proxy while on", nil},
+	{"route.gh", Bool, "true", "gh through a local socket while on", nil},
+	{"route.launchd", Bool, "false", "launchd proxy environment variables while on", nil},
+	{"hiddify.mode", String, "app", "app | core, with client = hiddify: app imports the profile into the Hiddify app, which you connect (it covers every app); core runs Hiddify's own core as a local proxy, started and stopped by satmux-flight", oneOf("app", "core")},
+	{"hiddify.path", String, "", "where Hiddify is installed when it is not in the usual place: the Hiddify.app folder, or the core program (Hiddify Core's Hiddify, or HiddifyCli)", nil},
 }
 
 var byName = func() map[string]*Key {
@@ -169,12 +172,6 @@ func Load(paths Paths, getenv func(string) string, flags map[string]string) (*Co
 	return c, c.FileErr
 }
 
-// ranges bound the integer settings: ports must be usable, and the rest sensible.
-var ranges = map[string][2]int{
-	"port": {1, 65535}, "http_port": {1, 65535}, "socks_port": {1, 65535}, "manual.port": {1, 65535},
-	"carriers": {1, 64}, "fly.memory_mb": {128, 16384},
-}
-
 // validate checks s as a value of k, and returns it normalized (an integer without a sign or leading zeros).
 func validate(k Key, s string) (string, error) {
 	switch k.Kind {
@@ -183,38 +180,50 @@ func validate(k Key, s string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("%q is not a whole number", s)
 		}
-		if r, ok := ranges[k.Name]; ok && (n < r[0] || n > r[1]) {
-			return "", fmt.Errorf("%d is outside %d to %d", n, r[0], r[1])
-		}
-		return strconv.Itoa(n), nil
+		s = strconv.Itoa(n)
 	case Bool:
 		if s != "true" && s != "false" {
 			return "", fmt.Errorf("%q must be true or false", s)
 		}
-	case String:
-		switch k.Name {
-		case "client":
-			if s != "satmux" && s != "hiddify" {
-				return "", fmt.Errorf("%q must be satmux or hiddify", s)
-			}
-		case "hiddify.mode":
-			if s != "app" && s != "core" {
-				return "", fmt.Errorf("%q must be app or core", s)
-			}
-		}
-		if k.Name == "duration" || k.Name == "delete_after" || k.Name == "fly.kept_for" || k.Name == "fly.leftover_after" {
-			d, err := duration.Parse(s, k.Name == "delete_after")
-			if err != nil {
-				return "", err
-			}
-			// Throwaway nodes stop themselves whenever they are idle, so a short value would delete a node that
-			// another computer is still using between connections.
-			if k.Name == "fly.leftover_after" && d < time.Hour {
-				return "", fmt.Errorf("%q is shorter than 1h", s)
-			}
-		}
+	}
+	if k.Check != nil {
+		return k.Check(s)
 	}
 	return s, nil
+}
+
+func oneOf(allowed ...string) func(string) (string, error) {
+	return func(s string) (string, error) {
+		if !slices.Contains(allowed, s) {
+			return "", fmt.Errorf("%q must be %s", s, strings.Join(allowed, " or "))
+		}
+		return s, nil
+	}
+}
+
+// intRange bounds an integer setting: ports must be usable, and the rest sensible.
+func intRange(lo, hi int) func(string) (string, error) {
+	return func(s string) (string, error) {
+		if n, _ := strconv.Atoi(s); n < lo || n > hi {
+			return "", fmt.Errorf("%d is outside %d to %d", n, lo, hi)
+		}
+		return s, nil
+	}
+}
+
+// checkDuration parses a duration setting. Throwaway nodes stop themselves whenever they are idle, so a
+// minimum on fly.leftover_after keeps it from deleting a node another computer uses between connections.
+func checkDuration(zeroOK bool, min time.Duration) func(string) (string, error) {
+	return func(s string) (string, error) {
+		d, err := duration.Parse(s, zeroOK)
+		if err != nil {
+			return "", err
+		}
+		if d < min {
+			return "", fmt.Errorf("%q is shorter than %s", s, min)
+		}
+		return s, nil
+	}
 }
 
 // Get returns the raw value of key.
@@ -241,8 +250,6 @@ func readFile(path string) (map[string]string, []string, error) {
 	}
 	return out, unknown, nil
 }
-
-func readFile2(text string) (map[string]string, []string, error) { return parse([]byte(text)) }
 
 func parse(b []byte) (map[string]string, []string, error) {
 	var raw map[string]any
@@ -282,7 +289,7 @@ func Init(path string, force bool) error {
 	if _, err := os.Stat(path); err == nil && !force {
 		return fmt.Errorf("%s already exists (use --force to replace it)", path)
 	}
-	return write(path, nil, true)
+	return writeDefaults(path)
 }
 
 // Set records key=value in the file, creating it if needed, and leaves every other line of an existing file
@@ -397,7 +404,7 @@ func editLines(text, key, newLine string) (string, error) {
 		}
 	}
 	if found < 0 {
-		if cur2, _, err := readFile2(strings.Join(lines, "\n")); err == nil {
+		if cur2, _, err := parse([]byte(strings.Join(lines, "\n"))); err == nil {
 			if _, present := cur2[key]; present {
 				return "", fmt.Errorf("%s is written in a form `config set` cannot edit in place; change it by hand", key)
 			}
@@ -527,22 +534,12 @@ func writeFile(path string, data []byte) error {
 	return os.Rename(tmp, path)
 }
 
-// write renders a whole file: Init writes every default, commented.
-func write(path string, vals map[string]string, all bool) error {
+// writeDefaults renders a whole file: every default, commented.
+func writeDefaults(path string) error {
 	var b bytes.Buffer
-	b.WriteString(header(all))
+	b.WriteString(header(true))
 	section := ""
 	for _, k := range Keys {
-		v, set := vals[k.Name], false
-		if _, ok := vals[k.Name]; ok && v != k.Default {
-			set = true
-		}
-		if !all && !set {
-			continue
-		}
-		if all {
-			v = k.Default
-		}
 		sec, leaf, dotted := strings.Cut(k.Name, ".")
 		if !dotted {
 			sec, leaf = "", k.Name
@@ -553,11 +550,7 @@ func write(path string, vals map[string]string, all bool) error {
 			}
 			section = sec
 		}
-		line := fmt.Sprintf("%s = %s", leaf, tomlValue(k, v))
-		if all {
-			line += "  # " + k.Help
-		}
-		b.WriteString(line + "\n")
+		fmt.Fprintf(&b, "%s = %s  # %s\n", leaf, tomlValue(k, k.Default), k.Help)
 	}
 	return writeFile(path, b.Bytes())
 }

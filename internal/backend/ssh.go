@@ -54,8 +54,6 @@ func (s *SSH) dir() string {
 	return s.Dir
 }
 
-func q(x string) string { return "'" + strings.ReplaceAll(x, "'", `'\''`) + "'" }
-
 // run runs a remote shell command with stdin.
 func (s *SSH) run(ctx context.Context, stdin io.Reader, script string) (string, error) {
 	args := append([]string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=20"}, s.Opts...)
@@ -70,7 +68,7 @@ func (s *SSH) run(ctx context.Context, stdin io.Reader, script string) (string, 
 		if strings.Contains(msg, "Could not resolve") || strings.Contains(msg, "timed out") || strings.Contains(msg, "Connection refused") || strings.Contains(msg, "No route") {
 			code = ExitNetwork
 		}
-		return o.String(), Errf(code, "check that `ssh "+s.Host+"` works without a password prompt", "ssh %s: %s", s.Host, lastLines(msg+"\n"+o.String(), 4))
+		return o.String(), Errf(code, "check that `ssh "+s.Host+"` works without a password prompt", "ssh %s: %s", s.Host, LastLines(msg+"\n"+o.String(), 4))
 	}
 	return o.String(), nil
 }
@@ -181,7 +179,7 @@ func (s *SSH) up(ctx context.Context, key string, started *bool) (Endpoint, erro
 	if err != nil {
 		return Endpoint{}, Errf(ExitUsage, "", "cannot read %s: %v", bin, err)
 	}
-	d, port := q(s.dir()), strconv.Itoa(s.Port)
+	d, port := ShellQuote(s.dir()), strconv.Itoa(s.Port)
 	want := sha(bb) + "-" + sha([]byte(key))
 
 	have, _ := s.run(ctx, nil, "cat "+d+"/version 2>/dev/null; if "+aliveCmd(d, port)+"; then echo running; fi")
@@ -227,7 +225,7 @@ func (s *SSH) Status(ctx context.Context) (string, error) {
 	if err := s.configured(); err != nil {
 		return "", err
 	}
-	d := q(s.dir())
+	d := ShellQuote(s.dir())
 	out, err := s.run(ctx, nil, "if "+aliveCmd(d, strconv.Itoa(s.Port))+"; then echo running; else echo stopped; fi")
 	if err != nil {
 		return "", err
@@ -237,7 +235,7 @@ func (s *SSH) Status(ctx context.Context) (string, error) {
 
 // stop kills the relay and removes the key. The host and its other files are left alone.
 func (s *SSH) stop(ctx context.Context) error {
-	d := q(s.dir())
+	d := ShellQuote(s.dir())
 	_, err := s.run(ctx, nil, stopCmd(d, strconv.Itoa(s.Port)))
 	return err
 }
