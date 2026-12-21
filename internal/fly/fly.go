@@ -173,18 +173,10 @@ func (f *Fly) fail(what string, r result) *backend.Error {
 	case ClassifyLogin(t, r.err) == NoToken || ClassifyLogin(t, r.err) == Rejected:
 		return backend.Errf(backend.ExitLogin, "fly auth login", "%s: Fly login needed: %s", what, lastLine(t))
 	}
-	return backend.Errf(backend.ExitBackend, hint, "%s failed: %s", what, tail(t, 6))
+	return backend.Errf(backend.ExitBackend, hint, "%s failed: %s", what, backend.LastLines(t, 6))
 }
 
-func lastLine(s string) string { return tail(s, 1) }
-
-func tail(s string, n int) string {
-	l := strings.Split(strings.TrimSpace(s), "\n")
-	if len(l) > n {
-		l = l[len(l)-n:]
-	}
-	return strings.Join(l, "\n")
-}
+func lastLine(s string) string { return backend.LastLines(s, 1) }
 
 // LoginArgs is the command a person types to log in; satmux-flight offers it but never runs it unasked.
 func (f *Fly) LoginArgs() []string {
@@ -212,7 +204,7 @@ func (f *Fly) Check(ctx context.Context) error {
 	case Unreachable:
 		return backend.Errf(backend.ExitNetwork, "a stale satmux proxy or the Wi-Fi sign-in page can block Fly: run `satmux-flight doctor`", "Fly is unreachable: %s", lastLine(r.text()))
 	}
-	return backend.Errf(backend.ExitBackend, "", "fly auth whoami failed: %s", tail(r.text(), 4))
+	return backend.Errf(backend.ExitBackend, "", "fly auth whoami failed: %s", backend.LastLines(r.text(), 4))
 }
 
 // ---- state files

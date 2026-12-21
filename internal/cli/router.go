@@ -215,15 +215,13 @@ func (c *RouterUpCmd) Run(a *App) error {
 	ctx, cancel := ctxWithSignals()
 	defer cancel()
 	r := a.routerRemote(c.RouterTarget, cfg, a.Err)
-	if _, err := r.Run(ctx, nil, fmt.Sprintf("%s _router up --for %s", rt.SatmuxBin, quoteArg(d.String()))); err != nil {
+	if _, err := r.Run(ctx, nil, fmt.Sprintf("%s _router up --for %s", rt.SatmuxBin, backend.ShellQuote(d.String()))); err != nil {
 		return &exitError{backend.ExitBackend, fmt.Errorf("router up failed; the router was left as it was: %w", err)}
 	}
 	a.eventLog(cfg, "router up for "+d.String())
 	a.printf("router mode is on for %s. Run `satmux-flight router off` to stop it earlier.", d)
 	return nil
 }
-
-func quoteArg(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
 // RouterOffCmd turns router mode off.
 type RouterOffCmd struct{ RouterTarget }

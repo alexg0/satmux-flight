@@ -61,17 +61,9 @@ func (p *Plugin) run(ctx context.Context, stdin, secret string, verb string, arg
 		if msg == "" {
 			msg = strings.TrimSpace(clean(out.String()))
 		}
-		return clean(out.String()), Errf(code, "", "backend %s %s failed: %s", p.PluginName, verb, lastLines(msg, 5))
+		return clean(out.String()), Errf(code, "", "backend %s %s failed: %s", p.PluginName, verb, LastLines(msg, 5))
 	}
 	return clean(out.String()), nil
-}
-
-func lastLines(s string, n int) string {
-	l := strings.Split(strings.TrimSpace(s), "\n")
-	if len(l) > n {
-		l = l[len(l)-n:]
-	}
-	return strings.Join(l, "\n")
 }
 
 func (p *Plugin) Check(ctx context.Context) error { _, err := p.run(ctx, "", "", "check"); return err }
@@ -92,7 +84,7 @@ func ParseEndpoint(out string) (Endpoint, error) {
 	last := strings.TrimSpace(lines[len(lines)-1])
 	f := strings.Fields(last)
 	if (len(f) != 4 && len(f) != 5) || f[0] != "ENDPOINT" || len(f) == 5 && f[4] != "new" {
-		return Endpoint{}, Errf(ExitBackend, "", "the backend's last line must be ENDPOINT <host> <port> <id> [new]; got %q", lastLines(last, 1))
+		return Endpoint{}, Errf(ExitBackend, "", "the backend's last line must be ENDPOINT <host> <port> <id> [new]; got %q", LastLines(last, 1))
 	}
 	port, err := strconv.Atoi(f[2])
 	if err != nil || port < 1 || port > 65535 {
@@ -108,7 +100,7 @@ func (p *Plugin) Status(ctx context.Context) (string, error) {
 
 func (p *Plugin) Down(ctx context.Context, delay time.Duration) (string, error) {
 	out, err := p.run(ctx, "", "", "down", fmt.Sprintf("%ds", int(delay.Seconds())))
-	return strings.TrimSpace(lastLines(out, 1)), err
+	return strings.TrimSpace(LastLines(out, 1)), err
 }
 
 func (p *Plugin) Destroy(ctx context.Context) error {
