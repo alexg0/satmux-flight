@@ -211,6 +211,7 @@ included, as it was. The file is `~/.config/satmux-flight/config.toml`
 
 ```toml
 backend      = "fly"   # fly | ssh | manual | a plugin name
+client       = "satmux"  # satmux | hiddify (hiddify needs the fly backend)
 duration     = "5h"    # auto-off
 delete_after = "30m"   # after `off`
 port         = 8443
@@ -236,6 +237,10 @@ git     = true         # git http.proxy while on
 gh      = true         # gh through a local socket while on
 launchd = false        # launchd proxy variables, for GUI apps
 
+[hiddify]
+mode = "app"           # app | core
+path = ""              # where Hiddify is, if not in the usual place
+
 [router]
 host = "root@192.168.8.1"   # where `router` commands ssh
 lan = "br-lan"              # the LAN interface on the router
@@ -246,6 +251,37 @@ The relay key is `~/.config/satmux-flight/psk`, mode 0600, made on first `up`. S
 `~/.local/state/satmux-flight`. Delete the key file and the next `up` makes a new one; a throwaway node is then re-keyed, never
 duplicated. A kept node keeps its old key, so `up` makes a throwaway node instead until you `node import` the kept node's
 bundle.
+
+## Hiddify as the laptop's client
+
+`client = hiddify` (or `--client hiddify`, or `SATMUX_CLIENT=hiddify`) uses [Hiddify](https://hiddify.com) on the laptop
+in place of satmux's own client. It needs the fly backend; ssh, manual and plugin backends refuse it. Install Hiddify
+yourself (macOS: Hiddify.app in /Applications or ~/Applications; Linux: `HiddifyCli` on the PATH). satmux-flight never
+bundles it.
+
+On the fly backend every node, throwaway or kept, also runs a second machine with sing-box (the upstream image, as in
+"iPhone with Hiddify"): Shadowsocks 2022 with multiplexing on port 8444, stopped when idle and deleted with the app. The
+key is the same 0600 key file `phone enable` uses. This happens whatever the client, so the node can speak both
+protocols; a failure to add the machine fails `up` only when the client is hiddify.
+
+`up` writes a 0600 profile (multiplex `smux`, `max_connections` 4, `min_streams` 4) into a 0700 folder under the state
+folder, and then, by `hiddify.mode`:
+
+- **app** (default): `up` serves the profile once on a 127.0.0.1 URL, hands Hiddify a `hiddify://install-config` link to
+  it and opens the app. Press **Connect** in Hiddify. `up` waits for a connection on port 8444, then fetches a page
+  through it. satmux-flight changes none of Hiddify's settings and sets no system proxy. At `off` or auto-off, press
+  **Disconnect** in Hiddify; the node is deleted only after the connections end, so a connected app keeps a node (and
+  its cost, about 14 cents a day) running.
+- **core**: the supervisor runs Hiddify's own core (`Hiddify Core` inside the macOS app, `HiddifyCli` on Linux) with that
+  profile, in a 0700 folder under umask 077, with an HTTP and SOCKS5 port on `http_port`. The test fetch, routing of
+  system proxies, git and gh, auto-off and `off` work as with the satmux client. Quit the Hiddify app first: the core
+  needs its fixed local ports 17078 and 16756.
+
+`status` and `doctor` show the client, Hiddify's version and whether port 8444 on the node answers.
+
+Limits: this was built against Hiddify 5.9.15. The core's web-panel download, its IP lookups and its local clash API
+(127.0.0.1:16756) cannot be turned off by its settings in that version; satmux-flight turns off NTP and gives the
+panel a random secret. The GUI app's handling of a second profile with the same name was not exercised.
 
 ## The kept node
 
@@ -493,6 +529,9 @@ Start with `satmux-flight doctor`. Common cases:
 - Region `auto` asks `ipinfo.io` which network and city your traffic leaves from, which tells that service your current
   public IP address. Pin a region (`config set fly.region lhr`) to skip it. `doctor` makes the same lookup, and also asks
   Apple's `captive.apple.com` whether the Wi-Fi sign-in page has been passed.
+- With `client = hiddify`, Hiddify is a separate program with its own network behaviour. Its core downloads a web panel
+  and looks up your public IP address from third-party services, and its settings in 5.9.15 cannot stop either; the app
+  has its own settings and update checks. satmux-flight sets the core's NTP off and nothing in the app.
 - satmux-flight sends nothing else and has no telemetry.
 
 ## Development

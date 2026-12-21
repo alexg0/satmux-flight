@@ -419,6 +419,9 @@ func (f *Fly) upKept(ctx context.Context, rows [][2]string, key string) (ep back
 			return ep, false, e
 		}
 	}
+	if err := f.ensurePhone(ctx, k.App, ip); err != nil {
+		return ep, false, err
+	}
 	return backend.Endpoint{Host: ip, Port: keptPort, ID: k.App}, true, nil
 }
 

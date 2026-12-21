@@ -3,11 +3,13 @@ package fly
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/alexg0/satmux-flight/internal/backend"
 	"github.com/alexg0/satmux-flight/internal/phone"
 )
 
@@ -143,5 +145,84 @@ tcp        0      0 fdaa:0:1::2:44123       fdaa:0:1::3:443         ESTABLISHED
 `
 	if n := CountConnections(out, 8444); n != 2 {
 		t.Errorf("CountConnections = %d, want 2", n)
+	}
+}
+
+// Intent (task goal): every node, throwaway or kept, gets the sing-box machine whatever the client: from the
+// pinned image, port 8444, stopping when idle, with its key staged on stdin, and without a second address.
+func TestEveryNodeGetsTheSingboxMachine(t *testing.T) {
+	r := newRig(t)
+	r.f.PhoneKey = phoneTestKey
+	ep, err := r.f.Up(context.Background(), testKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := r.phoneCalls("machine run")
+	for _, want := range []string{"machine run " + phone.Image, "-a " + ep.ID, "--name satmux-phone", "--port 8444:8444/tcp", "--autostop=stop", "--autostart"} {
+		if !strings.Contains(run, want) {
+			t.Errorf("machine run lacks %q:\n%s", want, run)
+		}
+	}
+	if strings.Contains(strings.Join(r.calls(), "\n"), phoneTestKey) {
+		t.Error("the sing-box key is in a flyctl argument list")
+	}
+	if r.count("ips allocate-v4") != 1 {
+		t.Errorf("the second machine must share the node's one address: %d allocations", r.count("ips allocate-v4"))
+	}
+	// A second start reuses the node and the machine: nothing is added twice.
+	if _, err := r.f.Up(context.Background(), testKey); err != nil {
+		t.Fatal(err)
+	}
+	if r.count("machine run") != 1 {
+		t.Errorf("a second start added another machine: %d runs", r.count("machine run"))
+	}
+}
+
+// Intent (task goal): a node made without a key for the second machine (an older start) gets none, and the relay
+// alone is what the start needs.
+func TestNoSingboxMachineWithoutAKey(t *testing.T) {
+	r := newRig(t)
+	if _, err := r.f.Up(context.Background(), testKey); err != nil {
+		t.Fatal(err)
+	}
+	if r.count("machine run") != 0 {
+		t.Errorf("a machine was added without a key: %v", r.calls())
+	}
+}
+
+// Intent (task goal): for Hiddify a node without the sing-box machine is useless, so a failure to add it fails
+// the start and the node is reported as made (so the caller ends it); for the satmux client it only warns.
+func TestSingboxMachineFailureFailsOnlyWhenRequired(t *testing.T) {
+	t.Setenv("FAKE_FAIL", "machine run")
+	r := newRig(t)
+	r.f.PhoneKey = phoneTestKey
+	var said []string
+	r.f.Log = func(f string, a ...any) { said = append(said, f) }
+	if _, err := r.f.Up(context.Background(), testKey); err != nil {
+		t.Fatalf("the satmux client does not need the machine, so the start must go on: %v", err)
+	}
+	if len(said) == 0 || !strings.Contains(strings.Join(said, "|"), "sing-box machine") {
+		t.Errorf("the failure was not reported: %v", said)
+	}
+	r2 := newRig(t)
+	r2.f.PhoneKey, r2.f.PhoneRequired = phoneTestKey, true
+	_, err := r2.f.Up(context.Background(), testKey)
+	var be *backend.Error
+	if err == nil || !errors.As(err, &be) || !be.Acquired {
+		t.Fatalf("a required machine that cannot be added must fail the start with the node marked made: %v", err)
+	}
+}
+
+// Intent (task goal): the kept node gets the machine too when a start reuses it.
+func TestKeptNodeGetsTheSingboxMachineWhenReused(t *testing.T) {
+	r := newRig(t)
+	k := r.keep()
+	r.f.PhoneKey = phoneTestKey
+	ep, err := r.f.Up(context.Background(), keptKey(t))
+	if err != nil || ep.ID != k.App {
+		t.Fatalf("up: %+v %v", ep, err)
+	}
+	if run := r.phoneCalls("machine run"); !strings.Contains(run, "-a "+k.App) || !strings.Contains(run, "--name satmux-phone") {
+		t.Errorf("the kept node got no sing-box machine:\n%v", r.calls())
 	}
 }

@@ -5,12 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"runtime"
 	"strings"
 	"time"
 
 	"github.com/alexg0/satmux-flight/internal/backend"
 	"github.com/alexg0/satmux-flight/internal/client"
+	"github.com/alexg0/satmux-flight/internal/config"
+	"github.com/alexg0/satmux-flight/internal/hiddify"
+	"github.com/alexg0/satmux-flight/internal/phone"
 	"github.com/alexg0/satmux-flight/internal/route"
 )
 
@@ -31,6 +35,61 @@ type statusOut struct {
 	LocalProxy       []string       `json:"local_proxies,omitempty"`
 	LocalProxyError  string         `json:"local_proxy_error,omitempty"` // some service's settings could not be read, so "none" is unknown
 	AutoOff          string         `json:"auto_off,omitempty"`
+	ClientKind       string         `json:"client_kind"`
+	Hiddify          *hiddifyStatus `json:"hiddify,omitempty"`
+}
+
+// hiddifyStatus is what status and doctor say about Hiddify when it is the client.
+type hiddifyStatus struct {
+	Mode          string `json:"mode"`
+	Version       string `json:"version"`
+	InstallError  string `json:"install_error,omitempty"`
+	Server        string `json:"server,omitempty"` // the node's sing-box port, host:8444
+	ServerAnswers bool   `json:"server_answers"`   // a connection to it was accepted
+	ServerError   string `json:"server_error,omitempty"`
+}
+
+// serverDialTimeout is how long status and doctor wait for a node's sing-box port: a stopped machine wakes on the
+// connection. Tests shorten it.
+var serverDialTimeout = 6 * time.Second
+
+// hiddifyInfo reads the install and, when a session is recorded, asks the node's sing-box port. Dialing the port
+// wakes a stopped machine, which a Hiddify session is using anyway.
+func hiddifyInfo(cfg *config.Config) *hiddifyStatus {
+	h := &hiddifyStatus{Mode: cfg.Get("hiddify.mode"), Version: "unknown"}
+	if in, err := hiddify.Locate(hiddifyEnv(), h.Mode, cfg.Get("hiddify.path")); err != nil {
+		h.InstallError = err.Error()
+	} else {
+		h.Version = in.Version
+	}
+	if sess := readSession(cfg.Paths.State); sess != nil && sess.Addr != "" {
+		if host, _, err := net.SplitHostPort(sess.Addr); err == nil {
+			h.Server = relayAddr(host, phone.Port)
+			c, derr := net.DialTimeout("tcp", h.Server, serverDialTimeout)
+			if derr != nil {
+				h.ServerError = derr.Error()
+			} else {
+				c.Close()
+				h.ServerAnswers = true
+			}
+		}
+	}
+	return h
+}
+
+func (h *hiddifyStatus) text(cfg *config.Config) string {
+	v := "Hiddify " + h.Version
+	if h.InstallError != "" {
+		v = "Hiddify NOT FOUND (" + h.InstallError + ")"
+	}
+	srv := "no node recorded"
+	switch {
+	case h.Server != "" && h.ServerAnswers:
+		srv = "server port " + h.Server + " answers"
+	case h.Server != "":
+		srv = "server port " + h.Server + " does not answer (" + h.ServerError + ")"
+	}
+	return fmt.Sprintf("%s, %s mode, %s", v, h.Mode, srv)
 }
 
 // Run prints status. It exits 0 whatever it finds: a missing client is a fact to report, not a failure.
@@ -41,6 +100,10 @@ func (s *StatusCmd) Run(a *App) error {
 	}
 	var o statusOut
 	o.Backend = cfg.Get("backend")
+	o.ClientKind = clientLabel(cfg)
+	if hiddifyClient(cfg) {
+		o.Hiddify = hiddifyInfo(cfg)
+	}
 	// With no readable record there are no pins: whatever answers on the default ports or whatever the default
 	// backend lists is not known to be this session's, so neither is read or presented as it.
 	if _, serr := readSessionStrict(cfg.Paths.State); serr != nil {
@@ -50,6 +113,8 @@ func (s *StatusCmd) Run(a *App) error {
 	// Neither the listener nor the backend is contacted: without pins there is no way to say which is this
 	// session's, and building a plugin backend would already run it.
 	if o.SessionUnknown != "" {
+	} else if appMode(cfg) {
+		// The Hiddify app is not this tool's process: whether it is connected is told by the node's port.
 	} else if st, verified, err := ownedStatus(cfg); err == nil {
 		o.Client = &st
 		if !verified {
@@ -94,6 +159,15 @@ func (s *StatusCmd) Run(a *App) error {
 	if o.SessionUnknown != "" {
 		fmt.Fprintf(w, "client:   UNKNOWN: the session record cannot be read (%s), so which client is this session's is not known\n", o.SessionUnknown)
 		fmt.Fprintf(w, "node:     UNKNOWN: no pins, so no backend is addressed. %s\n", unreadableHint(cfg))
+	} else if appMode(cfg) {
+		fmt.Fprintf(w, "client:   %s: %s\n", o.ClientKind, o.Hiddify.text(cfg))
+		fmt.Fprintln(w, "          connect and disconnect in the Hiddify app; `satmux-flight off` asks you to disconnect before it ends the node")
+	} else if o.Client != nil && coreMode(cfg) {
+		state := "UP"
+		if o.ClientUnverified != "" {
+			state = "UNVERIFIED (" + o.ClientUnverified + ")"
+		}
+		fmt.Fprintf(w, "client:   %s, %s on %s: %s\n", state, o.ClientKind, httpAddr(cfg), o.Hiddify.text(cfg))
 	} else if o.Client != nil {
 		c := o.Client
 		var rtts []string
@@ -115,6 +189,9 @@ func (s *StatusCmd) Run(a *App) error {
 		}
 	} else {
 		fmt.Fprintln(w, "client:   DOWN (start it with `satmux-flight up`)")
+		if o.Hiddify != nil {
+			fmt.Fprintf(w, "          %s: %s\n", o.ClientKind, o.Hiddify.text(cfg))
+		}
 	}
 	switch {
 	case o.SessionUnknown != "":

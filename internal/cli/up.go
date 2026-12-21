@@ -17,10 +17,13 @@ import (
 	"time"
 
 	"github.com/alexg0/satmux-flight/internal/backend"
+	"github.com/alexg0/satmux-flight/internal/client"
 	"github.com/alexg0/satmux-flight/internal/config"
 	"github.com/alexg0/satmux-flight/internal/duration"
 	"github.com/alexg0/satmux-flight/internal/fly"
+	"github.com/alexg0/satmux-flight/internal/hiddify"
 	"github.com/alexg0/satmux-flight/internal/keys"
+	"github.com/alexg0/satmux-flight/internal/phone"
 	"github.com/alexg0/satmux-flight/internal/route"
 )
 
@@ -44,6 +47,9 @@ func (u *UpCmd) Run(a *App) error {
 	}
 	cfg, err := a.load(extra)
 	if err != nil {
+		return err
+	}
+	if err := refuseHiddifyBackend(cfg); err != nil {
 		return err
 	}
 	dur, err := duration.Parse(cfg.Get("duration"), false)
@@ -75,7 +81,15 @@ func (u *UpCmd) Run(a *App) error {
 		p.Secret = key.Encode() // the key may be new, so the sanitizer built from the key file could be empty
 	}
 
-	routing := !u.Env && !u.NoRoute && macProxySettings
+	// The Hiddify app is a VPN the person switches on: nothing of this computer's settings is changed for it.
+	routing := !u.Env && !u.NoRoute && macProxySettings && !appMode(cfg)
+	var hid hiddify.Install
+	if hiddifyClient(cfg) {
+		// Found before anything is acquired, so a missing Hiddify never costs a node.
+		if hid, err = locateHiddify(cfg); err != nil {
+			return err
+		}
+	}
 	pins := pinsOf(cfg)
 	old, oldErr := readSessionStrict(cfg.Paths.State)
 	if oldErr != nil {
@@ -152,7 +166,11 @@ func (u *UpCmd) Run(a *App) error {
 		connectKey = keptClient
 	}
 	identFor := func(addr string) string {
-		return strings.Join([]string{addr, connectKey.Fingerprint(), httpAddr(cfg), socksAddr(cfg), cfg.Get("carriers"), ghSock}, "|")
+		parts := []string{addr, connectKey.Fingerprint(), httpAddr(cfg), socksAddr(cfg), cfg.Get("carriers"), ghSock}
+		if hiddifyClient(cfg) {
+			parts = append(parts, clientLabel(cfg))
+		}
+		return strings.Join(parts, "|")
 	}
 	const changedClient = "a client is already running with other settings (relay, key, ports or carriers); run `satmux-flight off`, then `up` again"
 	// A working client is compared before the backend is touched: an SSH backend would otherwise replace the
@@ -170,6 +188,11 @@ func (u *UpCmd) Run(a *App) error {
 	if routing || working && old.Routed {
 		if _, err := exec.LookPath("lsof"); err != nil {
 			return backend.Errf(backend.ExitClient, "install lsof, or use --env or --no-route", "cannot confirm which program holds the proxy ports without lsof, so this Mac will not be routed")
+		}
+	}
+	if coreMode(cfg) && !working {
+		if err := corePortsFree(); err != nil {
+			return err
 		}
 	}
 	if err := a.ensureLogin(ctx, cfg, be); err != nil {
@@ -191,6 +214,16 @@ func (u *UpCmd) Run(a *App) error {
 		// After a hold, an overdue scheduled delete is not run: the app is reused or left for review.
 		f.KeepOverdue = old != nil && old.Keep
 		f.Temp = useTemp
+		// Every node gets the sing-box machine, whichever client is used, so either client works with any node.
+		// The key is made here, under the state lock, and a start for Hiddify fails without the machine.
+		pk, madePK, perr := phone.LoadOrCreate(phone.KeyFile(cfg.Paths.Key))
+		if perr != nil {
+			return fmt.Errorf("sing-box key: %w", perr)
+		}
+		if madePK {
+			a.say(cfg, "made the sing-box key %s (mode 0600)", phone.KeyFile(cfg.Paths.Key))
+		}
+		f.PhoneKey, f.PhoneRequired = pk, hiddifyClient(cfg)
 		if working && keptFlySession(old) {
 			f.RenewKept = old.ID // a renewal never moves a running client to another node
 		}
@@ -225,8 +258,21 @@ func (u *UpCmd) Run(a *App) error {
 		// fails, so a changed setting needs an explicit `off` first.
 		return rollback(usageErr(changedClient))
 	}
+	var profile []byte
+	if hiddifyClient(cfg) {
+		pk, perr := phone.Load(phone.KeyFile(cfg.Paths.Key))
+		if perr != nil {
+			return rollback(fmt.Errorf("sing-box key: %w", perr))
+		}
+		if profile, err = writeHiddifyFiles(cfg, ep.Host, pk); err != nil {
+			return rollback(backend.Errf(backend.ExitClient, "", "could not write Hiddify's profile: %v", err))
+		}
+	}
 	if daemonPID(cfg) == 0 {
 		for _, p := range []string{httpAddr(cfg), socksAddr(cfg)} {
+			if appMode(cfg) {
+				break // nothing of ours listens in app mode
+			}
 			if l, err := net.Listen("tcp", p); err != nil {
 				return rollback(backend.Errf(backend.ExitClient, "stop whatever uses it or change http_port/socks_port",
 					"%s is already in use by another program, so the client could not start: %v", p, err))
@@ -244,14 +290,33 @@ func (u *UpCmd) Run(a *App) error {
 		_ = writePIDFile(stPath(cfg, "client.pid"), pid)
 		_ = os.WriteFile(stPath(cfg, "client.endpoint"), []byte(ident+"\n"), 0o600)
 	}
-	a.printf("waiting for carriers...")
-	if err := waitReady(ctx, cfg, addr, cfg.Int("carriers"), routing || working && old.Routed); err != nil {
-		return rollback(backend.Errf(backend.ExitClient, "see "+stPath(cfg, "client.log")+" or run `satmux-flight doctor`; the Mac's settings were left unchanged",
-			"the client did not connect to %s: %v", addr, err))
-	}
-	if err := testFetch(ctx, cfg); err != nil {
-		return rollback(backend.Errf(backend.ExitClient, "the Mac's settings were left unchanged; run `satmux-flight doctor`",
-			"test fetch through the relay failed: %v", err))
+	switch {
+	case appMode(cfg):
+		f, _ := be.(*fly.Fly)
+		if err := a.connectApp(ctx, cfg, hid, f, ep.ID, profile); err != nil {
+			return rollback(backend.Errf(backend.ExitClient, "nothing of this computer's settings was changed; press Connect in the Hiddify app and run `satmux-flight up` again, or use `--client satmux`",
+				"Hiddify did not connect through the node: %v", err))
+		}
+	case coreMode(cfg):
+		a.printf("waiting for Hiddify's core...")
+		if err := waitCore(ctx, cfg, routing || working && old.Routed); err != nil {
+			return rollback(backend.Errf(backend.ExitClient, "see "+stPath(cfg, "client.log")+" or run `satmux-flight doctor`; the Mac's settings were left unchanged",
+				"Hiddify's core did not start: %v", err))
+		}
+		if err := testFetch(ctx, cfg); err != nil {
+			return rollback(backend.Errf(backend.ExitClient, "the Mac's settings were left unchanged; run `satmux-flight doctor`",
+				"test fetch through Hiddify's core failed: %v", err))
+		}
+	default:
+		a.printf("waiting for carriers...")
+		if err := waitReady(ctx, cfg, addr, cfg.Int("carriers"), routing || working && old.Routed); err != nil {
+			return rollback(backend.Errf(backend.ExitClient, "see "+stPath(cfg, "client.log")+" or run `satmux-flight doctor`; the Mac's settings were left unchanged",
+				"the client did not connect to %s: %v", addr, err))
+		}
+		if err := testFetch(ctx, cfg); err != nil {
+			return rollback(backend.Errf(backend.ExitClient, "the Mac's settings were left unchanged; run `satmux-flight doctor`",
+				"test fetch through the relay failed: %v", err))
+		}
 	}
 
 	deadline := time.Now().Add(dur)
@@ -265,21 +330,25 @@ func (u *UpCmd) Run(a *App) error {
 	// preceded by a claim that the Mac is routed.
 	announce := func() {}
 	switch {
+	case appMode(cfg):
+		announce = func() {
+			a.say(cfg, "Hiddify is connected through the node: every app on this computer goes through it, and none of this computer's settings was changed. Press Disconnect in Hiddify to stop; `satmux-flight off` asks for that")
+		}
 	case working && old.Routed:
 		// The existing routing points at this same client and relay (the settings were compared before the
 		// renewal), so it stays exactly as it is.
 		announce = func() {
-			a.say(cfg, "renewed; this Mac keeps going through the relay (%d/%d carriers)", st.CarriersUp, len(st.Carriers))
+			a.say(cfg, "renewed; this Mac keeps going through the relay (%s)", carrierText(cfg, st))
 		}
 		routedNow, services = true, old.Services
 	case u.Env || !macProxySettings:
 		announce = func() {
-			a.say(cfg, "client up (%d/%d carriers). Export lines on stdout; satmux-flight off stops it.", st.CarriersUp, len(st.Carriers))
+			a.say(cfg, "client up (%s). Export lines on stdout; satmux-flight off stops it.", carrierText(cfg, st))
 			printEnv(a, cfg)
 		}
 	case u.NoRoute:
 		announce = func() {
-			a.say(cfg, "client up (%d/%d carriers); this Mac's settings were left unchanged", st.CarriersUp, len(st.Carriers))
+			a.say(cfg, "client up (%s); this Mac's settings were left unchanged", carrierText(cfg, st))
 		}
 	default:
 		opts := route.Options{
@@ -306,7 +375,7 @@ func (u *UpCmd) Run(a *App) error {
 			services = router(cfg, a).SavedServices()
 		}
 		announce = func() {
-			a.say(cfg, "satmux ON: this Mac now goes through the relay (%d/%d carriers)", st.CarriersUp, len(st.Carriers))
+			a.say(cfg, "satmux ON: this Mac now goes through the relay (%s)", carrierText(cfg, st))
 		}
 	}
 	// Routed is recorded only now that the settings are really changed, so recovery never takes a proxy that
@@ -318,6 +387,14 @@ func (u *UpCmd) Run(a *App) error {
 	}
 	a.say(cfg, "auto-off at %s (%s from now); stop early: satmux-flight off", deadline.Format("2006-01-02 15:04 MST"), dur.Round(time.Second))
 	return nil
+}
+
+// carrierText says how the client is doing in the words of whichever client it is.
+func carrierText(cfg *config.Config, st client.Status) string {
+	if coreMode(cfg) {
+		return "Hiddify's core on " + httpAddr(cfg)
+	}
+	return fmt.Sprintf("%d/%d carriers", st.CarriersUp, len(st.Carriers))
 }
 
 // upMode says whether this start uses a throwaway node. A renewal stays on the node the running client uses,
@@ -374,6 +451,9 @@ func (u *startUndo) rollback(cause error) error {
 	if err := stopDaemon(cfg); err != nil {
 		a.say(cfg, "could not stop the client (%v); run `satmux-flight off`", err)
 		return cause
+	}
+	if hiddifyClient(cfg) {
+		removeHiddifyFiles(cfg)
 	}
 	if !u.acquired {
 		for _, n := range []string{"deadline", "client.endpoint"} {
@@ -538,6 +618,9 @@ func waitReady(ctx context.Context, cfg *config.Config, addr string, want int, n
 // testFetch fetches a page through the client three times (a fresh node's address can take a few seconds to
 // route) before the Mac is pointed at it.
 func testFetch(ctx context.Context, cfg *config.Config) error {
+	if appMode(cfg) {
+		return directFetch(ctx) // the Hiddify app's VPN carries this program's own traffic, so no proxy is used
+	}
 	target := os.Getenv("SATMUX_FLIGHT_TEST_URL")
 	if target == "" {
 		target = "https://example.com/"

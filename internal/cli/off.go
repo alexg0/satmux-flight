@@ -41,6 +41,10 @@ func (o *OffCmd) Run(a *App) error {
 	if o.Now {
 		delay = 0
 	}
+	// With the Hiddify app, the node is not ended while Hiddify is still connected to it.
+	if proceed, err := a.awaitDisconnect(context.Background(), cfg, nil); err != nil || !proceed {
+		return err
+	}
 	_, err = a.teardown(context.Background(), cfg, delay, "manual", stopDaemon, nil)
 	return err
 }
@@ -115,6 +119,9 @@ func (a *App) teardown(ctx context.Context, cfg *config.Config, delay time.Durat
 	}
 	if err := stopClient(cfg); err != nil {
 		return true, backend.Errf(backend.ExitBackend, "run `satmux-flight off` again", "could not stop the client: %v", err)
+	}
+	if hiddifyClient(cfg) {
+		removeHiddifyFiles(cfg) // the profile and the core's built configuration hold the key
 	}
 	// Recovery from a lost saved-settings file needs a recorded session that routed the Mac, so a proxy on
 	// the same port that this tool never set is left alone. It also needs no client answering, and switches
@@ -205,7 +212,12 @@ func (a *App) release(cfg *config.Config) error {
 	return nil
 }
 
-func proxyPorts(cfg *config.Config) []int { return []int{cfg.Int("http_port"), cfg.Int("socks_port")} }
+func proxyPorts(cfg *config.Config) []int {
+	if coreMode(cfg) {
+		return []int{cfg.Int("http_port")}
+	}
+	return []int{cfg.Int("http_port"), cfg.Int("socks_port")}
+}
 
 // unreadableHint says how to recover from a session record that cannot be read. The record holds the hold and
 // the pins that tell this session's client and node from any other, so deleting it would let a retry fall back

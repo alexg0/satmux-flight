@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -18,6 +19,7 @@ import (
 	"github.com/alexg0/satmux-flight/internal/duration"
 	"github.com/alexg0/satmux-flight/internal/engine"
 	"github.com/alexg0/satmux-flight/internal/fly"
+	"github.com/alexg0/satmux-flight/internal/hiddify"
 	"github.com/alexg0/satmux-flight/internal/keys"
 )
 
@@ -54,12 +56,47 @@ func (d *DaemonCmd) Run(a *App) error {
 	args := append(a.globalArgs(), "_client", "--addr", d.Addr, "--carriers", strconv.Itoa(d.Carriers), "--http", d.HTTP, "--socks", d.SOCKS, "--gh-sock", d.GhSock)
 	var child *exec.Cmd
 	exited := make(chan error, 1)
+	// Hiddify's app is run by the person, so there is no client of ours to supervise: only the deadline.
+	// Hiddify's core replaces the satmux client; gh reaches it through the same socket, served here.
+	var coreBin string
+	if coreMode(cfg) {
+		in, err := locateHiddify(cfg)
+		if err != nil {
+			return err
+		}
+		coreBin = in.Core
+		if d.GhSock != "" {
+			stopGh, err := engine.ServeGh(d.GhSock, d.HTTP, log)
+			if err != nil {
+				return err
+			}
+			defer stopGh()
+		}
+	}
 	startChild := func() {
-		child = exec.Command(a.Self, args...)
-		child.Stdout, child.Stderr = os.Stderr, os.Stderr
-		if err := child.Start(); err != nil {
-			exited <- err
+		if appMode(cfg) {
 			return
+		}
+		if coreBin != "" {
+			dir := hiddifyDir(cfg)
+			child = exec.Command(coreBin, hiddify.CoreArgs(filepath.Join(dir, "profile.json"), filepath.Join(dir, "settings.json"), cfg.Int("http_port"))...)
+			child.Dir = dir
+			child.Stdout, child.Stderr = os.Stderr, os.Stderr
+			// What the core writes beside its settings, its built configuration with the key, must stay private.
+			old := syscall.Umask(0o077)
+			err := child.Start()
+			syscall.Umask(old)
+			if err != nil {
+				exited <- err
+				return
+			}
+		} else {
+			child = exec.Command(a.Self, args...)
+			child.Stdout, child.Stderr = os.Stderr, os.Stderr
+			if err := child.Start(); err != nil {
+				exited <- err
+				return
+			}
 		}
 		c := child
 		go func() { exited <- c.Wait() }()
@@ -99,6 +136,14 @@ func (d *DaemonCmd) Run(a *App) error {
 			return false
 		}
 		delay, _ := duration.Parse(scfg.Get("delete_after"), true)
+		// With the Hiddify app, ending the node while it is connected would cut the laptop off.
+		if proceed, err := a.awaitDisconnect(ctx, scfg, guard); err != nil {
+			log.Error("shutdown waits for Hiddify to disconnect", "err", err)
+			return false
+		} else if !proceed {
+			shutdownReason = ""
+			return false
+		}
 		ran, err := a.teardown(ctx, scfg, delay, shutdownReason, func(*config.Config) error { return killChild() }, guard)
 		if err != nil {
 			log.Error("shutdown failed; will retry", "err", err)
