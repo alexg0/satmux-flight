@@ -2,6 +2,7 @@ package fly
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/alexg0/satmux-flight/internal/backend"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -107,7 +109,7 @@ func TestKeepRegionAutoOrPinned(t *testing.T) {
 func TestKeepAdoptsOwnedAndRefusesForeign(t *testing.T) {
 	r := newRig(t)
 	k := r.keep()
-	if err := os.Remove(filepath.Join(r.f.dir(), "kept-app")); err != nil {
+	if err := r.f.update(func(s *state) { s.KeptApp = "" }); err != nil {
 		t.Fatal(err)
 	}
 	k2, created, err := r.f.Keep(context.Background(), keptKey(t))
@@ -126,7 +128,7 @@ func TestKeepAdoptsOwnedAndRefusesForeign(t *testing.T) {
 }
 
 // Intent (captain): off, the delayed delete, the overdue-node reaper and nodes --delete never delete a kept
-// node. The reaper case has an overdue destroy-at naming the kept app, the worst a damaged state file can say.
+// node. The reaper case has an overdue scheduled delete naming the kept app, the worst a damaged state file can say.
 func TestOffDelayedDeleteReaperAndLeftoversSkipKeptNode(t *testing.T) {
 	r := newRig(t)
 	k := r.keep()
@@ -158,14 +160,14 @@ func TestOffDelayedDeleteReaperAndLeftoversSkipKeptNode(t *testing.T) {
 	stillThere("Destroy")
 
 	due := time.Now().Add(-time.Hour).Unix()
-	r.f.writeFile("destroy-at", strings.Join([]string{itoa(due), k.App}, " "))
+	r.f.update(func(s *state) { s.Destroy = &destroy{At: due, App: k.App} })
 	r.now = time.Now()
 	if _, err := r.f.Reap(ctx); err != nil { // pending: the node's own expiry is still ahead
 		t.Errorf("reap: %v", err)
 	}
 	stillThere("Reap")
-	if _, err := os.Stat(filepath.Join(r.f.dir(), "destroy-at")); !os.IsNotExist(err) {
-		t.Error("the stale destroy-at naming a kept node was left to retry every minute")
+	if r.f.st().Destroy != nil {
+		t.Error("the stale scheduled delete naming a kept node was left to retry every minute")
 	}
 
 	nodes, err := r.f.Nodes(ctx)
@@ -406,23 +408,35 @@ func TestImportKeptRefusesAReplacementApp(t *testing.T) {
 	b := newRig(t)
 	sharedAccount(t, a, b)
 	err := importWith(b.f, bundle, "")
-	if err == nil || !strings.Contains(err.Error(), "id differs") || b.f.Kept() != nil || b.f.readFile("id-"+k.App) != "" || b.f.KeptClientKey() != "" {
+	if err == nil || !strings.Contains(err.Error(), "id differs") || b.f.Kept() != nil || b.f.idOf(k.App) != "" || b.f.KeptClientKey() != "" {
 		t.Errorf("err=%v kept=%v", err, b.f.Kept())
 	}
 }
 
-// lockedPointer makes the last record an import writes, the kept-app pointer, unwritable, so the import fails
-// after it has already overwritten the earlier ones.
-func lockedPointer(t *testing.T, r *rig, app string) {
+// readOnlyState seeds the state and then makes the state folder unwritable, so the next write to the state
+// fails while every read still works.
+func readOnlyState(t *testing.T, r *rig, seed func(*state)) {
 	t.Helper()
-	os.MkdirAll(r.f.dir(), 0o700)
-	r.f.writeFile("kept-app", app)
-	if err := os.Chmod(filepath.Join(r.f.dir(), "kept-app"), 0o400); err != nil {
+	if err := r.f.update(seed); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { os.Chmod(filepath.Join(r.f.dir(), "kept-app"), 0o600) })
-	if err := os.WriteFile(filepath.Join(r.f.dir(), "kept-app"), nil, 0o600); err == nil {
-		t.Skip("the file mode does not stop writes here (running as a user that ignores it)")
+	freezeState(t, r)
+}
+
+// freezeState is readOnlyState for a state that is already written.
+func freezeState(t *testing.T, r *rig) {
+	t.Helper()
+	unlock, err := r.f.lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	if err := os.Chmod(r.f.dir(), 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(r.f.dir(), 0o700) })
+	if _, err := os.Create(filepath.Join(r.f.dir(), "probe")); err == nil {
+		t.Skip("the folder mode does not stop writes here (running as a user that ignores it)")
 	}
 }
 
@@ -435,17 +449,17 @@ func TestFailedImportKeepsEveryEarlierRecord(t *testing.T) {
 	bundle := bundleFor(t, k, id, k.Host)
 	b := newRig(t)
 	sharedAccount(t, a, b)
-	lockedPointer(t, b, k.App)
-	b.f.writeFile("owned-apps", "satmux-temp-lax-abcdef")
-	b.f.writeFile("id-"+k.App, id)
-	b.f.writeFile("kept-key", "earlier-client-key")
+	readOnlyState(t, b, func(s *state) {
+		s.Owned = []string{"satmux-temp-lax-abcdef"}
+		s.KeptApp = k.App
+		put(&s.IDs, k.App, id)
+		s.KeptKey = "earlier-client-key"
+	})
 	if err := importWith(b.f, bundle, ""); err == nil {
-		t.Fatal("the import succeeded although its last record could not be written")
+		t.Fatal("the import succeeded although its records could not be written")
 	}
-	for name, want := range map[string]string{"owned-apps": "satmux-temp-lax-abcdef", "kept-app": k.App, "id-" + k.App: id, "kept-key": "earlier-client-key"} {
-		if got := b.f.readFile(name); got != want {
-			t.Errorf("%s = %q, want %q", name, got, want)
-		}
+	if got := b.f.st(); !slices.Equal(got.Owned, []string{"satmux-temp-lax-abcdef"}) || got.KeptApp != k.App || got.IDs[k.App] != id || got.KeptKey != "earlier-client-key" {
+		t.Errorf("the earlier records changed: %+v", got)
 	}
 }
 
@@ -483,7 +497,7 @@ func TestImportKeptStopsOnAnUnreadableRecord(t *testing.T) {
 	b := newRig(t)
 	sharedAccount(t, a, b)
 	os.MkdirAll(b.f.dir(), 0o700)
-	os.Mkdir(filepath.Join(b.f.dir(), "owned-apps"), 0o700)
+	os.WriteFile(filepath.Join(b.f.dir(), stateFile), []byte("{not json"), 0o600)
 	if err := importWith(b.f, bundle, ""); err == nil || b.f.KeptClientKey() != "" {
 		t.Errorf("an unreadable record did not stop the import: %v", err)
 	}
@@ -549,7 +563,7 @@ func TestUpReuseNeverAllocatesOrDeploys(t *testing.T) {
 // nodes cleanup) goes on, and keep refuses to make a second kept app.
 func TestKeptProposalDoesNotHoldTempNodes(t *testing.T) {
 	r := newRig(t)
-	r.f.writeFile(keptProposal, "satmux-kept-lhr-aaaaaa "+itoa(r.now.Unix()))
+	r.f.update(func(s *state) { st := r.f.stampNow("satmux-kept-lhr-aaaaaa"); s.KeptProposal = &st })
 	if _, _, err := r.f.Keep(context.Background(), keptKey(t)); err == nil || r.count("apps create") != 0 {
 		t.Fatalf("keep must wait on its own proposal: %v", err)
 	}
@@ -570,8 +584,8 @@ func TestInterruptedKeptCreateWritesTheKeptProposal(t *testing.T) {
 	if _, _, err := r.f.Keep(context.Background(), keptKey(t)); err == nil {
 		t.Fatal("expected the ambiguous create to fail")
 	}
-	if r.f.readFile(keptProposal) == "" || r.f.readFile("create-proposal") != "" {
-		t.Errorf("proposals: kept=%q temp=%q", r.f.readFile(keptProposal), r.f.readFile("create-proposal"))
+	if r.f.st().KeptProposal.name() == "" || r.f.st().CreateProposal.name() != "" {
+		t.Errorf("proposals: kept=%q temp=%q", r.f.st().KeptProposal.name(), r.f.st().CreateProposal.name())
 	}
 }
 
@@ -648,17 +662,16 @@ func TestFailedImportRestoresEveryOverwrittenRecord(t *testing.T) {
 	bundle := bundleFor(t, k, id, k.Host)
 	b := newRig(t)
 	sharedAccount(t, a, b)
-	lockedPointer(t, b, k.App)
-	b.f.writeFile("id-"+k.App, "older-id")
-	b.f.writeFile("key-"+k.App, "older-key-hash")
-	b.f.writeFile("kept-endpoint", "198.51.100.7 8443")
+	readOnlyState(t, b, func(s *state) {
+		put(&s.IDs, k.App, id)
+		put(&s.Keys, k.App, "older-key-hash")
+		s.KeptHost = "198.51.100.7"
+	})
 	if err := importWith(b.f, bundle, ""); err == nil {
 		t.Fatal("the import was expected to fail")
 	}
-	for n, want := range map[string]string{"id-" + k.App: "older-id", "key-" + k.App: "older-key-hash", "kept-endpoint": "198.51.100.7 8443"} {
-		if got := b.f.readFile(n); got != want {
-			t.Errorf("%s = %q, want %q", n, got, want)
-		}
+	if got := b.f.st(); got.IDs[k.App] != id || got.Keys[k.App] != "older-key-hash" || got.KeptHost != "198.51.100.7" {
+		t.Errorf("an overwritten record was not kept: %+v", got)
 	}
 }
 
@@ -667,17 +680,17 @@ func TestFailedImportRestoresEveryOverwrittenRecord(t *testing.T) {
 func TestKeepSettlesAProposalForAnAppItVerifiedAsItsOwn(t *testing.T) {
 	r := newRig(t)
 	k := r.keep()
-	os.Remove(filepath.Join(r.f.dir(), "kept-app"))
-	os.Remove(filepath.Join(r.f.dir(), "owned-apps")) // the create failed between recording the id and ownership
-	os.Remove(filepath.Join(r.f.dir(), lifecycleFile))
-	r.f.writeFile(keptProposal, k.App+" "+itoa(r.now.Unix()))
+	r.f.update(func(s *state) { s.KeptApp = "" })
+	r.f.update(func(s *state) { s.Owned = nil }) // the create failed between recording the id and ownership
+	r.f.update(func(s *state) { s.Lifecycle = nil })
+	r.f.update(func(s *state) { st := r.f.stampNow(k.App); s.KeptProposal = &st })
 	before := r.count("apps create")
 	got, _, err := r.f.Keep(context.Background(), keptKey(t))
 	if err != nil || got.App != k.App || r.count("apps create") != before {
 		t.Fatalf("keep: %+v %v (creates %d -> %d)", got, err, before, r.count("apps create"))
 	}
-	if !r.f.owned(k.App) || r.f.readFile(keptProposal) != "" || r.f.readFile("kept-app") != k.App {
-		t.Errorf("proposal=%q kept-app=%q", r.f.readFile(keptProposal), r.f.readFile("kept-app"))
+	if !r.f.owned(k.App) || r.f.st().KeptProposal.name() != "" || r.f.st().KeptApp != k.App {
+		t.Errorf("proposal=%q kept-app=%q", r.f.st().KeptProposal.name(), r.f.st().KeptApp)
 	}
 	if !got.Maker {
 		t.Error("the computer that made the app was not given its expiry authority when the create was settled")
@@ -689,7 +702,7 @@ func TestKeepSettlesAProposalForAnAppItVerifiedAsItsOwn(t *testing.T) {
 func TestForgetUnconfirmedClearsAKeptProposalOnlyWhenExpired(t *testing.T) {
 	r := newRig(t)
 	const ghost = "satmux-kept-lhr-aaaaaa"
-	r.f.writeFile(keptProposal, ghost+" "+itoa(r.now.Unix()))
+	r.f.update(func(s *state) { st := r.f.stampNow(ghost); s.KeptProposal = &st })
 	if name, err := r.f.ExpiredProposal(context.Background()); err != nil || name != "" {
 		t.Fatalf("a fresh proposal is expired: %q %v", name, err)
 	}
@@ -698,8 +711,8 @@ func TestForgetUnconfirmedClearsAKeptProposalOnlyWhenExpired(t *testing.T) {
 	if err != nil || name != ghost {
 		t.Fatalf("expired = %q %v", name, err)
 	}
-	if err := r.f.ForgetUnconfirmed(context.Background(), name); err != nil || r.f.readFile(keptProposal) != "" {
-		t.Errorf("forget: %v, proposal=%q", err, r.f.readFile(keptProposal))
+	if err := r.f.ForgetUnconfirmed(context.Background(), name); err != nil || r.f.st().KeptProposal.name() != "" {
+		t.Errorf("forget: %v, proposal=%q", err, r.f.st().KeptProposal.name())
 	}
 }
 
@@ -714,7 +727,7 @@ func TestKeptSnapshotRefusesAnIncompleteRecord(t *testing.T) {
 	if err != nil || got.App != k.App || got.Host != k.Host || id != "id-"+k.App {
 		t.Fatalf("snapshot %+v %q %v", got, id, err)
 	}
-	os.Remove(filepath.Join(r.f.dir(), "id-"+k.App))
+	r.f.update(func(s *state) { delete(s.IDs, k.App) })
 	if _, _, err := r.f.KeptSnapshot(); err == nil {
 		t.Error("a snapshot without a Fly id")
 	}
@@ -725,7 +738,7 @@ func TestKeptSnapshotRefusesAnIncompleteRecord(t *testing.T) {
 func TestUpRefreshesTheCachedKeptAddress(t *testing.T) {
 	r := newRig(t)
 	k := r.keep()
-	r.f.writeFile("kept-endpoint", "198.51.100.7 8443")
+	r.f.update(func(s *state) { s.KeptHost = "198.51.100.7" })
 	ep, err := r.f.Up(context.Background(), keptKey(t))
 	if err != nil || ep.Host != k.Host {
 		t.Fatalf("up: %+v %v", ep, err)
@@ -753,13 +766,8 @@ func TestRenewKeptFailsWhenTheNodeIsGone(t *testing.T) {
 func TestUpFailsWhenTheNewKeptAddressCannotBeRecorded(t *testing.T) {
 	r := newRig(t)
 	r.keep()
-	r.f.writeFile("kept-endpoint", "198.51.100.7 8443")
-	p := filepath.Join(r.f.dir(), "kept-endpoint")
-	os.Chmod(p, 0o400)
-	t.Cleanup(func() { os.Chmod(p, 0o600) })
-	if os.WriteFile(p, nil, 0o600) == nil {
-		t.Skip("the file mode does not stop writes here")
-	}
+	r.f.update(func(s *state) { s.KeptHost = "198.51.100.7" })
+	freezeState(t, r)
 	if _, err := r.f.Up(context.Background(), keptKey(t)); err == nil {
 		t.Error("up succeeded without recording the address it used")
 	}
@@ -930,52 +938,29 @@ func TestForgetNamesWhatWasShown(t *testing.T) {
 	}
 }
 
-// Intent (review): a forget that cannot remove every local record says so and can be run again, and a delete
-// that succeeded on Fly is never asked for twice because the local cleanup failed.
+// Intent (review): a forget that cannot write the state says so, removes nothing (the pointer and the Fly id
+// stay) and can be run again, and a delete that succeeded on Fly is never asked for twice because the local
+// cleanup failed.
 func TestIncompleteLocalCleanupIsReportedAndRetryable(t *testing.T) {
 	r := newRig(t)
-	k := r.keep()
+	r.keep()
 	app, id := r.f.KeptID()
-	// a directory where a record file should be makes its removal fail
-	marker := filepath.Join(r.f.dir(), lifecycleFile)
-	os.Remove(marker)
-	os.MkdirAll(filepath.Join(marker, "x"), 0o700)
+	freezeState(t, r)
 	err := r.f.ForgetKept(app, id)
-	if err == nil || !strings.Contains(err.Error(), "could not clear") || r.f.Kept() == nil {
+	if err == nil || !strings.Contains(err.Error(), "could not clear") || r.f.Kept() == nil || r.f.idOf(app) != id {
 		t.Fatalf("forget reported success over a record it could not remove: %v kept=%v", err, r.f.Kept())
 	}
-	os.RemoveAll(marker)
+	os.Chmod(r.f.dir(), 0o700)
 	if err := r.f.ForgetKept(app, id); err != nil || r.f.Kept() != nil {
 		t.Fatalf("retry: %v kept=%v", err, r.f.Kept())
 	}
 
 	r2 := newRig(t)
 	k2 := r2.keep()
-	m2 := filepath.Join(r2.f.dir(), lifecycleFile)
-	os.Remove(m2)
-	os.MkdirAll(filepath.Join(m2, "x"), 0o700)
+	freezeState(t, r2)
 	msg, err := r2.drop()
 	if err == nil || !strings.Contains(err.Error(), "deleted "+k2.App) || r2.count("apps destroy") != 1 || msg != "" {
 		t.Fatalf("drop over a stuck record: %q %v destroys=%d", msg, err, r2.count("apps destroy"))
-	}
-	_ = k
-}
-
-// Intent (reviewer finding): forget never removes the pointer while the Fly id is still recorded, so the same
-// command can finish.
-func TestForgetKeepsThePointerWhileTheIdCannotBeRemoved(t *testing.T) {
-	r := newRig(t)
-	r.keep()
-	app, id := r.f.KeptID()
-	idf := filepath.Join(r.f.dir(), "id-"+app)
-	os.Remove(idf)
-	os.MkdirAll(filepath.Join(idf, "x"), 0o700)
-	if err := r.f.forgetKept(app); err == nil {
-		t.Fatal("forget reported success over an id it could not remove")
-	}
-	_ = id
-	if a := r.f.readFile("kept-app"); a != app {
-		t.Errorf("the pointer was removed (%q) while the id record stayed", a)
 	}
 }
 
@@ -986,8 +971,10 @@ func TestInterruptedCreateKeepsItsProposalUntilTheMakerIsArmed(t *testing.T) {
 	// The state folder becomes read-only as soon as the create's id is recorded, which is just before the maker
 	// record is written (the first clock read after the create).
 	r.f.Now = func() time.Time {
-		if m, _ := filepath.Glob(filepath.Join(r.f.dir(), "id-satmux-kept-*")); len(m) > 0 {
-			os.Chmod(r.f.dir(), 0o500)
+		for app := range r.f.st().IDs {
+			if KeptNameRE.MatchString(app) {
+				os.Chmod(r.f.dir(), 0o500)
+			}
 		}
 		return r.now
 	}
@@ -997,7 +984,7 @@ func TestInterruptedCreateKeepsItsProposalUntilTheMakerIsArmed(t *testing.T) {
 	}
 	os.Chmod(r.f.dir(), 0o700)
 	r.f.Now = func() time.Time { return r.now }
-	if p, _ := r.f.stamped(keptProposal); p == "" {
+	if r.f.st().KeptProposal.name() == "" {
 		t.Fatal("the proposal was cleared before the maker record was written")
 	}
 	k, _, err := r.f.Keep(context.Background(), keptKey(t))
@@ -1009,15 +996,15 @@ func TestInterruptedCreateKeepsItsProposalUntilTheMakerIsArmed(t *testing.T) {
 	}
 }
 
-// Intent (captain): a kept app whose owned-apps entry is missing was not made by this computer, so keep
+// Intent (captain): a kept app whose ownership entry is missing was not made by this computer, so keep
 // refuses it rather than adopting it.
 func TestKeepDoesNotAdoptAKeptAppThisComputerDoesNotListAsOwned(t *testing.T) {
 	r := newRig(t)
 	k := r.keep()
-	os.Remove(filepath.Join(r.f.dir(), "kept-app"))
-	os.Remove(filepath.Join(r.f.dir(), "owned-apps"))
-	os.Remove(filepath.Join(r.f.dir(), lifecycleFile)) // an app this computer made always has its record; a foreign one has none
-	os.Remove(filepath.Join(r.f.dir(), "id-"+k.App))
+	r.f.update(func(s *state) { s.KeptApp = "" })
+	r.f.update(func(s *state) { s.Owned = nil })
+	r.f.update(func(s *state) { s.Lifecycle = nil }) // an app this computer made always has its record; a foreign one has none
+	r.f.update(func(s *state) { delete(s.IDs, k.App) })
 	if _, created, err := r.f.Keep(context.Background(), keptKey(t)); err == nil || created {
 		t.Errorf("adopted %s without an owned record: created=%v err=%v", k.App, created, err)
 	}
@@ -1060,7 +1047,7 @@ func TestMakerAuthorityIsBoundToTheFlyId(t *testing.T) {
 	if pending, err := r.f.Reap(context.Background()); r.count("apps destroy") != 0 {
 		t.Errorf("reap deleted an app it did not make: pending=%v err=%v", pending, err)
 	}
-	os.WriteFile(filepath.Join(r.f.dir(), "id-"+r.f.Kept().App), []byte("another\n"), 0o600)
+	r.f.update(func(s *state) { put(&s.IDs, r.f.Kept().App, "another") })
 	if r.f.Kept().Maker {
 		t.Error("a changed Fly id left the maker authority in place")
 	}
@@ -1313,7 +1300,7 @@ func TestImportAfterLosingOnlyThePointerKeepsTheMakersRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	extended := r.f.Kept().Expires
-	if err := os.Remove(filepath.Join(r.f.dir(), "kept-app")); err != nil {
+	if err := r.f.update(func(s *state) { s.KeptApp = "" }); err != nil {
 		t.Fatal(err)
 	}
 	if err := importWith(r.f, old, keptKey(t)); err != nil {
@@ -1335,29 +1322,31 @@ func TestImportRefusesAConflictingRecordWhenThePointerIsMissing(t *testing.T) {
 	k := r.keep()
 	_, id := r.f.KeptID()
 	b := bundleFor(t, k, id, k.Host)
-	if err := os.Remove(filepath.Join(r.f.dir(), "kept-app")); err != nil {
+	if err := r.f.update(func(s *state) { s.KeptApp = "" }); err != nil {
 		t.Fatal(err)
 	}
-	before := r.f.readFile(lifecycleFile)
-	if err := os.WriteFile(filepath.Join(r.f.dir(), "id-"+k.App), []byte("another\n"), 0o600); err != nil {
+	before := string(r.f.st().Lifecycle)
+	if err := r.f.update(func(s *state) { put(&s.IDs, k.App, "another") }); err != nil {
 		t.Fatal(err)
 	}
 	if err := importWith(r.f, b, keptKey(t)); err == nil || !strings.Contains(err.Error(), "different app") {
 		t.Errorf("an import replaced a record held for another Fly id: %v", err)
 	}
-	if r.f.readFile(lifecycleFile) != before {
+	if string(r.f.st().Lifecycle) != before {
 		t.Error("the lifecycle record changed")
 	}
 	// The same refusal when only the lifecycle record, not the id file, names another app.
-	if err := os.Remove(filepath.Join(r.f.dir(), "id-"+k.App)); err != nil {
+	if err := r.f.update(func(s *state) { delete(s.IDs, k.App) }); err != nil {
 		t.Fatal(err)
 	}
-	os.WriteFile(filepath.Join(r.f.dir(), lifecycleFile), []byte(`{"app":"`+k.App+`","id":"another","maker":true,"cleanup":1}`), 0o600)
-	before = r.f.readFile(lifecycleFile)
+	r.f.update(func(s *state) {
+		s.Lifecycle = json.RawMessage(`{"app":"` + k.App + `","id":"another","maker":true,"cleanup":1}`)
+	})
+	before = string(r.f.st().Lifecycle)
 	if err := importWith(r.f, b, keptKey(t)); err == nil || !strings.Contains(err.Error(), "lifecycle record") {
 		t.Errorf("an import replaced a lifecycle record held for another Fly id: %v", err)
 	}
-	if r.f.readFile(lifecycleFile) != before {
+	if string(r.f.st().Lifecycle) != before {
 		t.Error("the lifecycle record changed")
 	}
 }
@@ -1367,9 +1356,8 @@ func TestImportRefusesAConflictingRecordWhenThePointerIsMissing(t *testing.T) {
 func TestAnUnreadableLifecycleIsNeverTreatedAsAbsent(t *testing.T) {
 	r := newRig(t)
 	k := r.keep()
-	path := filepath.Join(r.f.dir(), lifecycleFile)
-	good := r.f.readFile(lifecycleFile)
-	if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
+	good := string(r.f.st().Lifecycle)
+	if err := r.f.update(func(s *state) { s.Lifecycle = json.RawMessage(`"{not json"`) }); err != nil {
 		t.Fatal(err)
 	}
 	if got := r.f.Kept(); got == nil || got.Damaged == nil || got.Maker {
@@ -1391,10 +1379,10 @@ func TestAnUnreadableLifecycleIsNeverTreatedAsAbsent(t *testing.T) {
 	if err := r.f.armExpiry(k.App); err == nil {
 		t.Error("a new maker record replaced an unreadable one")
 	}
-	if got := r.f.readFile(lifecycleFile); got != "{not json" {
+	if got := string(r.f.st().Lifecycle); got != `"{not json"` {
 		t.Errorf("the unreadable record was replaced: %q", got)
 	}
-	if err := os.WriteFile(path, []byte(good), 0o600); err != nil {
+	if err := r.f.update(func(s *state) { s.Lifecycle = json.RawMessage(good) }); err != nil {
 		t.Fatal(err)
 	}
 	if pending, err := r.f.Reap(context.Background()); err != nil || pending || r.count("apps destroy") != 1 {
@@ -1409,8 +1397,8 @@ func TestKeepAfterLosingOnlyThePointerNeverMakesASecondApp(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t)
 			k := r.keep()
-			before := r.f.readFile(lifecycleFile)
-			if err := os.Remove(filepath.Join(r.f.dir(), "kept-app")); err != nil {
+			before := string(r.f.st().Lifecycle)
+			if err := r.f.update(func(s *state) { s.KeptApp = "" }); err != nil {
 				t.Fatal(err)
 			}
 			if hide {
@@ -1421,7 +1409,7 @@ func TestKeepAfterLosingOnlyThePointerNeverMakesASecondApp(t *testing.T) {
 			if r.count("apps create") != 1 {
 				t.Fatalf("a second app was made:\n%s", strings.Join(r.calls(), "\n"))
 			}
-			if r.f.readFile(lifecycleFile) != before {
+			if string(r.f.st().Lifecycle) != before {
 				t.Error("the first app's lifecycle record was overwritten")
 			}
 			if r.f.Kept() == nil || r.f.Kept().App != k.App || !r.f.Kept().Maker {
@@ -1453,12 +1441,12 @@ func TestAnImporterWithTheSameFullKeyCannotKeepOrMoveTheDeadline(t *testing.T) {
 	if err := importWith(b.f, bundleFor(t, k, id, k.Host), keptKey(t)); err != nil {
 		t.Fatal(err)
 	}
-	before, calls := b.f.readFile(lifecycleFile), len(b.calls())
+	before, calls := string(b.f.st().Lifecycle), len(b.calls())
 	b.f.KeptFor = 24 * time.Hour
 	if _, _, err := b.f.Keep(context.Background(), keptKey(t)); err == nil || !strings.Contains(err.Error(), "not made by this computer") {
 		t.Errorf("an importer changed the node: %v", err)
 	}
-	if b.f.readFile(lifecycleFile) != before {
+	if string(b.f.st().Lifecycle) != before {
 		t.Error("the importer's record changed")
 	}
 	for _, c := range b.calls()[calls:] {
@@ -1473,7 +1461,9 @@ func TestAnImporterWithTheSameFullKeyCannotKeepOrMoveTheDeadline(t *testing.T) {
 func TestAConflictingLifecycleMakesTheExpiryUnknown(t *testing.T) {
 	r := newRig(t)
 	k := r.keep()
-	os.WriteFile(filepath.Join(r.f.dir(), lifecycleFile), []byte(`{"app":"`+k.App+`","id":"another","serving":1,"cleanup":1}`), 0o600)
+	r.f.update(func(s *state) {
+		s.Lifecycle = json.RawMessage(`{"app":"` + k.App + `","id":"another","serving":1,"cleanup":1}`)
+	})
 	if got := r.f.Kept(); got == nil || got.Damaged == nil || !got.Expires.IsZero() {
 		t.Fatalf("a conflicting record was not reported as unknown: %+v", got)
 	}
@@ -1494,12 +1484,12 @@ func TestAConflictingLifecycleMakesTheExpiryUnknown(t *testing.T) {
 func TestKeepRefusesAnUnreadableLifecycleWhenThePointerIsMissing(t *testing.T) {
 	r := newRig(t)
 	r.keep()
-	os.Remove(filepath.Join(r.f.dir(), "kept-app"))
-	os.WriteFile(filepath.Join(r.f.dir(), lifecycleFile), []byte("{not json"), 0o600)
+	r.f.update(func(s *state) { s.KeptApp = "" })
+	r.f.update(func(s *state) { s.Lifecycle = json.RawMessage(`"{not json"`) })
 	if _, _, err := r.f.Keep(context.Background(), keptKey(t)); err == nil || !strings.Contains(err.Error(), "no node was made or changed") {
 		t.Errorf("keep over an unreadable record with no pointer: %v", err)
 	}
-	if r.f.readFile("kept-app") != "" || r.count("apps create") != 1 {
+	if r.f.st().KeptApp != "" || r.count("apps create") != 1 {
 		t.Errorf("keep changed something:\n%s", strings.Join(r.calls(), "\n"))
 	}
 }
@@ -1511,7 +1501,7 @@ func TestReaperActsOnASurvivingRecordBeforeAnyKeepRetry(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t)
 			r.keep()
-			if err := os.Remove(filepath.Join(r.f.dir(), "kept-app")); err != nil {
+			if err := r.f.update(func(s *state) { s.KeptApp = "" }); err != nil {
 				t.Fatal(err)
 			}
 			if hide {
@@ -1530,7 +1520,9 @@ func TestReaperActsOnASurvivingRecordBeforeAnyKeepRetry(t *testing.T) {
 func TestKeepRefusesALifecycleRecordForAnInvalidAppName(t *testing.T) {
 	r := newRig(t)
 	os.MkdirAll(r.f.dir(), 0o700)
-	os.WriteFile(filepath.Join(r.f.dir(), lifecycleFile), []byte(`{"app":"not-a-kept-name","id":"x","maker":true,"cleanup":1}`), 0o600)
+	r.f.update(func(s *state) {
+		s.Lifecycle = json.RawMessage(`{"app":"not-a-kept-name","id":"x","maker":true,"cleanup":1}`)
+	})
 	if _, _, err := r.f.Keep(context.Background(), keptKey(t)); err == nil || r.count("apps create") != 0 {
 		t.Errorf("keep went on over a record for an invalid name: %v creates=%d", err, r.count("apps create"))
 	}
@@ -1547,17 +1539,17 @@ func TestJournalOnlyAppIsNeverAdoptedAsOneThisComputerMade(t *testing.T) {
 	if err := importWith(b.f, bundleFor(t, k, id, k.Host), keptKey(t)); err != nil {
 		t.Fatal(err)
 	}
-	os.Remove(filepath.Join(b.f.dir(), "kept-app"))
-	os.Remove(filepath.Join(b.f.dir(), lifecycleFile))
+	b.f.update(func(s *state) { s.KeptApp = "" })
+	b.f.update(func(s *state) { s.Lifecycle = nil })
 	calls := len(b.calls())
 	b.f.KeptFor = 24 * time.Hour
 	if _, _, err := b.f.Keep(context.Background(), keptKey(t)); err == nil {
 		t.Error("an imported app was adopted and set up")
 	}
-	if b.f.readFile(lifecycleFile) != "" {
+	if string(b.f.st().Lifecycle) != "" {
 		t.Error("a non-maker lifecycle record was created")
 	}
-	if p := b.f.readFile("kept-app"); p != "" {
+	if p := b.f.st().KeptApp; p != "" {
 		t.Errorf("the pointer was recreated for an app this computer did not make: %q", p)
 	}
 	for _, c := range b.calls()[calls:] {
@@ -1572,7 +1564,7 @@ func TestJournalOnlyAppIsNeverAdoptedAsOneThisComputerMade(t *testing.T) {
 func TestAMissingLifecycleFileMakesTheExpiryUnknown(t *testing.T) {
 	r := newRig(t)
 	r.keep()
-	os.Remove(filepath.Join(r.f.dir(), lifecycleFile))
+	r.f.update(func(s *state) { s.Lifecycle = nil })
 	if got := r.f.Kept(); got == nil || got.Damaged == nil || !got.Expires.IsZero() {
 		t.Fatalf("a missing record was not reported as unknown: %+v", got)
 	}
@@ -1636,13 +1628,15 @@ func TestAFirstDeadlineThatWasNeverConfirmedIsUnknownUntilKeepFinishesIt(t *test
 func TestRepairHintWithoutAPointerDoesNotOfferForget(t *testing.T) {
 	r := newRig(t)
 	os.MkdirAll(r.f.dir(), 0o700)
-	os.WriteFile(filepath.Join(r.f.dir(), lifecycleFile), []byte(`{"app":"not-a-kept-name","id":"x","maker":true,"cleanup":1}`), 0o600)
+	r.f.update(func(s *state) {
+		s.Lifecycle = json.RawMessage(`{"app":"not-a-kept-name","id":"x","maker":true,"cleanup":1}`)
+	})
 	_, _, err := r.f.Keep(context.Background(), keptKey(t))
 	var e *backend.Error
 	if !errors.As(err, &e) {
 		t.Fatalf("keep: %v", err)
 	}
-	if strings.Contains(e.Hint, "--forget") || !strings.Contains(e.Hint, lifecycleFile) {
+	if strings.Contains(e.Hint, "--forget") || !strings.Contains(e.Hint, stateFile) {
 		t.Errorf("hint: %q", e.Hint)
 	}
 }
@@ -1658,13 +1652,13 @@ func TestImportRefusesABundleWithNoExpiryAndKeepsTheWorkingImport(t *testing.T) 
 	if err := importWith(b.f, bundleFor(t, k, id, k.Host), keptKey(t)); err != nil {
 		t.Fatal(err)
 	}
-	before := b.f.readFile(lifecycleFile)
+	before := string(b.f.st().Lifecycle)
 	bad := bundleFor(t, k, id, k.Host)
 	bad.Expires = 0
 	if err := importWith(b.f, bad, keptKey(t)); err == nil || !strings.Contains(err.Error(), "no expiry") {
 		t.Fatalf("a bundle with no expiry was imported: %v", err)
 	}
-	if got := b.f.readFile(lifecycleFile); got != before {
+	if got := string(b.f.st().Lifecycle); got != before {
 		t.Errorf("the lifecycle record changed: %q -> %q", before, got)
 	}
 	if _, err := b.f.Up(context.Background(), keptKey(t)); err != nil {
@@ -1684,14 +1678,14 @@ func TestImportIdConflictWithoutAPointerGivesAdviceThatCanClearIt(t *testing.T) 
 	if err := importWith(b.f, bundleFor(t, k, id, k.Host), keptKey(t)); err != nil {
 		t.Fatal(err)
 	}
-	os.Remove(filepath.Join(b.f.dir(), "kept-app"))
+	b.f.update(func(s *state) { s.KeptApp = "" })
 	other := bundleFor(t, k, id+"-other", k.Host)
 	_, err := b.f.ImportKept(context.Background(), other, keptKey(t))
 	var e *backend.Error
 	if !errors.As(err, &e) {
 		t.Fatalf("import: %v", err)
 	}
-	if strings.Contains(e.Hint, "--forget") || strings.Contains(e.Hint, lifecycleFile) || !strings.Contains(e.Hint, "recorded here") {
+	if strings.Contains(e.Hint, "--forget") || strings.Contains(e.Hint, stateFile) || !strings.Contains(e.Hint, "recorded here") {
 		t.Errorf("hint: %q", e.Hint)
 	}
 }

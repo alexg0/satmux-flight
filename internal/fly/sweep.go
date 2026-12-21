@@ -2,7 +2,6 @@ package fly
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -26,8 +25,6 @@ const keptGrace = 24 * time.Hour
 // records.
 const deadlineKey = "satmux_expires"
 
-const sweepFile = "sweep-last"
-
 // SweepReport is what one pass of the collector did.
 type SweepReport struct {
 	At      time.Time
@@ -47,8 +44,8 @@ type sweepRecord struct {
 // anything deleted, and when. ok is false
 // when it never has, or the record cannot be read.
 func (f *Fly) LastSweep() (at time.Time, deleted []string, deletedAt time.Time, ok bool) {
-	var r sweepRecord
-	if json.Unmarshal([]byte(f.readFile(sweepFile)), &r) != nil || r.At == 0 {
+	r := f.st().Sweep
+	if r == nil || r.At == 0 {
 		return time.Time{}, nil, time.Time{}, false
 	}
 	if r.DeletedAt != 0 {
@@ -62,76 +59,6 @@ func (f *Fly) leftoverAfter() time.Duration {
 		return f.LeftoverAfter
 	}
 	return DefaultLeftoverAfter
-}
-
-// machineRecord is one machine as the collector needs it.
-type machineRecord struct {
-	ID, Name, State string
-	// StoppedAt is when the machine stopped; zero when its state is not stopped or flyctl gave no usable time.
-	StoppedAt time.Time
-	// Deadline is the machine's kept-node deadline in Unix seconds; DeadlineBad is set when the key is there
-	// but is not a positive number.
-	Deadline    int64
-	DeadlineBad bool
-}
-
-// stoppedAt reads when a stopped machine stopped: the time of its newest event, which must itself be the exit
-// event (type exit or status stopped). Any other newest event (a start, a restart, a launch) means the state and the history disagree, and the
-// time is then unknown rather than guessed.
-func stoppedAt(m map[string]any) time.Time {
-	evs, _ := m["events"].([]any)
-	var newest map[string]any
-	var newestAt float64
-	for _, e := range evs {
-		em, ok := e.(map[string]any)
-		if !ok {
-			return time.Time{}
-		}
-		em = lower(em)
-		ts, ok := em["timestamp"].(float64)
-		if !ok || ts <= 0 {
-			return time.Time{}
-		}
-		if newest == nil || ts > newestAt {
-			newest, newestAt = em, ts
-		}
-	}
-	if newest == nil || (str(newest, "type") != "exit" && str(newest, "status") != "stopped") {
-		return time.Time{}
-	}
-	if newestAt > 1e11 { // milliseconds; seconds would be a date before 1973 in this unit
-		return time.UnixMilli(int64(newestAt))
-	}
-	return time.Unix(int64(newestAt), 0)
-}
-
-// machineRecords reads the app's machines. An error means unknown, never "none".
-func (f *Fly) machineRecords(ctx context.Context, app string) ([]machineRecord, error) {
-	l, err := f.jsonList(ctx, "fly machine list", "machine", "list", "-a", app, "--json")
-	if err != nil {
-		return nil, err
-	}
-	var out []machineRecord
-	for _, m := range l {
-		r := machineRecord{ID: str(m, "id"), Name: str(m, "name"), State: str(m, "state")}
-		if r.State == "stopped" {
-			r.StoppedAt = stoppedAt(m)
-		}
-		if cfg, ok := m["config"].(map[string]any); ok {
-			if md, ok := cfg["metadata"].(map[string]any); ok {
-				if v, present := md[deadlineKey]; present {
-					s, _ := v.(string)
-					if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 0 {
-						r.Deadline = n
-					} else {
-						r.DeadlineBad = true
-					}
-				}
-			}
-		}
-		out = append(out, r)
-	}
-	return out, nil
 }
 
 // tempExpired reports whether every machine has been stopped for longer than the setting at now. A running
@@ -216,10 +143,10 @@ func (f *Fly) Sweep(ctx context.Context) (SweepReport, error) {
 			if app == cur { // by name: an id file that is missing here must not make the current node a leftover
 				continue
 			}
-			if p, _ := f.stamped("create-proposal"); p == app {
+			if f.st().CreateProposal.name() == app {
 				continue // this computer is still settling its own create
 			}
-			ms, merr := f.machineRecords(ctx, app)
+			ms, merr := f.listMachines(ctx, app)
 			if merr != nil {
 				rep.Left = append(rep.Left, fmt.Sprintf("%s: could not read its machines (%v)", app, lastLine(merr.Error())))
 				continue
@@ -248,8 +175,7 @@ func (f *Fly) Sweep(ctx context.Context) (SweepReport, error) {
 			out.Deleted, out.DeletedAt = prevApps, prev.Unix()
 		}
 	}
-	b, _ := json.Marshal(out)
-	if err := f.writeFile(sweepFile, string(b)); err != nil {
+	if err := f.update(func(s *state) { s.Sweep = &out }); err != nil {
 		f.logf("could not record that the leftover collector ran: %v", err)
 	}
 	return rep, nil
@@ -261,7 +187,7 @@ func (f *Fly) sweepKept(ctx context.Context, app, id string, rec *KeptInfo, now 
 	if id == "" {
 		return "Fly gave no id to confirm it, so it is left alone"
 	}
-	ms, err := f.machineRecords(ctx, app)
+	ms, err := f.listMachines(ctx, app)
 	if err != nil {
 		return "could not read its machines (" + lastLine(err.Error()) + ")"
 	}
@@ -306,7 +232,7 @@ func (f *Fly) sweepKept(ctx context.Context, app, id string, rec *KeptInfo, now 
 		return "not deleted (" + lastLine(f.fail("fly apps destroy", r).Error()) + ")"
 	}
 	f.logf("deleted %s, a day past its deadline", app)
-	if rec != nil && rec.App == app && f.readFile("id-"+app) == id {
+	if rec != nil && rec.App == app && f.idOf(app) == id {
 		if err := f.forgetKept(app); err != nil {
 			f.logf("deleted %s, but this computer could not clear its record: %v (`satmux-flight node drop --forget` clears it)", app, err)
 		}
@@ -318,7 +244,7 @@ func (f *Fly) sweepKept(ctx context.Context, app, id string, rec *KeptInfo, now 
 // read, so a machine that cannot take it is an error for the caller to weigh. With required, an app with no
 // relay machine to write to is an error too; without it (a node still being made) that is nothing to do.
 func (f *Fly) setDeadline(ctx context.Context, app string, at int64, required bool) error {
-	ms, err := f.machineRecords(ctx, app)
+	ms, err := f.listMachines(ctx, app)
 	if err != nil {
 		return err
 	}

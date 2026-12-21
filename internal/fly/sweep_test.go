@@ -2,6 +2,7 @@ package fly
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -177,14 +178,13 @@ func TestSweepClearsTheMakersRecordAfterDeletingItsKeptNode(t *testing.T) {
 	if _, err := r.f.Sweep(context.Background()); err != nil || len(r.destroyed()) != 0 {
 		t.Fatalf("an hour past the deadline is the maker's own deletion's time, not the collector's: %v %v", err, r.destroyed())
 	}
-	lc := filepath.Join(r.f.dir(), lifecycleFile)
-	good, _ := os.ReadFile(lc)
+	good := r.f.st().Lifecycle
 	r.now = deadline.Add(25 * time.Hour)
-	os.WriteFile(lc, []byte("{not json"), 0o600)
+	r.f.update(func(s *state) { s.Lifecycle = json.RawMessage(`"{not json"`) })
 	if rep, err := r.f.Sweep(context.Background()); err != nil || len(r.destroyed()) != 0 || len(rep.Left) != 1 {
 		t.Fatalf("an unreadable record must keep the node: %v %v %q", err, r.destroyed(), rep.Left)
 	}
-	os.WriteFile(lc, good, 0o600)
+	r.f.update(func(s *state) { s.Lifecycle = good })
 	if _, err := r.f.Sweep(context.Background()); err != nil || !equal(r.destroyed(), []string{k.App}) {
 		t.Fatalf("err=%v destroyed=%v", err, r.destroyed())
 	}
@@ -236,7 +236,7 @@ func TestSweepKeepsWhatLocalRecordsStillClaim(t *testing.T) {
 		t.Fatal(err)
 	}
 	os.WriteFile(filepath.Join(r.fake, "events-"+ep.ID), []byte(strconv.FormatInt(r.now.Add(-90*time.Hour).UnixMilli(), 10)), 0o600)
-	os.Remove(filepath.Join(r.f.dir(), "id-"+ep.ID))
+	r.f.update(func(s *state) { delete(s.IDs, ep.ID) })
 	if _, err := r.f.Sweep(context.Background()); err != nil || len(r.destroyed()) != 0 {
 		t.Fatalf("the current node was deleted without its id file: %v %v", err, r.destroyed())
 	}
@@ -244,7 +244,7 @@ func TestSweepKeepsWhatLocalRecordsStillClaim(t *testing.T) {
 	k := newRig(t)
 	kept := k.keep()
 	k.now = k.now.Add(10 * 24 * time.Hour)
-	os.Remove(filepath.Join(k.f.dir(), "kept-app"))
+	k.f.update(func(s *state) { s.KeptApp = "" })
 	if _, err := k.f.Sweep(context.Background()); err != nil || len(k.destroyed()) != 0 {
 		t.Fatalf("%s was deleted although this computer's lifecycle record still names it: %v %v", kept.App, err, k.destroyed())
 	}

@@ -252,10 +252,8 @@ func (c *ClientCmd) Run(a *App) error {
 	}
 	// On a computer that imported the kept node, a client for that node uses the imported client key.
 	if sess, serr := readSessionStrict(cfg.Paths.State); serr == nil && keptFlySession(sess) {
-		if b, rerr := os.ReadFile(fly.KeptClientKeyFile(cfg.Paths.State)); rerr == nil {
-			if kk, derr := keys.Decode(strings.TrimSpace(string(b))); derr == nil {
-				key = kk
-			}
+		if kk, derr := keys.Decode((&fly.Fly{StateDir: cfg.Paths.State}).KeptClientKey()); derr == nil {
+			key = kk
 		}
 	}
 	ep, err := key.Endpoint(c.Addr)

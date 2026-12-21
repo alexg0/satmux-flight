@@ -2,6 +2,7 @@ package fly
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,11 +15,7 @@ import (
 const oldPhone = "ghcr.io/sagernet/sing-box:v1.12.0"
 
 func (r *rig) lifecycleBytes() string {
-	b, err := os.ReadFile(filepath.Join(r.f.dir(), lifecycleFile))
-	if err != nil {
-		r.t.Fatal(err)
-	}
-	return string(b)
+	return string(r.f.st().Lifecycle)
 }
 
 // keptOnOlder makes a kept node with the sing-box machine on oldPhone and then moves this build to 0.1.1.
@@ -154,7 +151,7 @@ func TestUpdateKeptRefusesAnImporterAndADamagedRecord(t *testing.T) {
 	if _, err := r.f.UpdateKept(context.Background()); err == nil || !strings.Contains(err.Error(), "another computer") {
 		t.Errorf("importer: %v", err)
 	}
-	os.WriteFile(filepath.Join(r.f.dir(), lifecycleFile), []byte("{broken"), 0o600)
+	r.f.update(func(s *state) { s.Lifecycle = json.RawMessage(`"{not json"`) })
 	if _, err := r.f.UpdateKept(context.Background()); err == nil || !strings.Contains(err.Error(), "cannot be read") {
 		t.Errorf("damaged: %v", err)
 	}
