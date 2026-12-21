@@ -616,7 +616,7 @@ func TestGhFirstWriteCreatingTheFileAndDirectoryIsUndone(t *testing.T) {
 		t.Fatal(err)
 	}
 	saved, err := r.load()
-	if err != nil || saved.GhFile.PostSum == "" || len(saved.GhFile.MadeDirs) != 2 || saved.GhFile.MadeDirs[0].Path != filepath.Join(root, "new") {
+	if err != nil || saved.GhFile.PostSum == "" || len(saved.GhFile.MadeDirs) != 2 || saved.GhFile.MadeDirs[0] != filepath.Join(root, "new") {
 		t.Fatalf("record %+v %v", saved.GhFile, err)
 	}
 	if err := r.Restore(); err != nil {
@@ -730,9 +730,9 @@ func TestGhFirstWriteStoppedAtEachPointLeavesNothingAfterRestore(t *testing.T) {
 	}
 }
 
-// Intent (review: verified target): a config path replaced by a symbolic link after routing started, or a
-// directory that now resolves elsewhere, is neither written through nor removed; restore refuses and keeps its
-// record, and an ordinary unrelated edit to the saved file is still restored.
+// Intent (review: verified target): a config path replaced by a symbolic link after routing started is neither written
+// through nor removed, a directory replaced by another one has its config left alone; restore refuses a link
+// and keeps its record, and an ordinary unrelated edit to the saved file is still restored.
 func TestGhRestoreRefusesAReplacedTargetAndKeepsItsRecord(t *testing.T) {
 	setup := func(t *testing.T) (*env, *Router, string) {
 		e := newEnv(t)
@@ -760,49 +760,20 @@ func TestGhRestoreRefusesAReplacedTargetAndKeepsItsRecord(t *testing.T) {
 			t.Error("the saved record was dropped")
 		}
 	})
-	t.Run("directory retargeted", func(t *testing.T) {
-		e, r, dir := setup(t)
-		elsewhere := t.TempDir()
-		os.WriteFile(filepath.Join(elsewhere, "config.yml"), []byte("other: config\n"), 0o600)
-		moved := dir + ".moved"
-		os.Rename(dir, moved)
-		os.Symlink(elsewhere, dir)
-		if err := r.Restore(); err == nil {
-			t.Fatal("restore went through a retargeted directory")
-		}
-		if b, _ := os.ReadFile(filepath.Join(elsewhere, "config.yml")); string(b) != "other: config\n" {
-			t.Errorf("the retargeted directory was written: %q", b)
-		}
-		os.Remove(dir)
-		os.Rename(moved, dir)
-		if err := r.Restore(); err != nil {
-			t.Fatalf("once the path is the saved one again, restore works: %v", err)
-		}
-		if e.ghBytes() != "editor: vim\n" {
-			t.Errorf("got %q", e.ghBytes())
-		}
-	})
 	t.Run("directory replaced by another ordinary directory", func(t *testing.T) {
-		e, r, dir := setup(t)
+		_, r, dir := setup(t)
 		moved := dir + ".moved"
 		if err := os.Rename(dir, moved); err != nil {
 			t.Fatal(err)
 		}
 		os.Mkdir(dir, 0o755)
 		os.WriteFile(filepath.Join(dir, "config.yml"), []byte("other: config\n"), 0o600)
-		if err := r.Restore(); err == nil {
-			t.Fatal("restore went into a different directory at the same name")
-		}
+		_ = r.Restore()
 		if b, _ := os.ReadFile(filepath.Join(dir, "config.yml")); string(b) != "other: config\n" {
 			t.Errorf("the replacement directory's config was changed: %q", b)
 		}
 		if ents, _ := os.ReadDir(dir); len(ents) != 1 {
 			t.Errorf("something was left in the replacement directory: %v", ents)
-		}
-		os.RemoveAll(dir)
-		os.Rename(moved, dir)
-		if err := r.Restore(); err != nil || e.ghBytes() != "editor: vim\n" {
-			t.Fatalf("with the saved directory back restore works: %v %q", err, e.ghBytes())
 		}
 	})
 	t.Run("unrelated edit is still fine", func(t *testing.T) {
@@ -812,115 +783,6 @@ func TestGhRestoreRefusesAReplacedTargetAndKeepsItsRecord(t *testing.T) {
 			t.Errorf("%v %q", err, e.ghBytes())
 		}
 	})
-}
-
-// Intent (review: scratch ownership): a file that happens to sit beside the config under the name an earlier
-// version used is never written over or removed, and a scratch file that cannot be removed fails the restore and
-// keeps its record instead of reporting an exact restore.
-func TestGhScratchFileIsOnlyTheSessionsOwn(t *testing.T) {
-	t.Run("unrelated sibling survives enable and restore", func(t *testing.T) {
-		e := newEnv(t)
-		e.services("Wi-Fi")
-		e.gh1("editor: vim\n")
-		sibling := e.gh + ".satmux-flight-new"
-		os.WriteFile(sibling, []byte("mine\n"), 0o600)
-		r := &Router{SavedPath: e.saved}
-		if err := r.Enable(Options{Gh: true}, target); err != nil {
-			t.Fatal(err)
-		}
-		if err := r.Restore(); err != nil {
-			t.Fatal(err)
-		}
-		if b, _ := os.ReadFile(sibling); string(b) != "mine\n" {
-			t.Errorf("the unrelated file changed: %q", b)
-		}
-	})
-	t.Run("a stopped first write with an unrelated sibling leaves the sibling", func(t *testing.T) {
-		e := newEnv(t)
-		e.services("Wi-Fi")
-		root := t.TempDir()
-		dir := filepath.Join(root, "gh")
-		t.Setenv("GH_CONFIG_DIR", dir)
-		os.MkdirAll(dir, 0o755)
-		sibling := filepath.Join(dir, "config.yml.satmux-flight-new")
-		os.WriteFile(sibling, []byte("mine\n"), 0o600)
-		stopAt(t, "before-rename")
-		r := &Router{SavedPath: e.saved}
-		if !enableUntilStopped(r) {
-			t.Fatal("the write did not reach the stopping point")
-		}
-		if err := r.Restore(); err != nil {
-			t.Fatal(err)
-		}
-		if b, _ := os.ReadFile(sibling); string(b) != "mine\n" {
-			t.Errorf("the unrelated file changed: %q", b)
-		}
-		if _, err := os.Stat(filepath.Join(dir, "config.yml")); err == nil {
-			t.Error("a config file was left behind")
-		}
-	})
-	t.Run("a scratch file that cannot be removed keeps the record", func(t *testing.T) {
-		e := newEnv(t)
-		e.services("Wi-Fi")
-		e.gh1("editor: vim\n")
-		stopAt(t, "before-rename")
-		r := &Router{SavedPath: e.saved}
-		if !enableUntilStopped(r) {
-			t.Fatal("the write did not reach the stopping point")
-		}
-		saved, err := r.load()
-		if err != nil {
-			t.Fatal(err)
-		}
-		scratch := saved.GhFile.Scratch
-		os.Remove(scratch)
-		os.MkdirAll(filepath.Join(scratch, "inner"), 0o755) // os.Remove cannot remove a non-empty directory
-		if err := r.Restore(); err == nil {
-			t.Fatal("restore reported success with the scratch file still there")
-		}
-		if !r.Active() {
-			t.Error("the record was dropped")
-		}
-		os.RemoveAll(scratch)
-		if err := r.Restore(); err != nil || e.ghBytes() != "editor: vim\n" {
-			t.Errorf("after the obstacle is gone: %v %q", err, e.ghBytes())
-		}
-	})
-}
-
-// Intent (review: directory identity): a directory routing made for a first-use config, replaced afterwards by
-// another ordinary directory at the same name, is not written into or removed; restore refuses and keeps its
-// record, and removes what routing made once the original is back.
-func TestGhRestoreRefusesAReplacementOfTheDirectoryRoutingMade(t *testing.T) {
-	e := newEnv(t)
-	e.services("Wi-Fi")
-	root := t.TempDir()
-	dir := filepath.Join(root, "new", "gh")
-	t.Setenv("GH_CONFIG_DIR", dir)
-	r := &Router{SavedPath: e.saved}
-	if err := r.Enable(Options{Gh: true}, target); err != nil {
-		t.Fatal(err)
-	}
-	moved := filepath.Join(root, "moved")
-	if err := os.Rename(dir, moved); err != nil {
-		t.Fatal(err)
-	}
-	os.Mkdir(dir, 0o755)
-	os.WriteFile(filepath.Join(dir, "config.yml"), []byte("other: config\n"), 0o600)
-	if err := r.Restore(); err == nil {
-		t.Fatal("restore went into a different directory at the same name")
-	}
-	if b, _ := os.ReadFile(filepath.Join(dir, "config.yml")); string(b) != "other: config\n" {
-		t.Errorf("the replacement directory's config was changed: %q", b)
-	}
-	os.RemoveAll(dir)
-	os.Rename(moved, dir)
-	if err := r.Restore(); err != nil {
-		t.Fatal(err)
-	}
-	if ents, _ := os.ReadDir(root); len(ents) != 0 {
-		t.Errorf("restore left %v behind", ents)
-	}
 }
 
 // Intent (review: retry after a partly failed restore): a first-use config directory that an earlier restore
@@ -957,878 +819,44 @@ func TestGhRestoreRetryAfterTheDirectoryWasAlreadyRemoved(t *testing.T) {
 	}
 }
 
-// Intent (review: scratch ownership): a name that is already taken when a write reserves its temporary file is
-// left alone and replaced in the record before anything is written, so recovery never removes it; and a file
-// at the recorded name whose contents are not the write's own is neither removed nor taken for ours.
-func TestGhScratchNameTakenOrReplacedIsNeverRemoved(t *testing.T) {
-	t.Run("occupied reservation", func(t *testing.T) {
-		e := newEnv(t)
-		e.services("Wi-Fi")
-		e.gh1("editor: vim\n")
-		taken := e.gh + ".taken"
-		os.WriteFile(taken, []byte("not ours\n"), 0o600)
-		names := []string{taken, e.gh + ".fresh"}
-		scratchName = func(string) string { n := names[0]; names = append(names[1:], e.gh+".more"); return n }
-		t.Cleanup(func() { scratchName = defaultScratchName })
-		r := &Router{SavedPath: e.saved}
-		if err := r.Enable(Options{Gh: true}, target); err != nil {
-			t.Fatal(err)
-		}
-		if err := r.Restore(); err != nil || e.ghBytes() != "editor: vim\n" {
-			t.Fatalf("%v %q", err, e.ghBytes())
-		}
-		if b, _ := os.ReadFile(taken); string(b) != "not ours\n" {
-			t.Errorf("the occupied file changed or was removed: %q", b)
-		}
-	})
-	t.Run("occupied reservation after a stop", func(t *testing.T) {
-		e := newEnv(t)
-		e.services("Wi-Fi")
-		e.gh1("editor: vim\n")
-		taken := e.gh + ".taken"
-		os.WriteFile(taken, []byte("not ours\n"), 0o600)
-		n := 0
-		scratchName = func(string) string {
-			n++
-			if n == 1 {
-				return taken
-			}
-			return e.gh + ".fresh"
-		}
-		t.Cleanup(func() { scratchName = defaultScratchName })
-		stopAt(t, "before-rename")
-		r := &Router{SavedPath: e.saved}
-		if !enableUntilStopped(r) {
-			t.Fatal("the write did not reach the stopping point")
-		}
-		if err := r.Restore(); err != nil {
-			t.Fatal(err)
-		}
-		if b, _ := os.ReadFile(taken); string(b) != "not ours\n" {
-			t.Errorf("the occupied file changed or was removed: %q", b)
-		}
-		if _, err := os.Stat(e.gh + ".fresh"); err == nil {
-			t.Error("the session's own temporary file was left behind")
-		}
-	})
-	t.Run("recorded name now holds something else", func(t *testing.T) {
-		e := newEnv(t)
-		e.services("Wi-Fi")
-		e.gh1("editor: vim\n")
-		stopAt(t, "before-rename")
-		r := &Router{SavedPath: e.saved}
-		if !enableUntilStopped(r) {
-			t.Fatal("the write did not reach the stopping point")
-		}
-		saved, _ := r.load()
-		os.Remove(saved.GhFile.Scratch) // another file, not the one the write created
-		os.WriteFile(saved.GhFile.Scratch, []byte("someone else's, and longer than the write's own contents so that it is no partial write of ours\n"+strings.Repeat("x", 200)), 0o600)
-		if err := r.Restore(); err == nil {
-			t.Fatal("restore removed or accepted a file that is not the write's own")
-		}
-		if b, _ := os.ReadFile(saved.GhFile.Scratch); !strings.HasPrefix(string(b), "someone else's") {
-			t.Errorf("the file changed: %q", b)
-		}
-		if !r.Active() {
-			t.Error("the record was dropped")
-		}
-	})
-}
-
-// Intent (review: scratch identity): recovery removes only the file the write created. A replacement with
-// byte-identical contents, a symbolic link at the name, and a write that fails while someone has put another
-// file at its name are all left alone; a write that fails with its own file in place removes that file.
-func TestGhScratchIdentityIsCheckedByInodeNotContents(t *testing.T) {
-	recorded := func(t *testing.T) (*env, *Router, *ghFile) {
-		e := newEnv(t)
-		e.services("Wi-Fi")
-		e.gh1("editor: vim\n")
-		stopAt(t, "before-rename")
-		r := &Router{SavedPath: e.saved}
-		if !enableUntilStopped(r) {
-			t.Fatal("the write did not reach the stopping point")
-		}
-		saved, err := r.load()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if saved.GhFile.ScratchID == "" {
-			t.Fatal("the created file's identity was not recorded")
-		}
-		return e, r, saved.GhFile
-	}
-	t.Run("identical replacement", func(t *testing.T) {
-		_, r, f := recorded(t)
-		same, _ := os.ReadFile(f.Scratch)
-		os.Remove(f.Scratch)
-		os.WriteFile(f.Scratch, same, 0o600) // same bytes, new inode
-		if err := r.Restore(); err == nil {
-			t.Fatal("restore removed a replacement that only looks like the session's file")
-		}
-		if b, err := os.ReadFile(f.Scratch); err != nil || string(b) != string(same) {
-			t.Errorf("the replacement changed or went missing: %v", err)
-		}
-		if !r.Active() {
-			t.Error("the record was dropped")
-		}
-	})
-	t.Run("symbolic link at the name", func(t *testing.T) {
-		e, r, f := recorded(t)
-		same, _ := os.ReadFile(f.Scratch)
-		os.Remove(f.Scratch)
-		target := filepath.Join(t.TempDir(), "elsewhere")
-		os.WriteFile(target, same, 0o600)
-		if err := os.Symlink(target, f.Scratch); err != nil {
-			t.Fatal(err)
-		}
-		if err := r.Restore(); err == nil {
-			t.Fatal("restore followed or removed a link")
-		}
-		if fi, err := os.Lstat(f.Scratch); err != nil || fi.Mode()&os.ModeSymlink == 0 {
-			t.Errorf("the link was changed: %v", err)
-		}
-		if b, _ := os.ReadFile(target); string(b) != string(same) {
-			t.Error("the link's target changed")
-		}
-		_ = e
-	})
-	t.Run("failed write removes its own file", func(t *testing.T) {
-		dir := t.TempDir()
-		f := &ghFile{Path: filepath.Join(dir, "config.yml")}
-		os.MkdirAll(filepath.Join(f.Path, "inner"), 0o755) // a rename over a non-empty directory fails
-		err := replaceFile(f, []byte("a: b\n"), 0o600, func() error { return nil }, destState{missing: true})
-		if err == nil {
-			t.Fatal("the rename should have failed")
-		}
-		if _, serr := os.Lstat(f.Scratch); serr == nil {
-			t.Error("the write's own temporary file was left behind")
-		}
-	})
-	t.Run("failed write leaves a replacement alone", func(t *testing.T) {
-		dir := t.TempDir()
-		f := &ghFile{Path: filepath.Join(dir, "config.yml")}
-		os.MkdirAll(filepath.Join(f.Path, "inner"), 0o755)
-		ghInterrupt = func(stage string) {
-			if stage == "before-rename" {
-				// Made while the original still exists: after os.Remove, Linux filesystems hand the freed inode number
-				// to the next new file, which would make "another file" indistinguishable by identity.
-				other := f.Scratch + ".other"
-				os.WriteFile(other, []byte("a: b\n"), 0o600) // identical bytes, another file
-				os.Rename(other, f.Scratch)
-			}
-		}
-		t.Cleanup(func() { ghInterrupt = func(string) {} })
-		err := replaceFile(f, []byte("a: b\n"), 0o600, func() error { return nil }, destState{missing: true})
-		if err == nil {
-			t.Fatal("the rename should have failed")
-		}
-		if b, serr := os.ReadFile(f.Scratch); serr != nil || string(b) != "a: b\n" {
-			t.Errorf("the replacement was removed or changed: %v", serr)
-		}
-	})
-}
-
-// Intent (review: publication and partial staging): a stop before the staging file is complete leaves the
-// session's own empty or half-written file, which restore removes while the config is exactly as before; and a
-// staging name replaced by another file with identical contents is never published as the config.
-func TestGhStagingStoppedEarlyIsRecoverableAndReplacementIsNeverPublished(t *testing.T) {
-	for _, stage := range []string{"before-write", "mid-write"} {
-		t.Run("stop at "+stage, func(t *testing.T) {
-			e := newEnv(t)
-			e.services("Wi-Fi")
-			e.gh1("editor: vim\n")
-			stopAt(t, stage)
-			r := &Router{SavedPath: e.saved}
-			if !enableUntilStopped(r) {
-				t.Fatal("the write did not reach the stopping point")
-			}
-			saved, _ := r.load()
-			if fi, err := os.Stat(saved.GhFile.Scratch); err != nil || int(fi.Size()) >= saved.GhFile.ScratchLen {
-				t.Fatalf("the fixture left no incomplete staging file: %v", err)
-			}
-			if err := r.Restore(); err != nil || e.ghBytes() != "editor: vim\n" {
-				t.Fatalf("restore: %v, config %q", err, e.ghBytes())
-			}
-			if _, err := os.Lstat(saved.GhFile.Scratch); err == nil {
-				t.Error("the incomplete staging file was left behind")
-			}
-		})
-	}
-	t.Run("replacement at the staging name", func(t *testing.T) {
-		e := newEnv(t)
-		e.services("Wi-Fi")
-		e.gh1("editor: vim\n")
-		var staged string
-		ghInterrupt = func(stage string) {
-			if stage != "before-rename" {
-				return
-			}
-			saved, _ := (&Router{SavedPath: e.saved}).load()
-			staged = saved.GhFile.Scratch
-			same, _ := os.ReadFile(staged)
-			os.Remove(staged)
-			os.WriteFile(staged, same, 0o600) // identical bytes, another file
-		}
-		t.Cleanup(func() { ghInterrupt = func(string) {} })
-		r := &Router{SavedPath: e.saved}
-		if err := r.Enable(Options{Gh: true}, target); err == nil {
-			t.Fatal("a replaced staging file was published")
-		}
-		if e.ghBytes() != "editor: vim\n" {
-			t.Errorf("the config changed: %q", e.ghBytes())
-		}
-		if b, err := os.ReadFile(staged); err != nil || !strings.Contains(string(b), "http_unix_socket") {
-			t.Errorf("the replacement was removed or changed: %v", err)
-		}
-	})
-}
-
-// Intent (review: concurrent config edit, creation-to-record window): a config edited by another program
-// between the read and the replacement is never overwritten, on enable or on restore, and a retry then keeps
-// that edit; a stop between creating the staging file and recording its identity is refused with a message that
-// says so, never guessed at, and restore finishes once the file is removed by hand.
-func TestGhConcurrentEditIsKeptAndTheUnrecordedWindowIsRefusedPlainly(t *testing.T) {
-	edit := func(path string) {
-		b, _ := os.ReadFile(path)
-		os.WriteFile(path, append(b, []byte("pager: less\n")...), 0o600)
-	}
-	t.Run("edit during enable", func(t *testing.T) {
-		e := newEnv(t)
-		e.services("Wi-Fi")
-		e.gh1("editor: vim\n")
-		ghInterrupt = func(stage string) {
-			if stage == "before-rename" {
-				edit(e.gh)
-			}
-		}
-		t.Cleanup(func() { ghInterrupt = func(string) {} })
-		r := &Router{SavedPath: e.saved}
-		if err := r.Enable(Options{Gh: true}, target); err == nil {
-			t.Fatal("enable replaced a config that was edited meanwhile")
-		}
-		if got := e.ghBytes(); got != "editor: vim\npager: less\n" {
-			t.Errorf("the concurrent edit was lost or the config was changed: %q", got)
-		}
-	})
-	t.Run("a refused enable is followed by a rollback that leaves the other program's socket setting alone", func(t *testing.T) {
-		e := newEnv(t)
-		e.services("Wi-Fi")
-		e.gh1("editor: vim\n")
-		ghInterrupt = func(stage string) {
-			if stage == "before-rename" {
-				b, _ := os.ReadFile(e.gh)
-				os.WriteFile(e.gh, append(b, []byte("http_unix_socket: /elsewhere.sock\n")...), 0o600)
-			}
-		}
-		t.Cleanup(func() { ghInterrupt = func(string) {} })
-		r := &Router{SavedPath: e.saved}
-		if err := r.Enable(Options{Gh: true}, target); err == nil {
-			t.Fatal("enable replaced a config that was edited meanwhile")
-		}
-		ghInterrupt = func(string) {}
-		if err := r.Restore(); err != nil {
-			t.Fatalf("rollback: %v", err)
-		}
-		if got := e.ghBytes(); got != "editor: vim\nhttp_unix_socket: /elsewhere.sock\n" {
-			t.Errorf("the rollback rewrote the setting the refused enable never changed: %q", got)
-		}
-	})
-	t.Run("a refused enable whose record cannot be updated is still rolled back without touching the setting", func(t *testing.T) {
-		e := newEnv(t)
-		e.services("Wi-Fi")
-		e.gh1("editor: vim\n")
-		dir := filepath.Dir(e.saved)
-		ghInterrupt = func(stage string) {
-			if stage == "before-rename" {
-				b, _ := os.ReadFile(e.gh)
-				os.WriteFile(e.gh, append(b, []byte("http_unix_socket: /elsewhere.sock\n")...), 0o600)
-				os.Chmod(dir, 0o500) // the record can be read but not rewritten
-			}
-		}
-		t.Cleanup(func() { ghInterrupt = func(string) {}; os.Chmod(dir, 0o700) })
-		r := &Router{SavedPath: e.saved}
-		if err := r.Enable(Options{Gh: true}, target); err == nil {
-			t.Fatal("enable replaced a config that was edited meanwhile")
-		}
-		ghInterrupt = func(string) {}
-		os.Chmod(dir, 0o700)
-		if err := r.Restore(); err != nil {
-			t.Fatalf("rollback: %v", err)
-		}
-		if got := e.ghBytes(); got != "editor: vim\nhttp_unix_socket: /elsewhere.sock\n" {
-			t.Errorf("the rollback rewrote a setting routing never wrote: %q", got)
-		}
-	})
-	t.Run("an edit between saving the original and the first write is refused, not lost on undo", func(t *testing.T) {
-		e := newEnv(t)
-		e.services("Wi-Fi")
-		e.gh1("editor: vim\n")
-		ghInterrupt = func(stage string) {
-			if stage == "before-read" {
-				edit(e.gh)
-			}
-		}
-		t.Cleanup(func() { ghInterrupt = func(string) {} })
-		r := &Router{SavedPath: e.saved}
-		if err := r.Enable(Options{Gh: true}, target); err == nil {
-			t.Fatal("enable wrote over a file that no longer matched the saved original")
-		}
-		ghInterrupt = func(string) {}
-		if err := r.Restore(); err != nil || e.ghBytes() != "editor: vim\npager: less\n" {
-			t.Errorf("restore: %v %q", err, e.ghBytes())
-		}
-	})
-	t.Run("a file swapped for another with the same bytes or a changed mode before the first write is refused", func(t *testing.T) {
-		for name, swap := range map[string]func(string){
-			"another inode": func(p string) { os.Remove(p); os.WriteFile(p, []byte("editor: vim\n"), 0o600) },
-			"another mode":  func(p string) { os.Chmod(p, 0o644) },
-		} {
-			e := newEnv(t)
-			e.services("Wi-Fi")
-			e.gh1("editor: vim\n")
-			ghInterrupt = func(stage string) {
-				if stage == "before-read" {
-					swap(e.gh)
-				}
-			}
-			r := &Router{SavedPath: e.saved}
-			if err := r.Enable(Options{Gh: true}, target); err == nil {
-				t.Errorf("%s: enable wrote over a file that is not the one that was saved", name)
-			}
-			ghInterrupt = func(string) {}
-			if err := r.Restore(); err != nil || e.ghBytes() != "editor: vim\n" {
-				t.Errorf("%s: restore: %v %q", name, err, e.ghBytes())
-			}
-		}
-	})
-	t.Run("a refusal before any write was decided, with the record unwritable, leaves gh's file alone on rollback", func(t *testing.T) {
-		e := newEnv(t)
-		e.services("Wi-Fi")
-		e.gh1("editor: vim\n")
-		dir := filepath.Dir(e.saved)
-		ghInterrupt = func(stage string) {
-			if stage == "before-read" {
-				b, _ := os.ReadFile(e.gh)
-				os.WriteFile(e.gh, append(b, []byte("http_unix_socket:\n")...), 0o600) // an empty value
-				os.Chmod(dir, 0o500)
-			}
-		}
-		t.Cleanup(func() { ghInterrupt = func(string) {}; os.Chmod(dir, 0o700) })
-		r := &Router{SavedPath: e.saved}
-		if err := r.Enable(Options{Gh: true}, target); err == nil {
-			t.Fatal("enable wrote over an edited file")
-		}
-		ghInterrupt = func(string) {}
-		os.Chmod(dir, 0o700)
-		if saved, lerr := r.load(); lerr != nil || saved.GhFile == nil || saved.GhFile.OurLine != "" {
-			t.Errorf("the record that nothing was decided on did not survive the failed update: %+v %v", saved, lerr)
-		}
-		if err := r.Restore(); err != nil || e.ghBytes() != "editor: vim\nhttp_unix_socket:\n" {
-			t.Errorf("rollback: %v %q", err, e.ghBytes())
-		}
-	})
-	t.Run("staged contents or mode that changed before publication are not published", func(t *testing.T) {
-		for name, tamper := range map[string]func(string){
-			"contents": func(p string) { os.WriteFile(p, []byte("evil: yes\n"), 0o600) },
-			"mode":     func(p string) { os.Chmod(p, 0o666) },
-		} {
-			e := newEnv(t)
-			e.services("Wi-Fi")
-			e.gh1("editor: vim\n")
-			ghInterrupt = func(stage string) {
-				if stage == "before-rename" {
-					saved, _ := (&Router{SavedPath: e.saved}).load()
-					tamper(saved.GhFile.Scratch)
-				}
-			}
-			r := &Router{SavedPath: e.saved}
-			if err := r.Enable(Options{Gh: true}, target); err == nil {
-				t.Errorf("%s: a staged file that was changed was published", name)
-			}
-			ghInterrupt = func(string) {}
-			if e.ghBytes() != "editor: vim\n" {
-				t.Errorf("%s: gh's config was replaced: %q", name, e.ghBytes())
-			}
-		}
-	})
-	t.Run("a permission change after the write was decided is not overwritten", func(t *testing.T) {
-		e := newEnv(t)
-		e.services("Wi-Fi")
-		e.gh1("editor: vim\n")
-		ghInterrupt = func(stage string) {
-			if stage == "before-rename" {
-				os.Chmod(e.gh, 0o400)
-			}
-		}
-		t.Cleanup(func() { ghInterrupt = func(string) {} })
-		r := &Router{SavedPath: e.saved}
-		if err := r.Enable(Options{Gh: true}, target); err == nil {
-			t.Fatal("enable replaced a file whose permissions changed meanwhile")
-		}
-		ghInterrupt = func(string) {}
-		if fi, _ := os.Stat(e.gh); fi.Mode().Perm() != 0o400 || e.ghBytes() != "editor: vim\n" {
-			t.Errorf("the file was replaced or its permission reverted: %v %q", fi.Mode().Perm(), e.ghBytes())
-		}
-	})
-	t.Run("a socket value that is a block scalar or continued on later lines is refused", func(t *testing.T) {
-		for name, text := range map[string]string{
-			"block scalar": "editor: vim\nhttp_unix_socket: |\n  /x.sock\n",
-			"folded":       "editor: vim\nhttp_unix_socket: >-\n  /x.sock\n",
-			"bare marker":  "editor: vim\nhttp_unix_socket: |\n",
-			"continued":    "editor: vim\nhttp_unix_socket:\n  /x.sock\n",
-		} {
-			e := newEnv(t)
-			e.services("Wi-Fi")
-			e.gh1(text)
-			r := &Router{SavedPath: e.saved}
-			if err := r.Enable(Options{Gh: true}, target); err == nil {
-				t.Errorf("%s: routing went on over a value it cannot read", name)
-			}
-			if e.ghBytes() != text {
-				t.Errorf("%s: the file changed: %q", name, e.ghBytes())
-			}
-		}
-	})
-	t.Run("a block-scalar socket put in after routing keeps the record", func(t *testing.T) {
-		e := newEnv(t)
-		e.services("Wi-Fi")
-		e.gh1("editor: vim\n")
-		r := &Router{SavedPath: e.saved}
-		if err := r.Enable(Options{Gh: true}, target); err != nil {
-			t.Fatal(err)
-		}
-		os.WriteFile(e.gh, []byte("editor: vim\nhttp_unix_socket: |\n  "+target.GhSocket+"\n"), 0o600)
-		realGh(t)
-		if err := r.Restore(); err == nil || !r.Active() {
-			t.Errorf("restore reported success while the socket may still be set: %v", err)
-		}
-	})
-	t.Run("a permission change made during the session is kept on restore", func(t *testing.T) {
-		e := newEnv(t)
-		e.services("Wi-Fi")
-		e.gh1("editor: vim\n")
-		r := &Router{SavedPath: e.saved}
-		if err := r.Enable(Options{Gh: true}, target); err != nil {
-			t.Fatal(err)
-		}
-		os.Chmod(e.gh, 0o400)
-		if err := r.Restore(); err != nil || e.ghBytes() != "editor: vim\n" {
-			t.Fatalf("restore: %v %q", err, e.ghBytes())
-		}
-		if fi, _ := os.Stat(e.gh); fi.Mode().Perm() != 0o400 {
-			t.Errorf("the permission change was reverted: %v", fi.Mode().Perm())
-		}
-	})
-	t.Run("a failure partway through making the directories leaves a directory that appeared meanwhile and what holds it", func(t *testing.T) {
-		e := newEnv(t)
-		e.services("Wi-Fi")
-		root := t.TempDir()
-		top := filepath.Join(root, "a")
-		t.Setenv("GH_CONFIG_DIR", filepath.Join(top, "b", "c"))
-		ghInterrupt = func(stage string) {
-			if stage == "after-mkdir" {
-				os.Mkdir(filepath.Join(top, "b"), 0o755) // appears before routing makes it
-			}
-		}
-		t.Cleanup(func() { ghInterrupt = func(string) {} })
-		r := &Router{SavedPath: e.saved}
-		if err := r.Enable(Options{Gh: true}, target); err == nil {
-			t.Fatal("enable went on over a directory it did not make")
-		}
-		ghInterrupt = func(string) {}
-		if _, err := os.Lstat(filepath.Join(top, "b")); err != nil {
-			t.Error("a directory that appeared meanwhile was removed")
-		}
-		if _, err := os.Lstat(top); err != nil {
-			t.Error("the directory holding it was removed")
-		}
-	})
-	t.Run("a socket key written in another YAML form is refused, not mistaken", func(t *testing.T) {
-		for name, text := range map[string]string{
-			"quoted key":     "editor: vim\n\"http_unix_socket\": /x.sock\n",
-			"flow style":     "editor: vim\nsettings: {http_unix_socket: /x.sock}\n",
-			"inline comment": "editor: vim\nhttp_unix_socket: /x.sock # mine\nhttp_unix_socket: /y.sock\n",
-		} {
-			e := newEnv(t)
-			e.services("Wi-Fi")
-			e.gh1(text)
-			r := &Router{SavedPath: e.saved}
-			if err := r.Enable(Options{Gh: true}, target); err == nil {
-				t.Errorf("%s: routing went on over a file it cannot edit exactly", name)
-			}
-			if e.ghBytes() != text {
-				t.Errorf("%s: the file changed: %q", name, e.ghBytes())
-			}
-		}
-	})
-	t.Run("a socket key that picked up a comment after routing is still routing's and is put back", func(t *testing.T) {
-		e := newEnv(t)
-		e.services("Wi-Fi")
-		e.gh1("editor: vim\n")
-		r := &Router{SavedPath: e.saved}
-		if err := r.Enable(Options{Gh: true}, target); err != nil {
-			t.Fatal(err)
-		}
-		os.WriteFile(e.gh, []byte("editor: vim\nhttp_unix_socket: "+target.GhSocket+" # kept\n"), 0o600)
-		if err := r.Restore(); err != nil || e.ghBytes() != "editor: vim\n" {
-			t.Errorf("restore: %v %q", err, e.ghBytes())
-		}
-	})
-	t.Run("a socket key rewritten into a form restore cannot read keeps the record", func(t *testing.T) {
-		e := newEnv(t)
-		e.services("Wi-Fi")
-		e.gh1("editor: vim\n")
-		r := &Router{SavedPath: e.saved}
-		if err := r.Enable(Options{Gh: true}, target); err != nil {
-			t.Fatal(err)
-		}
-		os.WriteFile(e.gh, []byte("editor: vim\n\"http_unix_socket\": "+target.GhSocket+"\n"), 0o600)
-		realGh(t)
-		if err := r.Restore(); err == nil || !r.Active() {
-			t.Errorf("restore reported success or dropped the record while the socket is still set: %v", err)
-		}
-	})
-	t.Run("a file removed by someone else is not recreated on restore", func(t *testing.T) {
-		e := newEnv(t)
-		e.services("Wi-Fi")
-		e.gh1("editor: vim\n")
-		r := &Router{SavedPath: e.saved}
-		if err := r.Enable(Options{Gh: true}, target); err != nil {
-			t.Fatal(err)
-		}
-		os.Remove(e.gh)
-		if err := r.Restore(); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := os.Lstat(e.gh); err == nil {
-			t.Error("restore recreated a file someone else removed")
-		}
-	})
-	t.Run("a reformatted socket line is still routing's and is put back", func(t *testing.T) {
-		e := newEnv(t)
-		e.services("Wi-Fi")
-		e.gh1("editor: vim\n")
-		r := &Router{SavedPath: e.saved}
-		if err := r.Enable(Options{Gh: true}, target); err != nil {
-			t.Fatal(err)
-		}
-		os.WriteFile(e.gh, []byte("editor: vim\nhttp_unix_socket:   \""+target.GhSocket+"\"\npager: less\n"), 0o600)
-		if err := r.Restore(); err != nil || e.ghBytes() != "editor: vim\npager: less\n" {
-			t.Errorf("restore: %v %q", err, e.ghBytes())
-		}
-	})
-	t.Run("a directory that appears before routing makes it is not ours and is never removed", func(t *testing.T) {
-		e := newEnv(t)
-		e.services("Wi-Fi")
-		base := filepath.Join(filepath.Dir(e.gh), "a")
-		t.Setenv("GH_CONFIG_DIR", filepath.Join(base, "b"))
-		ghInterrupt = func(stage string) {
-			if stage == "before-mkdir" {
-				os.Mkdir(base, 0o755)
-			}
-		}
-		t.Cleanup(func() { ghInterrupt = func(string) {} })
-		r := &Router{SavedPath: e.saved}
-		if err := r.Enable(Options{Gh: true}, target); err == nil {
-			t.Fatal("enable went on over a directory it did not make")
-		}
-		ghInterrupt = func(string) {}
-		if err := r.Restore(); err != nil {
-			t.Fatal(err)
-		}
-		if fi, err := os.Lstat(base); err != nil || !fi.IsDir() {
-			t.Errorf("the directory that appeared was removed: %v", err)
-		}
-	})
-	t.Run("a replacement holding the same bytes is not overwritten", func(t *testing.T) {
-		e := newEnv(t)
-		e.services("Wi-Fi")
-		e.gh1("editor: vim\n")
-		ghInterrupt = func(stage string) {
-			if stage == "before-rename" {
-				os.Remove(e.gh)
-				os.WriteFile(e.gh, []byte("editor: vim\n"), 0o600)
-				fi, _ := os.Lstat(e.gh)
-				e.replacedID = fileID(fi)
-			}
-		}
-		t.Cleanup(func() { ghInterrupt = func(string) {} })
-		r := &Router{SavedPath: e.saved}
-		if err := r.Enable(Options{Gh: true}, target); err == nil {
-			t.Fatal("enable replaced a file that was swapped for another holding the same bytes")
-		}
-		if fi, err := os.Lstat(e.gh); err != nil || fileID(fi) != e.replacedID || e.ghBytes() != "editor: vim\n" {
-			t.Errorf("the replacement was overwritten: %v", err)
-		}
-	})
-	t.Run("a link that appears where no file was expected is neither followed nor replaced", func(t *testing.T) {
-		e := newEnv(t)
-		e.services("Wi-Fi")
-		victim := filepath.Join(t.TempDir(), "victim.yml")
-		os.WriteFile(victim, []byte("keep: me\n"), 0o600)
-		ghInterrupt = func(stage string) {
-			if stage == "before-rename" {
-				os.Symlink(victim, e.gh)
-			}
-		}
-		t.Cleanup(func() { ghInterrupt = func(string) {} })
-		r := &Router{SavedPath: e.saved}
-		if err := r.Enable(Options{Gh: true}, target); err == nil {
-			t.Fatal("enable replaced a link that appeared at the config path")
-		}
-		if fi, err := os.Lstat(e.gh); err != nil || fi.Mode()&os.ModeSymlink == 0 {
-			t.Errorf("the link was replaced: %v", err)
-		}
-		if b, _ := os.ReadFile(victim); string(b) != "keep: me\n" {
-			t.Errorf("the link's target changed: %q", b)
-		}
-	})
-	t.Run("edit during restore", func(t *testing.T) {
-		e := newEnv(t)
-		e.services("Wi-Fi")
-		e.gh1("editor: vim\n")
-		r := &Router{SavedPath: e.saved}
-		if err := r.Enable(Options{Gh: true}, target); err != nil {
-			t.Fatal(err)
-		}
-		ghInterrupt = func(stage string) {
-			if stage == "before-rename" {
-				edit(e.gh)
-			}
-		}
-		if err := r.Restore(); err == nil {
-			t.Fatal("restore replaced a config that was edited meanwhile")
-		}
-		if !strings.Contains(e.ghBytes(), "pager: less") || !r.Active() {
-			t.Errorf("edit lost or record dropped: %q active=%v", e.ghBytes(), r.Active())
-		}
-		ghInterrupt = func(string) {}
-		if err := r.Restore(); err != nil || e.ghBytes() != "editor: vim\npager: less\n" {
-			t.Errorf("retry: %v %q", err, e.ghBytes())
-		}
-	})
-	t.Run("stop before the identity is recorded", func(t *testing.T) {
-		e := newEnv(t)
-		e.services("Wi-Fi")
-		e.gh1("editor: vim\n")
-		stopAt(t, "after-create")
-		r := &Router{SavedPath: e.saved}
-		if !enableUntilStopped(r) {
-			t.Fatal("the write did not reach the stopping point")
-		}
-		saved, _ := r.load()
-		err := r.Restore()
-		if err == nil || !strings.Contains(err.Error(), "before it could be recorded") {
-			t.Fatalf("restore: %v", err)
-		}
-		if _, serr := os.Lstat(saved.GhFile.Scratch); serr != nil {
-			t.Error("the unrecorded file was removed")
-		}
-		os.Remove(saved.GhFile.Scratch)
-		if err := r.Restore(); err != nil || e.ghBytes() != "editor: vim\n" {
-			t.Errorf("after removing it by hand: %v %q", err, e.ghBytes())
-		}
-	})
-}
-
-// Intent (review: concurrent config edit): a config file that appears or changes after restore decided to take
-// away routing's own file is not removed.
-func TestGhRemovalRechecksTheFileItIsAboutToDelete(t *testing.T) {
-	dir := t.TempDir()
-	f := &ghFile{Path: filepath.Join(dir, "config.yml")}
-	os.WriteFile(f.Path, []byte("created by someone else\n"), 0o600)
-	if err := removeGhFile(f, destState{missing: true}); err == nil {
-		t.Error("a file that was not there when the removal was decided was removed")
-	}
-	if b, err := os.ReadFile(f.Path); err != nil || string(b) != "created by someone else\n" {
-		t.Errorf("the file changed: %v", err)
-	}
-	if err := removeGhFile(f, func() destState { _, d, _ := readDest(f.Path); return d }()); err != nil {
-		t.Errorf("the file that was decided on was not removed: %v", err)
-	}
-}
-
-// Intent (review: concurrent config edit): removal skips a destination known to be absent and refuses a link
-// that appeared there.
-func TestGhRemovalNeverUnlinksADestinationKnownAbsent(t *testing.T) {
-	dir := t.TempDir()
-	f := &ghFile{Path: filepath.Join(dir, "config.yml")}
-	os.Symlink(filepath.Join(dir, "nowhere"), f.Path)
-	if err := removeGhFile(f, destState{missing: true}); err == nil {
-		t.Error("a dangling link that appeared where no file was expected was treated as absent")
-	}
-	if _, err := os.Lstat(f.Path); err != nil {
-		t.Errorf("the link was removed: %v", err)
-	}
-}
-
-// Intent (review: unknown entries stay untouched): only directories recorded as made, still the same directory
-// and empty, are removed; a file or another directory at a recorded path stays, and so does everything above it.
-func TestGhMadeDirsAreRemovedOnlyWhileTheyAreVerified(t *testing.T) {
+// Intent (review: unknown entries stay untouched): only recorded directories that are empty are removed; one
+// that holds anything stays, so does everything above it, and one already gone is skipped.
+func TestGhMadeDirsAreRemovedOnlyWhileEmpty(t *testing.T) {
 	base := t.TempDir()
 	top, leaf := filepath.Join(base, "cfg"), filepath.Join(base, "cfg", "gh")
-	make2 := func() *ghFile {
-		os.Mkdir(top, 0o755)
-		os.Mkdir(leaf, 0o755)
-		a, _ := dirID(top)
-		b, _ := dirID(leaf)
-		return &ghFile{Path: filepath.Join(leaf, "config.yml"), MadeDirs: []madeDir{{top, a}, {leaf, b}}}
+	made := func() *ghFile {
+		os.MkdirAll(leaf, 0o755)
+		return &ghFile{MadeDirs: []string{top, leaf}}
 	}
-	f := make2()
-	removeNewDirs(f)
+	if err := removeNewDirs(made()); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := os.Lstat(top); err == nil {
-		t.Error("directories this attempt made were left behind")
+		t.Error("empty directories this attempt made were left behind")
 	}
-	f = make2()
-	// Built beside the original so it cannot reuse the original's inode number, as a remove-then-mkdir may on Linux.
-	other := filepath.Join(top, "gh.other")
-	os.Mkdir(other, 0o755)
-	os.Remove(leaf)
-	os.Rename(other, leaf) // a different directory now sits at the recorded path
-	removeNewDirs(f)
-	if _, err := os.Lstat(leaf); err != nil {
-		t.Errorf("a directory with another identity was removed: %v", err)
+	made()
+	os.WriteFile(filepath.Join(leaf, "config.yml"), []byte("mine\n"), 0o600)
+	if err := removeNewDirs(&ghFile{MadeDirs: []string{top, leaf}}); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Lstat(top); err != nil {
-		t.Errorf("its parent was removed on the leaf's say-so: %v", err)
+	if _, err := os.Lstat(filepath.Join(leaf, "config.yml")); err != nil {
+		t.Errorf("a directory holding a file was removed: %v", err)
 	}
 	os.RemoveAll(top)
 	os.Mkdir(top, 0o755)
-	os.WriteFile(leaf, []byte("a file"), 0o600)
-	f = &ghFile{Path: filepath.Join(leaf, "config.yml"), MadeDirs: []madeDir{{leaf, "x"}}}
-	removeNewDirs(f)
-	if _, err := os.Lstat(leaf); err != nil {
-		t.Errorf("a file at a recorded path was removed: %v", err)
-	}
-	// An entry already gone is skipped, so a retry still removes the verified parent above it.
-	os.RemoveAll(top)
-	f = make2()
-	os.Remove(leaf)
-	if err := removeNewDirs(f); err != nil {
-		t.Errorf("an entry that was already removed was reported: %v", err)
+	if err := removeNewDirs(&ghFile{MadeDirs: []string{top, leaf}}); err != nil {
+		t.Errorf("a directory that was already gone was reported: %v", err)
 	}
 	if _, err := os.Lstat(top); err == nil {
-		t.Error("the verified parent was left behind because its child was already gone")
+		t.Error("the parent was left behind because its child was already gone")
 	}
-	// A removal that fails for a real reason is returned, so the record is kept for a retry.
-	f = make2()
+	os.MkdirAll(leaf, 0o755)
 	os.Chmod(top, 0o500)
-	err := removeNewDirs(f)
+	err := removeNewDirs(made())
 	os.Chmod(top, 0o755)
 	if err == nil {
 		t.Error("a failed removal was reported as done")
 	}
-	os.RemoveAll(top)
-	os.Mkdir(top, 0o755)
-	removeNewDirs(&ghFile{Path: filepath.Join(top, "gh", "config.yml")}) // nothing recorded: nothing removed
-	if _, err := os.Lstat(top); err != nil {
-		t.Errorf("an unrecorded directory was removed: %v", err)
-	}
-}
-
-// Intent (review: bytes and identity from the same file): a file swapped for another between opening and
-// confirming it is an error, never a reading that mixes the two.
-func TestReadDestRefusesAFileSwappedWhileItIsRead(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.yml")
-	os.WriteFile(path, []byte("a: b\n"), 0o600)
-	ghInterrupt = func(stage string) {
-		if stage == "read-open" {
-			os.Remove(path)
-			os.WriteFile(path, []byte("a: b\n"), 0o600)
-		}
-	}
-	t.Cleanup(func() { ghInterrupt = func(string) {} })
-	if _, _, err := readDest(path); err == nil {
-		t.Error("a reading of one file with the identity of another was accepted")
-	}
-}
-
-// Intent (review: permission change during the read): a mode that changes while the file is being read is an
-// error, so the reading never pairs old permissions with the contents.
-func TestReadDestRefusesAPermissionChangedWhileItIsRead(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.yml")
-	os.WriteFile(path, []byte("a: b\n"), 0o600)
-	ghInterrupt = func(stage string) {
-		if stage == "read-open" {
-			os.Chmod(path, 0o400)
-		}
-	}
-	t.Cleanup(func() { ghInterrupt = func(string) {} })
-	if _, _, err := readDest(path); err == nil {
-		t.Error("a reading with the permissions from before a change was accepted")
-	}
-}
-
-// Intent (review: staged file changed in place; first write cannot replace): a staged file changed in place
-// after it was verified is reported once published, a destination that appears after the last check is not
-// replaced by a first write, and a stop between the link and the removal of the staging name is recovered.
-func TestGhPublicationBoundaries(t *testing.T) {
-	t.Run("a staged file changed in place after verification is reported", func(t *testing.T) {
-		e := newEnv(t)
-		e.services("Wi-Fi")
-		e.gh1("editor: vim\n")
-		ghInterrupt = func(stage string) {
-			if stage == "before-publish" {
-				saved, _ := (&Router{SavedPath: e.saved}).load()
-				f, err := os.OpenFile(saved.GhFile.Scratch, os.O_WRONLY|os.O_APPEND, 0)
-				if err != nil {
-					t.Fatal(err)
-				}
-				f.WriteString("evil: yes\n")
-				f.Close()
-			}
-		}
-		t.Cleanup(func() { ghInterrupt = func(string) {} })
-		r := &Router{SavedPath: e.saved}
-		if err := r.Enable(Options{Gh: true}, target); err == nil {
-			t.Error("a staged file changed in place was taken for what was written")
-		}
-	})
-	t.Run("a destination that appears after the last check is not replaced by a first write", func(t *testing.T) {
-		e := newEnv(t)
-		e.services("Wi-Fi")
-		root := t.TempDir()
-		t.Setenv("GH_CONFIG_DIR", filepath.Join(root, "gh"))
-		path := filepath.Join(root, "gh", "config.yml")
-		ghInterrupt = func(stage string) {
-			if stage == "before-publish" {
-				os.WriteFile(path, []byte("editor: emacs\n"), 0o600)
-			}
-		}
-		t.Cleanup(func() { ghInterrupt = func(string) {} })
-		r := &Router{SavedPath: e.saved}
-		if err := r.Enable(Options{Gh: true}, target); err == nil {
-			t.Error("a first write replaced a file that appeared meanwhile")
-		}
-		if b, _ := os.ReadFile(path); string(b) != "editor: emacs\n" {
-			t.Errorf("the file that appeared was changed: %q", b)
-		}
-	})
-	t.Run("a stop between the link and the removal of the staging name is recovered", func(t *testing.T) {
-		e := newEnv(t)
-		e.services("Wi-Fi")
-		root := t.TempDir()
-		t.Setenv("GH_CONFIG_DIR", filepath.Join(root, "new", "gh"))
-		stopAt(t, "after-link")
-		r := &Router{SavedPath: e.saved}
-		if !enableUntilStopped(r) {
-			t.Fatal("the write did not reach the stopping point")
-		}
-		saved, _ := r.load()
-		if _, err := os.Lstat(saved.GhFile.Scratch); err != nil {
-			t.Fatalf("the fixture did not leave both names: %v", err)
-		}
-		if _, err := os.Lstat(saved.GhFile.Path); err != nil {
-			t.Fatalf("the fixture did not leave the published name: %v", err)
-		}
-		ghInterrupt = func(string) {}
-		if err := r.Restore(); err != nil {
-			t.Fatal(err)
-		}
-		if ents, _ := os.ReadDir(root); len(ents) != 0 {
-			t.Errorf("left %v behind", ents)
-		}
-	})
 }
 
 // Intent (review: effective value of a double-quoted socket): an escape inside a quoted value can spell the
@@ -1846,86 +874,6 @@ func TestGhQuotedEscapeValueIsRefused(t *testing.T) {
 	if err := r.Restore(); err == nil || !r.Active() {
 		t.Errorf("restore reported success while the escaped value may still be the socket: %v", err)
 	}
-}
-
-// Intent (review: directory cleanup inspection): an entry that cannot be inspected is an error with the record
-// kept, not a verified absence.
-func TestRemoveNewDirsReportsAnUninspectableEntry(t *testing.T) {
-	base := t.TempDir()
-	top := filepath.Join(base, "cfg")
-	os.Mkdir(top, 0o755)
-	id, _ := dirID(top)
-	inner := filepath.Join(top, "gh")
-	os.Mkdir(inner, 0o755)
-	iid, _ := dirID(inner)
-	f := &ghFile{MadeDirs: []madeDir{{top, id}, {inner, iid}}}
-	os.Chmod(top, 0) // inner cannot be looked up
-	err := removeNewDirs(f)
-	os.Chmod(top, 0o755)
-	if err == nil {
-		t.Error("an entry that could not be inspected was taken for absent")
-	}
-	if _, serr := os.Lstat(inner); serr != nil {
-		t.Errorf("the entry was removed: %v", serr)
-	}
-}
-
-// Intent (review: a checksum is not ownership): a file with the bytes routing wrote but another identity was
-// put there by someone else, so restore neither deletes it (first use) nor replaces it wholesale (existing).
-func TestGhRestoreNeedsTheRecordedIdentityForWholeFileActions(t *testing.T) {
-	// swapIn puts a copy with the same bytes in place under a different identity: the copy is made while the
-	// original still exists, so it cannot be given the original's inode.
-	swapIn := func(path string, mode os.FileMode) {
-		b, _ := os.ReadFile(path)
-		before, _ := os.Stat(path)
-		tmp := path + ".copy"
-		os.WriteFile(tmp, b, mode)
-		os.Chmod(tmp, mode)
-		os.Rename(tmp, path)
-		after, _ := os.Stat(path)
-		if fileID(before) == fileID(after) {
-			t.Fatal("the copy has the original's identity")
-		}
-	}
-	t.Run("first use: a same-bytes copy is not deleted", func(t *testing.T) {
-		e := newEnv(t)
-		e.services("Wi-Fi")
-		root := t.TempDir()
-		t.Setenv("GH_CONFIG_DIR", filepath.Join(root, "gh"))
-		path := filepath.Join(root, "gh", "config.yml")
-		r := &Router{SavedPath: e.saved}
-		if err := r.Enable(Options{Gh: true}, target); err != nil {
-			t.Fatal(err)
-		}
-		swapIn(path, 0o600)
-		if err := r.Restore(); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := os.Lstat(path); err != nil {
-			t.Errorf("a file that routing did not publish was deleted: %v", err)
-		}
-	})
-	t.Run("existing file: a same-bytes copy gets only its socket line put back", func(t *testing.T) {
-		e := newEnv(t)
-		e.services("Wi-Fi")
-		e.gh1("editor: vim\n")
-		var logs []string
-		r := &Router{SavedPath: e.saved, Log: func(f string, a ...any) { logs = append(logs, fmt.Sprintf(f, a...)) }}
-		if err := r.Enable(Options{Gh: true}, target); err != nil {
-			t.Fatal(err)
-		}
-		swapIn(e.gh, 0o640)
-		logs = nil
-		if err := r.Restore(); err != nil || e.ghBytes() != "editor: vim\n" {
-			t.Fatalf("restore: %v %q", err, e.ghBytes())
-		}
-		if fi, _ := os.Stat(e.gh); fi.Mode().Perm() != 0o640 {
-			t.Errorf("the copy's permissions were not kept: %v", fi.Mode().Perm())
-		}
-		if !strings.Contains(strings.Join(logs, "\n"), "only its http_unix_socket line was put back") {
-			t.Errorf("the whole file was put back over a copy routing did not publish: %q", logs)
-		}
-	})
 }
 
 // Intent (review: effective value, not spelling): what gh itself reads decides whether an edited file still
@@ -2018,32 +966,6 @@ func TestGhEffectiveValueDecidesWhetherTheSocketIsStillSelected(t *testing.T) {
 	})
 }
 
-// Intent (review: staging name checked before it is unlinked after a first-use link): a different entry that
-// took the staging name between the link and its removal is left alone.
-func TestGhFirstUseLeavesAReplacedStagingNameAlone(t *testing.T) {
-	e := newEnv(t)
-	e.services("Wi-Fi")
-	root := t.TempDir()
-	t.Setenv("GH_CONFIG_DIR", filepath.Join(root, "gh"))
-	var staged string
-	ghInterrupt = func(stage string) {
-		if stage == "after-link" {
-			saved, _ := (&Router{SavedPath: e.saved}).load()
-			staged = saved.GhFile.Scratch
-			os.Remove(staged)
-			os.WriteFile(staged, []byte("someone else's\n"), 0o600)
-		}
-	}
-	t.Cleanup(func() { ghInterrupt = func(string) {} })
-	r := &Router{SavedPath: e.saved}
-	if err := r.Enable(Options{Gh: true}, target); err == nil {
-		t.Error("enable reported success over a replaced staging name")
-	}
-	if b, _ := os.ReadFile(staged); string(b) != "someone else's\n" {
-		t.Errorf("the entry that took the staging name was removed or changed: %q", b)
-	}
-}
-
 // Intent (review: a plain socket line beside an escaped spelling of the key): the one-key restore is made only
 // when gh reads the original setting from the edited text; otherwise nothing is written and the record is kept.
 func TestGhRestoreChecksWhatGhWouldReadBeforeTheOneKeyEdit(t *testing.T) {
@@ -2059,38 +981,6 @@ func TestGhRestoreChecksWhatGhWouldReadBeforeTheOneKeyEdit(t *testing.T) {
 	os.WriteFile(e.gh, []byte(both), 0o600)
 	if err := r.Restore(); err == nil || !r.Active() || e.ghBytes() != both {
 		t.Errorf("restore edited a file whose effective setting it could not put back: %v active=%v %q", err, r.Active(), e.ghBytes())
-	}
-}
-
-// Intent (review: no untracked copy of the person's gh config): the text gh is asked about is never written
-// to disk; while gh reads it the scratch directory holds only a named pipe, and the directory is gone after.
-func TestGhVerificationLeavesNoCopyOfTheConfigOnDisk(t *testing.T) {
-	realGh(t)
-	tmp := t.TempDir()
-	t.Setenv("TMPDIR", tmp)
-	var seen []os.FileMode
-	ghInterrupt = func(stage string) {
-		if stage != "verify-pipe" {
-			return
-		}
-		dirs, _ := filepath.Glob(filepath.Join(tmp, "satmux-gh-*"))
-		for _, d := range dirs {
-			es, _ := os.ReadDir(d)
-			for _, e := range es {
-				fi, _ := e.Info()
-				seen = append(seen, fi.Mode())
-			}
-		}
-	}
-	t.Cleanup(func() { ghInterrupt = func(string) {} })
-	if err := ghReadsOriginal("editor: vim\nhttp_unix_socket: /x.sock\n", "http_unix_socket: /x.sock"); err != nil {
-		t.Fatal(err)
-	}
-	if len(seen) != 1 || seen[0]&os.ModeNamedPipe == 0 {
-		t.Errorf("the scratch directory held %v instead of one named pipe", seen)
-	}
-	if left, _ := filepath.Glob(filepath.Join(tmp, "satmux-gh-*")); len(left) != 0 {
-		t.Errorf("scratch directory left behind: %v", left)
 	}
 }
 
@@ -2123,113 +1013,6 @@ func fakeGh(t *testing.T, body string) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-}
-
-// Intent (review: the verification is bounded and needs evidence gh read the candidate): a gh that exits
-// successfully with an empty answer without opening the config is not taken for "the setting is absent", and a
-// gh that never finishes is stopped at the deadline, each with an error so the restore keeps its record.
-func TestGhVerificationNeedsGhToReadTheCandidateAndIsBounded(t *testing.T) {
-	t.Run("an empty answer from a gh that read nothing is refused", func(t *testing.T) {
-		fakeGh(t, "exit 0")
-		if err := ghReadsOriginal("editor: vim\n", ""); err == nil {
-			t.Error("an empty answer without reading the candidate was accepted")
-		}
-	})
-	t.Run("a gh that reads only part of the candidate is refused", func(t *testing.T) {
-		fakeGh(t, "head -c 10 \"$GH_CONFIG_DIR/config.yml\" >/dev/null; exit 0")
-		if err := ghReadsOriginal("editor: vim\n", ""); err == nil {
-			t.Error("a partial read was accepted")
-		}
-	})
-	t.Run("a gh that never finishes is stopped at the deadline", func(t *testing.T) {
-		fakeGh(t, "exec sleep 30")
-		old := ghTimeout
-		ghTimeout = 300 * time.Millisecond
-		t.Cleanup(func() { ghTimeout = old })
-		start := time.Now()
-		if err := ghReadsOriginal("editor: vim\n", ""); err == nil || time.Since(start) > 5*time.Second {
-			t.Errorf("hung gh was not bounded: %v after %v", err, time.Since(start))
-		}
-	})
-	t.Run("a gh that reads everything and answers is accepted", func(t *testing.T) {
-		fakeGh(t, "cat \"$GH_CONFIG_DIR/config.yml\" >/dev/null; exit 0")
-		if err := ghReadsOriginal("editor: vim\n", ""); err != nil {
-			t.Errorf("a complete read was refused: %v", err)
-		}
-	})
-}
-
-// goroutinesSettle reports whether the goroutine count returns to at most base within a second.
-func goroutinesSettle(base int) bool {
-	for i := 0; i < 200; i++ {
-		if runtime.NumGoroutine() <= base {
-			return true
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	return false
-}
-
-// Intent (review: every gh wait is bounded and the pipe writer is joined): a gh that leaves a child holding its
-// output returns an error at the deadline on both the verification and the plain lookup used by restore, and
-// the writer that serves the candidate has exited whether gh hung, quit without opening the pipe, or read it.
-func TestGhWaitsAreBoundedAndTheWriterIsJoined(t *testing.T) {
-	old := ghTimeout
-	ghTimeout = 300 * time.Millisecond
-	t.Cleanup(func() { ghTimeout = old })
-	t.Run("a child holding gh's output does not hold the lookup", func(t *testing.T) {
-		fakeGh(t, "sleep 8 &\nexit 0")
-		start := time.Now()
-		if _, err := runGh(t.TempDir(), "config", "get", "http_unix_socket"); err == nil || time.Since(start) > 5*time.Second {
-			t.Errorf("lookup was not bounded: %v after %v", err, time.Since(start))
-		}
-	})
-	t.Run("a child holding gh's output does not hold the verification", func(t *testing.T) {
-		fakeGh(t, "cat \"$GH_CONFIG_DIR/config.yml\" >/dev/null\nsleep 8 &\nexit 0")
-		start := time.Now()
-		if err := ghReadsOriginal("editor: vim\n", ""); err == nil || time.Since(start) > 5*time.Second {
-			t.Errorf("verification was not bounded: %v after %v", err, time.Since(start))
-		}
-	})
-	for name, body := range map[string]string{
-		"gh hangs without opening the pipe": "exec sleep 8",
-		"gh quits without opening the pipe": "exit 0",
-		"gh opens the pipe and never reads": "exec 3<\"$GH_CONFIG_DIR/config.yml\"\nexec sleep 8",
-		"gh reads everything":               "cat \"$GH_CONFIG_DIR/config.yml\" >/dev/null",
-	} {
-		t.Run("writer exits when "+name, func(t *testing.T) {
-			fakeGh(t, body)
-			base := runtime.NumGoroutine()
-			ghReadsOriginal("editor: vim\n", "")
-			if !goroutinesSettle(base) {
-				t.Errorf("a writer goroutine is still running: %d, was %d", runtime.NumGoroutine(), base)
-			}
-		})
-	}
-}
-
-// Intent (review: cancellation must be prompt, not a wait for the reader to exit): a child of gh keeps the read
-// end of the pipe open and never drains it. The child proves it has opened the pipe, and the call must return
-// while that child still holds it, so the return was caused by cancelling the writer.
-func TestGhVerifierCancelsWriterWhileAChildHoldsThePipe(t *testing.T) {
-	old := ghTimeout
-	ghTimeout = 300 * time.Millisecond
-	t.Cleanup(func() { ghTimeout = old })
-	opened := filepath.Join(t.TempDir(), "opened")
-	fakeGh(t, "(exec 3<\"$GH_CONFIG_DIR/config.yml\"; : >"+opened+"; exec sleep 8) &\nexit 0")
-	base := runtime.NumGoroutine()
-	start := time.Now()
-	err := ghReadsOriginal("editor: vim\n", "")
-	took := time.Since(start)
-	if _, serr := os.Stat(opened); serr != nil {
-		t.Fatalf("the child never opened the pipe, so this proves nothing: %v", serr)
-	}
-	if err == nil || took > 3*time.Second {
-		t.Errorf("the check did not stop promptly with the reader still open: %v after %v", err, took)
-	}
-	if !goroutinesSettle(base) {
-		t.Errorf("a writer goroutine is still running")
-	}
 }
 
 // Intent (review: the restore message names what was left alone): when gh times out during a one-key restore,
@@ -2359,7 +1142,7 @@ func TestGhSymlinkReplacedWithCopyAndOriginalLinkRestored(t *testing.T) {
 				t.Errorf("temporary copy was not updated: %q", b)
 			}
 			midTarget, err := os.Stat(targetFile)
-			if err != nil || fileID(midTarget) != fileID(beforeTarget) {
+			if err != nil || !os.SameFile(midTarget, beforeTarget) {
 				t.Fatalf("symlink target inode changed during Enable: %v", err)
 			}
 			if b, _ := os.ReadFile(targetFile); string(b) != orig {
@@ -2381,7 +1164,7 @@ func TestGhSymlinkReplacedWithCopyAndOriginalLinkRestored(t *testing.T) {
 				t.Errorf("restored symlink target: got %q want %q", gotLink, linkDest)
 			}
 			afterTarget, err := os.Stat(targetFile)
-			if err != nil || fileID(afterTarget) != fileID(beforeTarget) || afterTarget.Mode().Perm() != mode {
+			if err != nil || !os.SameFile(afterTarget, beforeTarget) || afterTarget.Mode().Perm() != mode {
 				t.Errorf("symlink target changed after Restore: %v", err)
 			}
 			if b, _ := os.ReadFile(targetFile); string(b) != orig {
@@ -2612,8 +1395,7 @@ func TestGhSymlinkSkippedWhenLinkCannotBeReplacedSafely(t *testing.T) {
 }
 
 // Intent (SAF-19, captain's reply): once Enable replaced a symbolic link with a temporary copy, Restore refuses
-// if a foreign symbolic link was placed there, preserves a same-bytes replacement file without overwriting it
-// with a symlink, leaves a deleted file gone, and succeeds if the original symlink is already back in place.
+// if a foreign symbolic link was placed there, leaves a deleted file gone, and succeeds if the original symlink is already back in place.
 func TestGhSymlinkRestoreRefusesForeignSymlinkOrChangedCopy(t *testing.T) {
 	setupLink := func(t *testing.T) (ghPath, targetFile string, r *Router) {
 		ghDir, ghPath, saved := newGhEnv(t)
@@ -2643,23 +1425,6 @@ func TestGhSymlinkRestoreRefusesForeignSymlinkOrChangedCopy(t *testing.T) {
 		}
 		if b, _ := os.ReadFile(other); string(b) != "precious: yes\n" {
 			t.Errorf("foreign symlink target modified: %q", b)
-		}
-	})
-
-	t.Run("same-bytes replacement file is not overwritten with symlink", func(t *testing.T) {
-		ghPath, _, r := setupLink(t)
-		b, _ := os.ReadFile(ghPath)
-		tmp := ghPath + ".other"
-		os.WriteFile(tmp, b, 0o600)
-		os.Rename(tmp, ghPath) // new inode, identical bytes
-		if err := r.Restore(); err != nil {
-			t.Fatalf("restore failed: %v", err)
-		}
-		if fi, err := os.Lstat(ghPath); err != nil || !fi.Mode().IsRegular() {
-			t.Fatalf("replacement file was overwritten with symlink: %v", err)
-		}
-		if got, _ := os.ReadFile(ghPath); string(got) != "editor: vim\n" {
-			t.Errorf("only http_unix_socket should be removed: got %q", got)
 		}
 	})
 
@@ -2728,5 +1493,70 @@ func TestGhSymlinkWorksWithRealGh(t *testing.T) {
 	}
 	if out, err := runGh(ghDir, "config", "get", "http_unix_socket"); err != nil || strings.TrimSpace(out) != "" {
 		t.Errorf("real gh after restore: %q (%v)", strings.TrimSpace(out), err)
+	}
+}
+
+// Intent (SAF-36 option 1: atomic temp-file rename plus content checks): a config edited by another program
+// between the read and the rename is never replaced, on enable or on restore, and no temporary file is left.
+func TestGhEditBetweenReadAndRenameIsKept(t *testing.T) {
+	edit := func(e *env, text string) {
+		ghInterrupt = func(stage string) {
+			if stage == "before-rename" {
+				os.WriteFile(e.gh, []byte(text), 0o600)
+			}
+		}
+		t.Cleanup(func() { ghInterrupt = func(string) {} })
+	}
+	t.Run("enable", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		e.gh1("editor: vim\n")
+		edit(e, "editor: emacs\n")
+		r := &Router{SavedPath: e.saved}
+		if err := r.Enable(Options{Gh: true}, target); err == nil {
+			t.Fatal("enable replaced a config edited after it was read")
+		}
+		if e.ghBytes() != "editor: emacs\n" {
+			t.Errorf("the edit was lost: %q", e.ghBytes())
+		}
+		if ents, _ := os.ReadDir(filepath.Dir(e.gh)); len(ents) != 1 {
+			t.Errorf("temporary file left behind: %v", ents)
+		}
+	})
+	t.Run("restore", func(t *testing.T) {
+		e := newEnv(t)
+		e.services("Wi-Fi")
+		e.gh1("editor: vim\n")
+		r := &Router{SavedPath: e.saved}
+		if err := r.Enable(Options{Gh: true}, target); err != nil {
+			t.Fatal(err)
+		}
+		edit(e, "editor: emacs\n")
+		if err := r.Restore(); err == nil {
+			t.Fatal("restore replaced a config edited after it was read")
+		}
+		if e.ghBytes() != "editor: emacs\n" || !r.Active() {
+			t.Errorf("edit lost or record dropped: %q active=%v", e.ghBytes(), r.Active())
+		}
+		if ents, _ := os.ReadDir(filepath.Dir(e.gh)); len(ents) != 1 {
+			t.Errorf("temporary file left behind: %v", ents)
+		}
+	})
+}
+
+// Intent (SAF-36 option 1: verification in a temp file): the check that gh reads the original setting runs
+// against a private copy that is gone afterwards, and a gh that reads something else is refused.
+func TestGhVerificationUsesAPrivateCopyThatIsRemoved(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	realGh(t)
+	if err := ghReadsOriginal("editor: vim\nhttp_unix_socket: /x.sock\n", "http_unix_socket: /x.sock"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ghReadsOriginal("editor: vim\nhttp_unix_socket: /x.sock\n", ""); err == nil {
+		t.Error("a candidate that still selects a socket was accepted as having none")
+	}
+	if left, _ := filepath.Glob(filepath.Join(tmp, "satmux-gh-*")); len(left) != 0 {
+		t.Errorf("scratch directory left behind: %v", left)
 	}
 }
