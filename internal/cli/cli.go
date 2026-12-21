@@ -36,6 +36,7 @@ type CLI struct {
 	Config ConfigCmd `cmd:"" help:"Show, create or change the config file."`
 	Nodes  NodesCmd  `cmd:"" help:"List the Fly relay nodes in your account, the kept node apart; --delete removes leftovers."`
 	Node   NodeCmd   `cmd:"" help:"Keep one long-lived Fly node for flights: keep, drop, export, import."`
+	Phone  PhoneCmd  `cmd:"" help:"Serve an iPhone running Hiddify from the kept node: enable, profile, status, disable."`
 	Router RouterCmd `cmd:"" help:"Run router mode on a GL.iNet router from here: install, up, off, status, doctor, uninstall."`
 	Run    RunCmd    `cmd:"" help:"Run the client in the foreground from a kept-node bundle (what the router's client service runs)."`
 	Bench  BenchCmd  `cmd:"" help:"Time a few URLs direct and through the running client."`

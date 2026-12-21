@@ -21,6 +21,7 @@ import (
 	"github.com/alexg0/satmux-flight/internal/doctor"
 	"github.com/alexg0/satmux-flight/internal/fly"
 	"github.com/alexg0/satmux-flight/internal/netinfo"
+	"github.com/alexg0/satmux-flight/internal/phone"
 	"github.com/alexg0/satmux-flight/internal/route"
 )
 
@@ -546,5 +547,14 @@ func (a *App) checkKept(ctx context.Context, f *fly.Fly, st fly.KeptState, add, 
 		addRaw(doctor.Warn, "kept node port", fmt.Sprintf("%s does not answer (%v)", relayAddr(k.Host, k.Port), err), "satmux-flight up")
 	} else {
 		addRaw(doctor.OK, "kept node port", relayAddr(k.Host, k.Port)+" answers", "")
+	}
+	if f.PhoneRecorded() != "" {
+		pk := *k
+		pk.Port = phone.Port
+		if err := probeKept(pctx, pk, 25*time.Second); err != nil {
+			addRaw(doctor.Warn, "phone server port", fmt.Sprintf("%s does not answer (%v)", relayAddr(pk.Host, pk.Port), err), "satmux-flight phone status")
+		} else {
+			addRaw(doctor.OK, "phone server port", relayAddr(pk.Host, pk.Port)+" answers", "")
+		}
 	}
 }

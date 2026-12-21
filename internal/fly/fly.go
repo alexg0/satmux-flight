@@ -546,6 +546,9 @@ func (f *Fly) machineStates(ctx context.Context, app string) ([]string, error) {
 	}
 	var st []string
 	for _, m := range l {
+		if str(m, "name") == PhoneMachineName {
+			continue // the phone server is not the relay: it must not make a relay-less app look healthy
+		}
 		if str(m, "state") == "" {
 			return nil, backend.Errf(backend.ExitBackend, "", "fly machine list: a machine has no state, so the list cannot be trusted")
 		}

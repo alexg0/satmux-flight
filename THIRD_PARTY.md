@@ -60,4 +60,11 @@ licenses are in the module cache and in each module's repository.
 Router mode downloads SagerNet's own OpenWrt package of [sing-box](https://github.com/SagerNet/sing-box) 1.14.10 onto
 the router at `router install`, checks its SHA-256, and copies the `sing-box` program and the licence file onto the
 router. sing-box is never part of this repository or of a satmux-flight release, and satmux-flight links none of its
-code; it runs as a separate program. Its source and licence are at the link above.
+code; it runs as a separate program. The phone server (`phone enable`) likewise runs the upstream image
+`ghcr.io/sagernet/sing-box` v1.14.10, pinned by digest, on the user's own Fly account; it is never built into satmux-flight's image.
+Its source and licence are at the link above.
+
+## skip2/go-qrcode (MIT)
+
+`phone profile --qr` draws its QR code with [skip2/go-qrcode](https://github.com/skip2/go-qrcode), a Go module that
+is linked into the binary.
