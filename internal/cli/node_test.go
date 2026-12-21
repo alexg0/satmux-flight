@@ -1384,3 +1384,113 @@ func TestAKeptNodeWhoseFirstDeadlineWasNeverConfirmedIsReportedAndNotExported(t 
 		t.Errorf("up used the node: %d %s", code, errOut)
 	}
 }
+
+func runAs(version string, args ...string) (int, string, string) {
+	var o, e bytes.Buffer
+	code := Run(version, args, &o, &e)
+	return code, o.String(), e.String()
+}
+
+// Intent (task goal): node update, after the login check, puts this version's relay on the kept node, leaves
+// the address and expiry as they were, and a second run says the node is already on this version.
+func TestNodeUpdateDeploysThisVersionAndSaysWhenCurrent(t *testing.T) {
+	home, app := keepNode(t)
+	before := keptDeadlines(t, home)
+	code, _, errOut := runAs("0.1.1", "node", "update")
+	if code != 0 || !strings.Contains(errOut, "updated the relay of "+app) || !strings.Contains(errOut, "satmux-flight:v0.1.1") {
+		t.Fatalf("update: %d\n%s", code, errOut)
+	}
+	if got := keptDeadlines(t, home); got != before {
+		t.Errorf("deadlines changed: %+v -> %+v", before, got)
+	}
+	code, _, errOut = runAs("0.1.1", "node", "update")
+	if code != 0 || !strings.Contains(errOut, "already on this version") {
+		t.Errorf("second update: %d\n%s", code, errOut)
+	}
+	if n := strings.Count(readTestFile(t, filepath.Join(os.Getenv("FAKE_DIR"), "calls.log")), "--image ghcr.io/alexg0/satmux-flight:v0.1.1"); n != 1 {
+		t.Errorf("%d deploys of v0.1.1", n)
+	}
+}
+
+// Intent (task goal): update needs the Fly login and refuses on the computer that did not make the node.
+func TestNodeUpdateNeedsLoginAndTheMaker(t *testing.T) {
+	keepNode(t)
+	bundle := filepath.Join(t.TempDir(), "b.json")
+	if code, _, errOut := run("node", "export", bundle); code != 0 {
+		t.Fatal(errOut)
+	}
+	t.Setenv("FAKE_WHOAMI", "notoken")
+	if code, _, _ := runAs("0.1.1", "node", "update"); code != 3 {
+		t.Errorf("without a login: exit %d, want 3", code)
+	}
+	t.Setenv("FAKE_WHOAMI", "ok")
+	setup(t)
+	if code, _, errOut := run("node", "import", bundle); code != 0 {
+		t.Fatal(errOut)
+	}
+	if code, _, errOut := runAs("0.1.1", "node", "update"); code == 0 || !strings.Contains(errOut, "another computer") {
+		t.Errorf("importer: %d %s", code, errOut)
+	}
+}
+
+// Intent (task goal): nodes and doctor show the relay image and say when it is older than this satmux-flight,
+// pointing at node update.
+func TestNodesAndDoctorFlagAnOlderRelay(t *testing.T) {
+	keepNode(t) // deployed by version "test": image :vtest
+	code, out, _ := runAs("0.1.1", "nodes")
+	if code != 0 || !strings.Contains(out, "relay image ghcr.io/alexg0/satmux-flight:vtest") || !strings.Contains(out, "node update") {
+		t.Fatalf("nodes:\n%s", out)
+	}
+	if code, _, errOut := runAs("0.1.1", "node", "update"); code != 0 {
+		t.Fatal(errOut)
+	}
+	code, out, _ = runAs("0.1.1", "nodes")
+	if code != 0 || !strings.Contains(out, "relay image ghcr.io/alexg0/satmux-flight:v0.1.1\n") || strings.Contains(out, "node update") {
+		t.Errorf("after update:\n%s", out)
+	}
+	ln := standInRelay(t)
+	defer ln.Close()
+	cfg, _ := testApp().load(nil)
+	be, _ := testApp().buildBackend(cfg)
+	f := be.(*fly.Fly)
+	f.Version = "0.1.1"
+	f.Image = ""
+	var got []doctor.Result
+	add := func(l doctor.Level, name, detail, fix string, _ ...string) {
+		got = append(got, doctor.Result{Level: l, Name: name, Detail: detail, Fix: fix})
+	}
+	_, st, err := f.Overview(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	testApp().checkKept(t.Context(), f, st, add, add)
+	for _, r := range got {
+		if r.Name == "kept node relay" && r.Level == doctor.OK && strings.Contains(r.Detail, "v0.1.1") {
+			return
+		}
+	}
+	t.Errorf("doctor after update: %+v", got)
+}
+
+// Intent (task goal): doctor warns, pointing at node update, while the relay is older than this satmux-flight.
+func TestDoctorWarnsOfAnOlderRelay(t *testing.T) {
+	keepNode(t)
+	ln := standInRelay(t)
+	defer ln.Close()
+	cfg, _ := testApp().load(nil)
+	be, _ := testApp().buildBackend(cfg)
+	f := be.(*fly.Fly)
+	f.Version = "0.1.1"
+	var got []doctor.Result
+	add := func(l doctor.Level, name, detail, fix string, _ ...string) {
+		got = append(got, doctor.Result{Level: l, Name: name, Detail: detail, Fix: fix})
+	}
+	_, st, _ := f.Overview(t.Context())
+	testApp().checkKept(t.Context(), f, st, add, add)
+	for _, r := range got {
+		if r.Name == "kept node relay" && r.Level == doctor.Warn && r.Fix == "satmux-flight node update" {
+			return
+		}
+	}
+	t.Errorf("no relay warning: %+v", got)
+}

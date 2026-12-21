@@ -570,6 +570,13 @@ func (a *App) checkKept(ctx context.Context, f *fly.Fly, st fly.KeptState, add, 
 		return
 	}
 	addRaw(doctor.OK, "kept node", fmt.Sprintf("%s %s port %d, machine %s; %s; expires %s", k.App, k.Host, k.Port, f.KeptMachine(ctx, k.App), fly.KeptIdleCost, expiryText(k.Expires)), "")
+	if img := f.KeptRelayImage(ctx, k.App); img != "" {
+		if note := f.RelayVersionNote(img); note != "" {
+			addRaw(doctor.Warn, "kept node relay", fmt.Sprintf("%s runs %s; %s", k.App, img, note), "satmux-flight node update")
+		} else {
+			addRaw(doctor.OK, "kept node relay", img, "")
+		}
+	}
 	pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if err := probeKept(pctx, *k, 25*time.Second); err != nil {

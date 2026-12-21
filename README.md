@@ -179,8 +179,8 @@ When you have dealt with the node, `satmux-flight off --release` clears the hold
 | `nodes [--delete]` | Run the [leftover collector](#the-leftover-collector), then list satmux nodes on your Fly account, the kept node apart; `--delete` shows the leftovers and deletes exactly those you confirm. It never offers the kept node. |
 | `node keep [--region r] [--for d]` | Create or adopt the kept node, which expires after `--for` (default `fly.kept_for`) (see [The kept node](#the-kept-node)). |
 | `node extend [--for d]` | Give the kept node a fresh period (needs your Fly login); only on the computer that made it. |
+| `node drop [--yes] [--forget]` | Delete the kept node, after asking; `--forget` only clears this computer's record. |
 | `node drop [name] [--yes] [--forget]` | Delete the kept node, after asking; on a computer with no kept node recorded, it offers each kept node made on another computer (name one to use `--yes`). `--forget` only clears this computer's record. |
-| `node export [path]` / `node import <path>` | Write or read a 0600 bundle (no private key) so a router or a second Mac connects to the kept node. |
 | `router install\|up [duration]\|off\|status\|doctor\|uninstall` | Run satmux for a GL.iNet router's whole LAN (see [Router mode](#router-mode)). |
 | `phone enable\|profile [--qr]\|status\|disable` | Serve an iPhone running Hiddify from the kept node (see [iPhone with Hiddify](#iphone-with-hiddify)). |
 | `run --bundle <file>` | The client in the foreground from a `node export` bundle: what the router's client service runs. |
@@ -297,6 +297,7 @@ satmux-flight up                   # reuses it, read-only, while this Mac's rela
 satmux-flight up --temp            # a throwaway node anyway; the kept node is not touched
 satmux-flight node keep --for 72h  # live 72 hours instead of the default 168
 satmux-flight node extend --for 72h  # a fresh period from now (on the computer that made it)
+satmux-flight node update          # after upgrading satmux-flight: the kept node gets this version's relay
 satmux-flight node drop            # delete it now (asks first; --yes for scripts)
 satmux-flight node drop satmux-kept-lhr-0a1b2c   # on another computer: delete the one made elsewhere
 ```
@@ -312,6 +313,8 @@ client that is already running keeps its kind of node; `off` first to switch bet
 
 1. **The node stops serving by itself.** The relay is given its deadline and exits at that time, whether or not the computer that made the node is on. After that no client can use the node, and `up` refuses it.
 2. **The computer that ran `node keep` deletes the app.** A small background process there removes the app, its address and its machine, even while a flight is using it. That process does not survive a restart of the computer: until it runs again, the stopped app and its address still cost about $2 a month, and `node drop` deletes them at once. A day later any computer signed in to the same Fly account deletes it (see "Any computer deletes it a day after the deadline" below). The node cannot delete itself, because that would need your Fly credentials on the machine.
+
+**Updating.** A kept node keeps the relay it was made with: upgrading satmux-flight does not change it, and `up` never redeploys it. `satmux-flight node update` (on the computer that made the node, with your Fly login) deploys `ghcr.io/alexg0/satmux-flight:v<this version>` as the relay and moves the sing-box machine to the image pinned in this version if it differs. The app, address, keys, secrets and expiry are not touched, and the sing-box machine keeps its config, port and metadata. A node already on this version is left alone and the command says so. A build without a version refuses unless `fly.image` names the relay image. `nodes` and `doctor` show the relay's image tag and say when it is older than this satmux-flight (a node made by an unversioned build runs `:latest`, which they also flag), pointing at `node update`.
 
 This computer keeps one record of the node's deadlines. The deadline shown by `nodes`, `doctor`, `up` and an exported bundle is the one the node is confirmed to hold. While a new one has not been confirmed (Fly refused it, or this computer could not record it after Fly accepted it), deleting waits for the latest deadline the node may still hold, however many updates fail; running `node keep` or `node extend` again settles it. The deleting process starts before anything that bills is set up, so a half-finished `node keep` is still cleaned up. An app that Fly's list does not show is never assumed to be gone, since a different login or a narrower token can hide an app that still bills. The record is kept and the deletion is tried again for a day; clear it with `node drop --forget`, which deletes nothing. `nodes` and `doctor` show the expiry; `doctor` does not contact an expired node.
 

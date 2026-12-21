@@ -23,6 +23,7 @@ type NodeCmd struct {
 	Keep   NodeKeepCmd   `cmd:"" help:"Create the kept Fly node, or adopt the one this Mac already has. Costs about $2.30 a month idle."`
 	Drop   NodeDropCmd   `cmd:"" help:"Delete the kept node, or one made on another computer. Asks first."`
 	Extend NodeExtendCmd `cmd:"" help:"Start a fresh period for the kept node, so it is deleted later; only on the computer that made it."`
+	Update NodeUpdateCmd `cmd:"" help:"Put this version's relay on the kept node and bring its sing-box machine to the pinned image; the app, address, keys and expiry stay. Only on the computer that made it."`
 	Export NodeExportCmd `cmd:"" help:"Write a 0600 client bundle (address, port, token, pin, certificate and expiry; no private key) for the router or a second Mac."`
 	Import NodeImportCmd `cmd:"" help:"Share a kept node made elsewhere, from a bundle written by node export."`
 }
@@ -147,6 +148,45 @@ func (n *NodeExtendCmd) Run(a *App) error {
 		return err
 	}
 	a.say(cfg, "the kept node now expires at %s; export a fresh bundle for the router or a second Mac", expiryText(at))
+	return nil
+}
+
+// NodeUpdateCmd redeploys the kept node with this version's images.
+type NodeUpdateCmd struct{}
+
+// Run updates the relay and the sing-box machine in place. The node's secrets and lifecycle record are not
+// touched, so its address, keys and expiry are what they were.
+func (n *NodeUpdateCmd) Run(a *App) error {
+	cfg, f, err := a.flyFor(map[string]string{"backend": "fly"})
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
+	defer cancel()
+	if err := a.ensureLogin(ctx, cfg, f); err != nil {
+		return err
+	}
+	unlock, err := lockState(cfg)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	r, err := f.UpdateKept(ctx)
+	if err != nil {
+		return err
+	}
+	switch {
+	case r.RelayDeployed:
+		a.say(cfg, "updated the relay of %s from %s to %s; its address, keys and expiry are unchanged", r.App, orNone(r.RelayBefore), r.RelayAfter)
+	default:
+		a.say(cfg, "the relay of %s is already on this version (%s); left alone", r.App, r.RelayAfter)
+	}
+	switch {
+	case r.PhoneUpdated:
+		a.say(cfg, "updated the sing-box machine from %s to %s", orNone(r.PhoneBefore), r.PhoneAfter)
+	case r.PhoneAfter != "":
+		a.say(cfg, "the sing-box machine is already on the pinned image; left alone")
+	}
 	return nil
 }
 

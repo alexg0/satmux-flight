@@ -179,6 +179,16 @@ func printKept(a *App, f *fly.Fly, ctx context.Context, k fly.KeptState) bool {
 				end = "EXPIRED at " + expiryText(k.Recorded.Expires) + " and no longer used"
 			}
 			fmt.Fprintf(a.Out, "  %s port %d, machine %s; %s; %s; `satmux-flight node drop` deletes it now\n", k.Recorded.Host, k.Recorded.Port, f.KeptMachine(ctx, k.Recorded.App), fly.KeptIdleCost, end)
+			if img := f.KeptRelayImage(ctx, k.Recorded.App); img != "" {
+				line := "  relay image " + img
+				if note := f.RelayVersionNote(img); note != "" {
+					line += "; " + note + "; `satmux-flight node update` puts this version on it"
+					if !k.Recorded.Maker {
+						line += " (run it on the computer that made the node)"
+					}
+				}
+				fmt.Fprintln(a.Out, line)
+			}
 		}
 	}
 	for _, o := range k.Others {
