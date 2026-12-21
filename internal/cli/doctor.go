@@ -20,6 +20,7 @@ import (
 	"github.com/alexg0/satmux-flight/internal/config"
 	"github.com/alexg0/satmux-flight/internal/doctor"
 	"github.com/alexg0/satmux-flight/internal/fly"
+	"github.com/alexg0/satmux-flight/internal/hiddify"
 	"github.com/alexg0/satmux-flight/internal/netinfo"
 	"github.com/alexg0/satmux-flight/internal/phone"
 	"github.com/alexg0/satmux-flight/internal/route"
@@ -107,6 +108,7 @@ func (d *DoctorCmd) Run(a *App) error {
 	}
 	_ = exit
 
+	a.checkHiddify(cfg, d.Offline, add, addRaw)
 	cs := a.checkClient(cfg, add)
 	a.checkNode(cfg, be, berr, login, d.Offline, d.Fetch, add, addRaw)
 	a.checkProxies(cfg, cs, add)
@@ -324,6 +326,15 @@ const (
 
 // checkClient reports whether the local client answers, and returns that.
 func (a *App) checkClient(cfg *config.Config, add adder) clientState {
+	if appMode(cfg) {
+		// The Hiddify app is the client and is not this tool's process, so nothing local answers.
+		if readSession(cfg.Paths.State) == nil {
+			add(doctor.OK, "client", "Hiddify app mode: no session (start one with `satmux-flight up`)", "")
+			return clientDown
+		}
+		add(doctor.OK, "client", "Hiddify app mode: connect and disconnect in the Hiddify app", "")
+		return clientUp
+	}
 	st, err := fetchStatus(cfg)
 	expected := daemonPID(cfg) != 0 || router(cfg, a).Active() || fileExists(stPath(cfg, "deadline"))
 	if err != nil {
@@ -557,4 +568,61 @@ func (a *App) checkKept(ctx context.Context, f *fly.Fly, st fly.KeptState, add, 
 			addRaw(doctor.OK, "phone server port", relayAddr(pk.Host, pk.Port)+" answers", "")
 		}
 	}
+}
+
+// checkHiddify reports the client setting, the Hiddify that is installed and, for a session, the node's port
+// 8444, which is what Hiddify connects to. Dialing it wakes a stopped machine, so it runs only with a session
+// and not with --offline.
+func (a *App) checkHiddify(cfg *config.Config, offline bool, add, addRaw adder) {
+	if !hiddifyClient(cfg) {
+		add(doctor.OK, "client setting", "satmux (set client = hiddify, or use --client hiddify, to use Hiddify)", "")
+		return
+	}
+	if err := refuseHiddifyBackend(cfg); err != nil {
+		addRaw(doctor.Fail, "client setting", err.Error(), "satmux-flight config set backend fly")
+		return
+	}
+	add(doctor.OK, "client setting", clientLabel(cfg), "")
+	in, err := hiddify.Locate(hiddifyEnv(), cfg.Get("hiddify.mode"), cfg.Get("hiddify.path"))
+	if err != nil {
+		addRaw(doctor.Fail, "Hiddify", err.Error(), "install Hiddify (https://github.com/hiddify/hiddify-app/releases), or `satmux-flight config set client satmux`")
+		return
+	}
+	addRaw(doctor.OK, "Hiddify", fmt.Sprintf("version %s (app %s, core %s)", in.Version, orNone(in.App), orNone(in.Core)), "")
+	if coreMode(cfg) {
+		if daemonPID(cfg) == 0 {
+			if err := corePortsFree(); err != nil {
+				addRaw(doctor.Warn, "Hiddify core ports", err.Error(), "")
+			}
+		}
+	}
+	sess := readSession(cfg.Paths.State)
+	if appMode(cfg) && sess != nil {
+		// The node outlives its auto-off while Hiddify is connected, because ending it would cut this computer off.
+		if dl := readInt(stPath(cfg, "deadline")); dl > 0 && time.Now().Unix() >= dl {
+			addRaw(doctor.Warn, "node kept for Hiddify", "the auto-off time has passed but the node is kept while Hiddify is connected to it (about 14 cents a day for the machine and address)", "press Disconnect in the Hiddify app")
+		}
+	}
+	if offline || sess == nil || sess.Addr == "" {
+		return
+	}
+	host, _, err := net.SplitHostPort(sess.Addr)
+	if err != nil {
+		return
+	}
+	srv := relayAddr(host, phone.Port)
+	c, derr := net.DialTimeout("tcp", srv, serverDialTimeout)
+	if derr != nil {
+		addRaw(doctor.Warn, "sing-box port", fmt.Sprintf("%s does not answer (%v); a stopped Fly machine wakes on the first connection", srv, derr), "satmux-flight up")
+		return
+	}
+	c.Close()
+	addRaw(doctor.OK, "sing-box port", srv+" answers", "")
+}
+
+func orNone(s string) string {
+	if s == "" {
+		return "not found"
+	}
+	return s
 }

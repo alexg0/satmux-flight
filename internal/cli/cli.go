@@ -22,6 +22,7 @@ import (
 type Globals struct {
 	Backend string           `help:"Backend: fly (default), ssh, manual, or a plugin name." name:"backend"`
 	Region  string           `help:"Fly region: auto or a code such as lhr." name:"region"`
+	Client  string           `help:"Client: satmux (default) or hiddify (Hiddify carries this computer's traffic; fly backend only)." name:"client"`
 	Version kong.VersionFlag `help:"Print the version and exit."`
 }
 
@@ -132,6 +133,9 @@ func (a *App) flags(extra map[string]string) map[string]string {
 	}
 	if a.Globals.Region != "" {
 		m["fly.region"] = a.Globals.Region
+	}
+	if a.Globals.Client != "" {
+		m["client"] = a.Globals.Client
 	}
 	for k, v := range extra {
 		m[k] = v

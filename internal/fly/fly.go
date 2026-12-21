@@ -62,6 +62,10 @@ type Fly struct {
 	StateDir  string // the backend keeps its files under StateDir/fly
 	// LinuxBinary is copied into the image when Image is "build".
 	LinuxBinary string
+	// PhoneKey, when set, makes every node (throwaway or kept) get the sing-box machine that Hiddify uses, with
+	// this Shadowsocks 2022 key. PhoneRequired makes a failure to add it fail the start.
+	PhoneKey      string
+	PhoneRequired bool
 	// Held reports that the caller holds the node for review, so a delayed delete must leave it alone.
 	Held func() bool
 	// KeepOverdue makes Up reuse an app whose scheduled delete has come due instead of deleting it first, for a
@@ -1275,6 +1279,9 @@ func (f *Fly) provision(ctx context.Context, app, region, key string) (string, e
 	}
 	if ip == "" {
 		return "", backend.Errf(backend.ExitBackend, "run `satmux-flight nodes` to see it", "no IPv4 address on %s", app)
+	}
+	if err := f.ensurePhone(ctx, app, ip); err != nil {
+		return "", err
 	}
 	return ip, nil
 }

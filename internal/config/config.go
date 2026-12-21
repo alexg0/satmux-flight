@@ -39,6 +39,7 @@ type Key struct {
 // Keys lists every setting in file order. Sections are the part of Name before the dot.
 var Keys = []Key{
 	{"backend", String, "fly", "fly | ssh | manual | the name of a satmux-flight-backend-<name> plugin"},
+	{"client", String, "satmux", "satmux | hiddify: what carries this computer's traffic; hiddify needs the fly backend and Hiddify installed"},
 	{"duration", String, "5h", "auto-off after this long, e.g. 90m, 5h, 2h30m"},
 	{"delete_after", String, "30m", "delete a throwaway node this long after `off`; 0 deletes at once; a kept node is deleted only at its own expiry (fly.kept_for)"},
 	{"port", Int, "8443", "port the relay listens on"},
@@ -63,6 +64,8 @@ var Keys = []Key{
 	{"route.git", Bool, "true", "git http.proxy while on"},
 	{"route.gh", Bool, "true", "gh through a local socket while on"},
 	{"route.launchd", Bool, "false", "launchd proxy environment variables while on"},
+	{"hiddify.mode", String, "app", "app | core, with client = hiddify: app imports the profile into the Hiddify app, which you connect (it covers every app); core runs Hiddify's own core as a local proxy, started and stopped by satmux-flight"},
+	{"hiddify.path", String, "", "where Hiddify is installed when it is not in the usual place: the Hiddify.app folder, or the core program (Hiddify Core's Hiddify, or HiddifyCli)"},
 }
 
 var byName = func() map[string]*Key {
@@ -187,6 +190,16 @@ func validate(k Key, s string) (string, error) {
 			return "", fmt.Errorf("%q must be true or false", s)
 		}
 	case String:
+		switch k.Name {
+		case "client":
+			if s != "satmux" && s != "hiddify" {
+				return "", fmt.Errorf("%q must be satmux or hiddify", s)
+			}
+		case "hiddify.mode":
+			if s != "app" && s != "core" {
+				return "", fmt.Errorf("%q must be app or core", s)
+			}
+		}
 		if k.Name == "duration" || k.Name == "delete_after" || k.Name == "fly.kept_for" {
 			if _, err := duration.Parse(s, k.Name == "delete_after"); err != nil {
 				return "", err

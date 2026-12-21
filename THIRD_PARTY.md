@@ -64,6 +64,12 @@ code; it runs as a separate program. The phone server (`phone enable`) likewise 
 `ghcr.io/sagernet/sing-box` v1.14.10, pinned by digest, on the user's own Fly account; it is never built into satmux-flight's image.
 Its source and licence are at the link above.
 
+## hiddify/hiddify-app (GPL-3.0), not included
+
+`client = hiddify` runs the user's own installed [Hiddify](https://github.com/hiddify/hiddify-app) (its app, or its core
+or `HiddifyCli`) as a separate program, and imports a profile by link. Hiddify is never part of this repository or of a
+satmux-flight release, and satmux-flight links none of its code. Its source and licence are at the link above.
+
 ## skip2/go-qrcode (MIT)
 
 `phone profile --qr` draws its QR code with [skip2/go-qrcode](https://github.com/skip2/go-qrcode), a Go module that

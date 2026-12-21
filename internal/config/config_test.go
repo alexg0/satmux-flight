@@ -287,3 +287,43 @@ func TestKeptForMustBeAShortEnoughDuration(t *testing.T) {
 		}
 	}
 }
+
+// Intent (task goal): client = satmux by default, hiddify through SATMUX_CLIENT or the --client flag; anything else
+// is refused; hiddify.mode is app by default and takes app or core.
+func TestClientSettings(t *testing.T) {
+	p, e := scratch(t)
+	c, err := Load(p, env(e), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Get("client") != "satmux" || c.Get("hiddify.mode") != "app" || c.Get("hiddify.path") != "" {
+		t.Errorf("defaults: client=%q mode=%q path=%q", c.Get("client"), c.Get("hiddify.mode"), c.Get("hiddify.path"))
+	}
+	e["SATMUX_CLIENT"] = "hiddify"
+	e["SATMUX_HIDDIFY_MODE"] = "core"
+	c, err = Load(p, env(e), nil)
+	if err != nil || c.Get("client") != "hiddify" || c.Get("hiddify.mode") != "core" || c.Source("client") != SourceEnv {
+		t.Fatalf("env: %v client=%q mode=%q", err, c.Get("client"), c.Get("hiddify.mode"))
+	}
+	c, _ = Load(p, env(e), map[string]string{"client": "satmux"})
+	if c.Get("client") != "satmux" || c.Source("client") != SourceFlag {
+		t.Errorf("the flag must win over the variable: %q from %s", c.Get("client"), c.Source("client"))
+	}
+	for _, bad := range []map[string]string{{"client": "xray"}, {"hiddify.mode": "tun"}} {
+		delete(e, "SATMUX_CLIENT")
+		delete(e, "SATMUX_HIDDIFY_MODE")
+		if _, err := Load(p, env(e), bad); err == nil {
+			t.Errorf("%v must be refused", bad)
+		}
+	}
+	if err := Set(p.Config, "client", "hiddify"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Set(p.Config, "hiddify.path", "/Applications/Hiddify.app"); err != nil {
+		t.Fatal(err)
+	}
+	c, err = Load(p, env(e), nil)
+	if err != nil || c.Get("client") != "hiddify" || c.Get("hiddify.path") != "/Applications/Hiddify.app" {
+		t.Errorf("file: %v %q %q", err, c.Get("client"), c.Get("hiddify.path"))
+	}
+}

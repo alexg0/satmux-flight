@@ -94,25 +94,34 @@ func (f *Fly) PhoneEnable(ctx context.Context, key string) (PhoneInfo, bool, err
 	if err != nil {
 		return PhoneInfo{}, false, err
 	}
-	have, err := f.phoneMachine(ctx, k.App)
+	info, created, err := f.addPhoneMachine(ctx, k.App, k.Host, key)
+	if err != nil {
+		return info, created, err
+	}
+	if err := f.writeFile(phoneRecord, info.ID); err != nil {
+		return PhoneInfo{}, false, err
+	}
+	return info, created, nil
+}
+
+// addPhoneMachine adds the sing-box machine to app unless it has one. The caller holds the fly lock.
+func (f *Fly) addPhoneMachine(ctx context.Context, app, host, key string) (PhoneInfo, bool, error) {
+	have, err := f.phoneMachine(ctx, app)
 	if err != nil {
 		return PhoneInfo{}, false, err
 	}
 	if have != nil {
-		if err := f.writeFile(phoneRecord, have.id); err != nil {
-			return PhoneInfo{}, false, err
-		}
-		return PhoneInfo{App: k.App, Host: k.Host, Port: phone.Port, ID: have.id, State: have.state, Image: have.image, Enabled: true}, false, nil
+		return PhoneInfo{App: app, Host: host, Port: phone.Port, ID: have.id, State: have.state, Image: have.image, Enabled: true}, false, nil
 	}
 	cfg, err := phone.ServerConfig(key)
 	if err != nil {
 		return PhoneInfo{}, false, err
 	}
 	enc := base64.StdEncoding.EncodeToString(cfg)
-	if r := f.run(ctx, quick, phoneSecret+"="+enc+"\n", "secrets", "import", "--stage", "-a", k.App); r.err != nil {
+	if r := f.run(ctx, quick, phoneSecret+"="+enc+"\n", "secrets", "import", "--stage", "-a", app); r.err != nil {
 		return PhoneInfo{}, false, f.fail("fly secrets import", redact(redact(r, key), enc))
 	}
-	args := []string{"machine", "run", phone.Image, "-a", k.App, "--name", PhoneMachineName, "--region", regionOf(k.App),
+	args := []string{"machine", "run", phone.Image, "-a", app, "--name", PhoneMachineName, "--region", regionOf(app),
 		"--vm-size", "shared-cpu-1x", "--vm-memory", strconv.Itoa(keptMemoryMB),
 		"--port", fmt.Sprintf("%d:%d/tcp", phone.Port, phone.Port),
 		"--autostop=stop", "--autostart",
@@ -122,17 +131,50 @@ func (f *Fly) PhoneEnable(ctx context.Context, key string) (PhoneInfo, bool, err
 	if r := f.run(ctx, slow, "", args...); r.err != nil {
 		return PhoneInfo{}, false, f.fail("fly machine run", r)
 	}
-	made, err := f.phoneMachine(ctx, k.App)
+	made, err := f.phoneMachine(ctx, app)
 	if err != nil {
 		return PhoneInfo{}, false, err
 	}
 	if made == nil {
 		return PhoneInfo{}, false, backend.Errf(backend.ExitBackend, "run `satmux-flight phone status`", "fly machine run finished but the phone machine is not listed")
 	}
-	if err := f.writeFile(phoneRecord, made.id); err != nil {
-		return PhoneInfo{}, false, err
+	return PhoneInfo{App: app, Host: host, Port: phone.Port, ID: made.id, State: made.state, Image: made.image, Enabled: true}, true, nil
+}
+
+// ensurePhone gives every node the sing-box machine when the caller set a key (PhoneKey): the throwaway node
+// and the kept one alike, whichever client is used, so either client works with any node. A machine that is
+// already there is left as it is. The machine is part of the app, so deleting the app deletes it. Where
+// PhoneRequired is set, a machine that cannot be added fails the start; otherwise it is only reported, since the
+// satmux client does not need it.
+func (f *Fly) ensurePhone(ctx context.Context, app, host string) error {
+	if f.PhoneKey == "" {
+		return nil
 	}
-	return PhoneInfo{App: k.App, Host: k.Host, Port: phone.Port, ID: made.id, State: made.state, Image: made.image, Enabled: true}, true, nil
+	_, created, err := f.addPhoneMachine(ctx, app, host, f.PhoneKey)
+	if err != nil {
+		if f.PhoneRequired {
+			return err
+		}
+		f.logf("could not add the sing-box machine to %s (%v); the satmux client does not need it", app, err)
+		return nil
+	}
+	if created {
+		f.logf("added the sing-box machine (port %d, stops when idle) to %s", phone.Port, app)
+	}
+	return nil
+}
+
+// PhoneConnectionsOn counts the connections to the sing-box machine of app, or says it cannot. A machine that is
+// absent or stopped has none; it is never woken to be asked.
+func (f *Fly) PhoneConnectionsOn(ctx context.Context, app string) (int, error) {
+	pm, err := f.phoneMachine(ctx, app)
+	if err != nil {
+		return 0, err
+	}
+	if pm == nil {
+		return 0, nil
+	}
+	return f.PhoneConnections(ctx, app, PhoneInfo{ID: pm.id, State: pm.state})
 }
 
 // PhoneStatus reads the phone machine on the kept app. It changes nothing.

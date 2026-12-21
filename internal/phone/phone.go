@@ -112,7 +112,10 @@ func ServerConfig(key string) ([]byte, error) {
 // connections, and a route rule that refuses UDP 443. Hiddify's own Mux setting is not applied by its current
 // core, so the multiplex block has to be in the profile. QUIC refused makes browsers fall back to TCP, which
 // the multiplexed carrier handles; QUIC through it would run a congestion loop inside another one.
-func Profile(host string, key string) ([]byte, error) {
+func Profile(host string, key string) ([]byte, error) { return ProfileAt(host, Port, key) }
+
+// ProfileAt is Profile for a server on another port: Fly always uses Port, a test server cannot.
+func ProfileAt(host string, port int, key string) ([]byte, error) {
 	if host == "" {
 		return nil, errors.New("the kept node has no address recorded")
 	}
@@ -126,7 +129,7 @@ func Profile(host string, key string) ([]byte, error) {
 				"type":        "shadowsocks",
 				"tag":         Tag,
 				"server":      host,
-				"server_port": Port,
+				"server_port": port,
 				"method":      Method,
 				"password":    key,
 				"multiplex": map[string]any{

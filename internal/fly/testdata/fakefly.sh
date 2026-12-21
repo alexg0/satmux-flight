@@ -21,7 +21,7 @@ case "$1 $2" in
   "apps create") echo "$3" >>"$D/apps"; if [ -n "${FAKE_CREATE_AMBIG:-}" ]; then echo "Error: context deadline exceeded" >&2; exit 1; fi ;;
   "apps destroy") grep -vx "$3" "$D/apps" >"$D/apps.new"; mv "$D/apps.new" "$D/apps"; rm -f "$D/machines-$3" "$D/ips-$3" ;;
   "secrets import") cat >"$D/secrets-$app"; [ -n "${FAKE_LOCK_DIR:-}" ] && chmod 500 "$FAKE_LOCK_DIR"; true ;;
-  "ips allocate-v4") echo "203.0.113.$((RANDOM % 200 + 1))" >"$D/ips-$app" ;;
+  "ips allocate-v4") echo "${FAKE_IPV4:-203.0.113.$((RANDOM % 200 + 1))}" >"$D/ips-$app" ;;
   "ips list") if [ -s "$D/ips-$app" ]; then echo "[{\"Type\":\"v4\",\"Address\":\"$(cat "$D/ips-$app")\"},{\"Type\":\"v6\",\"Address\":\"2001:db8::1\"}]"; else echo '[]'; fi ;;
   "machine list")
     printf '['; sep=""
@@ -29,8 +29,12 @@ case "$1 $2" in
     if [ -s "$D/phone-$app" ]; then printf '%s{"id":"p1","name":"satmux-phone","state":"%s","config":{"image":"%s"}}' "$sep" "$(cat "$D/phone-$app")" "$(cat "$D/phone-image-$app")"; fi
     printf ']\n' ;;
   "machine run") name=""; img="$3"; prev=""; for a in "$@"; do [ "$prev" = "--name" ] && name="$a"; prev="$a"; done
-    [ "$name" = "satmux-phone" ] && { echo stopped >"$D/phone-$app"; echo "$img" >"$D/phone-image-$app"; }; echo "Machine ID: p1" ;;
+    [ "$name" = "satmux-phone" ] && { echo "${FAKE_PHONE_STATE:-stopped}" >"$D/phone-$app"; echo "$img" >"$D/phone-image-$app"; }; echo "Machine ID: p1" ;;
   "machine destroy") rm -f "$D/phone-$app" "$D/phone-image-$app" ;;
+  "ssh console")
+    # netstat of the sing-box machine: one ESTABLISHED line for each connection a local sing-box holds on 8444
+    n=$(lsof -nP -a -c sing-box -iTCP:8444 -sTCP:ESTABLISHED -t 2>/dev/null | wc -l | tr -d ' ')
+    i=0; while [ "$i" -lt "$n" ]; do echo "tcp        0      0 10.0.0.1:8444    203.0.113.9:$((50000 + i))   ESTABLISHED"; i=$((i + 1)); done ;;
   "secrets unset") echo "$3" >>"$D/unset-$app" ;;
   "platform regions")
     if [ -n "${FAKE_REGIONS:-}" ]; then printf '['; sep=""; for c in $FAKE_REGIONS; do printf '%s{"Code":"%s","Deprecated":false}' "$sep" "$c"; sep=","; done; printf ']\n'; exit 0; fi

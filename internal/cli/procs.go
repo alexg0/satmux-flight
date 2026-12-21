@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/alexg0/satmux-flight/internal/fly"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -147,7 +148,7 @@ type session struct {
 
 // pinKeys are the settings that decide which node a session lives on and how its client listens.
 var pinKeys = []string{"backend", "port", "ssh.host", "ssh.dir", "ssh.binary", "manual.host", "manual.port",
-	"fly.org", "fly.image", "fly.memory_mb", "http_port", "socks_port", "carriers"}
+	"fly.org", "fly.image", "fly.memory_mb", "http_port", "socks_port", "carriers", "client", "hiddify.mode", "hiddify.path"}
 
 // targetKeys are the pins that name the node itself; two sessions with different values here are different nodes.
 var targetKeys = []string{"backend", "port", "ssh.host", "ssh.dir", "manual.host", "manual.port"}
@@ -285,6 +286,9 @@ func (a *App) globalArgs() []string {
 	if a.Globals.Region != "" {
 		g = append(g, "--region", a.Globals.Region)
 	}
+	if a.Globals.Client != "" {
+		g = append(g, "--client", a.Globals.Client)
+	}
 	return g
 }
 
@@ -307,7 +311,7 @@ func (a *App) spawnReaper(cfg *config.Config) error {
 // child's own pid file is followed too, after the supervisor is gone and can no longer restart it.
 func stopDaemon(cfg *config.Config) error {
 	daemon := []string{"_daemon", "--http " + httpAddr(cfg)}
-	child := []string{"_client", "--http " + httpAddr(cfg)}
+	child := childMarkers(cfg)
 	for _, t := range []struct {
 		file    string
 		markers []string
@@ -424,7 +428,7 @@ func listeners(addr string) ([]int, bool) {
 // status answer or a fetch cannot come from another program that holds them. known is false where lsof is
 // missing; callers then rely on the other checks.
 func clientOwnsListeners(cfg *config.Config) (owns, known bool) {
-	child := procOwned(stPath(cfg, "client.child"), "_client", "--http "+httpAddr(cfg))
+	child := procOwned(stPath(cfg, "client.child"), childMarkers(cfg)...)
 	for _, addr := range []string{httpAddr(cfg), socksAddr(cfg)} {
 		pids, ok := listeners(addr)
 		if !ok {
@@ -463,8 +467,16 @@ func contains(l []int, n int) bool {
 	return false
 }
 
-func httpAddr(cfg *config.Config) string  { return fmt.Sprintf("127.0.0.1:%d", cfg.Int("http_port")) }
-func socksAddr(cfg *config.Config) string { return fmt.Sprintf("127.0.0.1:%d", cfg.Int("socks_port")) }
+func httpAddr(cfg *config.Config) string { return fmt.Sprintf("127.0.0.1:%d", cfg.Int("http_port")) }
+
+// socksAddr is the local SOCKS5 address. Hiddify's core serves HTTP and SOCKS5 on one mixed port, so there it is
+// the HTTP address.
+func socksAddr(cfg *config.Config) string {
+	if coreMode(cfg) {
+		return httpAddr(cfg)
+	}
+	return fmt.Sprintf("127.0.0.1:%d", cfg.Int("socks_port"))
+}
 
 // ghSockPath lives under /tmp, not the state folder: a unix socket path is limited to about 100 bytes, which a
 // long home folder name exceeds.
@@ -472,9 +484,18 @@ func ghSockPath() string {
 	return filepath.Join("/tmp", fmt.Sprintf("satmux-flight-%d", os.Getuid()), "gh.sock")
 }
 
-// fetchStatus reads the running client's status.
+// fetchStatus reads the running client's status. Hiddify's core has none to read: an answer on its proxy port is
+// all there is to know, reported as one carrier up.
 func fetchStatus(cfg *config.Config) (client.Status, error) {
 	var s client.Status
+	if coreMode(cfg) {
+		c, err := net.DialTimeout("tcp", httpAddr(cfg), 4*time.Second)
+		if err != nil {
+			return s, err
+		}
+		c.Close()
+		return client.Status{CarriersUp: 1, Carriers: []client.CarrierStatus{{Up: true}}}, nil
+	}
 	hc := &http.Client{Timeout: 4 * time.Second, Transport: &http.Transport{Proxy: nil}}
 	resp, err := hc.Get("http://" + httpAddr(cfg) + client.PathStatus)
 	if err != nil {
