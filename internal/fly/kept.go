@@ -598,6 +598,7 @@ func (f *Fly) Keep(ctx context.Context, key string) (k KeptInfo, created bool, e
 	if err := f.commitDeadline(app); err != nil {
 		return k, created, err
 	}
+	f.publishDeadline(ctx, app)
 	if err := f.writeKeptEndpoint(ip, keptPort); err != nil {
 		return k, created, err
 	}
@@ -704,6 +705,14 @@ func (f *Fly) ExtendKept(ctx context.Context, d time.Duration) (time.Time, error
 	if err := f.proposeDeadline(k.App, at.Unix()); err != nil {
 		return time.Time{}, err
 	}
+	// Other computers delete the node a day after the deadline they can read, so the copy they read never falls
+	// below a deadline the relay may still hold: it is first set to the cleanup bound (the later of the old and
+	// the new deadline) and lowered to the new one only after the node confirmed it.
+	if l, ok, lerr := f.lifecycleOf(k.App); lerr != nil || !ok {
+		return time.Time{}, fmt.Errorf("the lifecycle record of %s cannot be read: %v", k.App, lerr)
+	} else if err := f.setDeadline(ctx, k.App, l.Cleanup); err != nil {
+		return time.Time{}, err
+	}
 	secret := fmt.Sprintf("SATMUX_FLIGHT_EXPIRES=%d", at.Unix())
 	if r := f.run(ctx, quick, secret+"\n", "secrets", "import", "-a", k.App); r.err != nil {
 		return time.Time{}, f.fail("fly secrets import", r)
@@ -712,6 +721,7 @@ func (f *Fly) ExtendKept(ctx context.Context, d time.Duration) (time.Time, error
 		return time.Time{}, backend.Errf(backend.ExitBackend, "run `satmux-flight node extend` again",
 			"the node was told its new expiry, but this computer could not record it: %v", err)
 	}
+	f.publishDeadline(ctx, k.App)
 	if f.Spawn != nil {
 		if err := f.Spawn(); err != nil {
 			return at, err

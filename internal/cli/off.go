@@ -45,8 +45,15 @@ func (o *OffCmd) Run(a *App) error {
 	if proceed, err := a.awaitDisconnect(context.Background(), cfg, nil); err != nil || !proceed {
 		return err
 	}
-	_, err = a.teardown(context.Background(), cfg, delay, "manual", stopDaemon, nil)
-	return err
+	if _, err = a.teardown(context.Background(), cfg, delay, "manual", stopDaemon, nil); err != nil {
+		return err
+	}
+	if cfg.Get("backend") == "fly" {
+		if be, berr := a.buildBackend(cfg); berr == nil {
+			a.quietCollect(cfg, be)
+		}
+	}
+	return nil
 }
 
 // teardown is the one shutdown sequence, shared by `off` and the supervisor's auto-off. It holds the state

@@ -361,6 +361,23 @@ func (a *App) checkClient(cfg *config.Config, add adder) clientState {
 	return clientUp
 }
 
+// doctorCollect runs the leftover collector and reports what it deleted, what it left alone and when it last ran.
+func (a *App) doctorCollect(cfg *config.Config, f *fly.Fly, add, addRaw adder) {
+	rep, _, err := a.collectLeftovers(cfg, f, 0)
+	if err != nil {
+		addRaw(doctor.Warn, "leftover collector", "could not run, so no leftover node was deleted: "+err.Error(), "")
+		return
+	}
+	detail := f.SweepSummary()
+	if len(rep.Deleted) > 0 {
+		detail = "deleted " + strings.Join(rep.Deleted, ", ") + " just now; " + detail
+	}
+	if len(rep.Left) > 0 {
+		detail += "; left alone: " + strings.Join(rep.Left, "; ")
+	}
+	addRaw(doctor.OK, "leftover collector", detail, "")
+}
+
 func (a *App) checkNode(cfg *config.Config, be backend.Backend, berr, login error, offline, probe bool, add, addRaw adder) {
 	if berr != nil || offline || login != nil {
 		return
@@ -370,6 +387,9 @@ func (a *App) checkNode(cfg *config.Config, be backend.Backend, berr, login erro
 	// A Fly list is read once and shared; the temporary node's status, the leftovers and the kept node each
 	// report on their own, so one failing read hides none of the others.
 	f, isFly := be.(*fly.Fly)
+	if isFly {
+		a.doctorCollect(cfg, f, add, addRaw)
+	}
 	var rows [][2]string
 	var rowsErr error
 	read := false

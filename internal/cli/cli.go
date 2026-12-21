@@ -232,7 +232,7 @@ func (a *App) buildBackend(cfg *config.Config) (backend.Backend, error) {
 	case "fly":
 		return &fly.Fly{
 			Org: cfg.Get("fly.org"), Region: cfg.Get("fly.region"), KeptRegion: cfg.Get("fly.kept_region"), Image: cfg.Get("fly.image"),
-			Version: a.Version, MemoryMB: cfg.Int("fly.memory_mb"), Port: cfg.Int("port"), KeptTTL: keptTTL(cfg),
+			Version: a.Version, MemoryMB: cfg.Int("fly.memory_mb"), Port: cfg.Int("port"), KeptTTL: keptTTL(cfg), LeftoverAfter: leftoverAfter(cfg),
 			StateDir: cfg.Paths.State, LinuxBinary: os.Getenv("SATMUX_FLIGHT_LINUX_BINARY"),
 			Held:  func() bool { return sessionHeldOnTemp(cfg.Paths.State) },
 			Spawn: func() error { return a.spawnReaper(cfg) },
@@ -257,6 +257,15 @@ func (a *App) buildBackend(cfg *config.Config) (backend.Backend, error) {
 			"SATMUX_FLIGHT_PORT=" + cfg.Get("port"), "SATMUX_FLIGHT_STATE=" + dir, "SATMUX_FLIGHT_REGION=" + cfg.Get("fly.region"),
 		}}, nil
 	}
+}
+
+// leftoverAfter is fly.leftover_after as a length, or zero (the built-in default) when it cannot be read.
+func leftoverAfter(cfg *config.Config) time.Duration {
+	d, err := duration.Parse(cfg.Get("fly.leftover_after"), false)
+	if err != nil {
+		return 0
+	}
+	return d
 }
 
 // keptTTL is fly.kept_for as a length, or zero (the built-in default) when it cannot be read.

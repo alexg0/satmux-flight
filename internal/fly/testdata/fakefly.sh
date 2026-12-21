@@ -19,15 +19,22 @@ case "$1 $2" in
     if [ -n "${FAKE_APPS_FAIL:-}" ]; then echo 'Error: dial tcp: lookup api.fly.io: no such host' >&2; exit 1; fi
     printf '['; sep=""; while read -r n; do [ -n "$n" ] && { printf '%s{"Name":"%s","ID":"%s"}' "$sep" "$n" "$( [ -n "${FAKE_NO_ID:-}" ] && echo "" || echo "id-$n${FAKE_ID_SUFFIX:-}")"; sep=","; }; done <"$D/apps"; printf ']\n' ;;
   "apps create") echo "$3" >>"$D/apps"; if [ -n "${FAKE_CREATE_AMBIG:-}" ]; then echo "Error: context deadline exceeded" >&2; exit 1; fi ;;
-  "apps destroy") grep -vx "$3" "$D/apps" >"$D/apps.new"; mv "$D/apps.new" "$D/apps"; rm -f "$D/machines-$3" "$D/ips-$3" ;;
+  "apps destroy") grep -vx "$3" "$D/apps" >"$D/apps.new"; mv "$D/apps.new" "$D/apps"; rm -f "$D/machines-$3" "$D/ips-$3" "$D/meta-$3" "$D/events-$3" "$D/phone-events-$3" ;;
   "secrets import") cat >"$D/secrets-$app"; [ -n "${FAKE_LOCK_DIR:-}" ] && chmod 500 "$FAKE_LOCK_DIR"; true ;;
   "ips allocate-v4") echo "${FAKE_IPV4:-203.0.113.$((RANDOM % 200 + 1))}" >"$D/ips-$app" ;;
   "ips list") if [ -s "$D/ips-$app" ]; then echo "[{\"Type\":\"v4\",\"Address\":\"$(cat "$D/ips-$app")\"},{\"Type\":\"v6\",\"Address\":\"2001:db8::1\"}]"; else echo '[]'; fi ;;
   "machine list")
+    # events-<app> / phone-events-<app> hold a machine's event timestamp in milliseconds (an exit event);
+    # meta-<app> holds the satmux_expires metadata of the relay machine.
+    ev() { [ -s "$1" ] && printf ',"events":[{"type":"exit","status":"stopped","timestamp":%s},{"type":"start","status":"started","timestamp":1}]' "$(cat "$1")"; true; }
     printf '['; sep=""
-    if [ -s "$D/machines-$app" ]; then printf '%s{"id":"m1","name":"relay","state":"%s"}' "$sep" "$(cat "$D/machines-$app")"; sep=","; fi
-    if [ -s "$D/phone-$app" ]; then printf '%s{"id":"p1","name":"satmux-phone","state":"%s","config":{"image":"%s"}}' "$sep" "$(cat "$D/phone-$app")" "$(cat "$D/phone-image-$app")"; fi
+    if [ -s "$D/machines-$app" ]; then
+      md=""; [ -s "$D/meta-$app" ] && md=',"config":{"metadata":{"satmux_expires":"'"$(cat "$D/meta-$app")"'"}}'
+      printf '%s{"id":"m1","name":"relay","state":"%s"%s%s}' "$sep" "$(cat "$D/machines-$app")" "$md" "$(ev "$D/events-$app")"; sep=","
+    fi
+    if [ -s "$D/phone-$app" ]; then printf '%s{"id":"p1","name":"satmux-phone","state":"%s","config":{"image":"%s"%s}%s}' "$sep" "$(cat "$D/phone-$app")" "$(cat "$D/phone-image-$app")" "$([ -s "$D/phone-meta-$app" ] && printf ',"metadata":{"satmux_expires":"%s"}' "$(cat "$D/phone-meta-$app")")" "$(ev "$D/phone-events-$app")"; fi
     printf ']\n' ;;
+  "machine metadata") for a in "$@"; do case "$a" in satmux_expires=*) echo "${a#satmux_expires=}" >"$D/meta-$app" ;; esac; done ;;
   "machine run") name=""; img="$3"; prev=""; for a in "$@"; do [ "$prev" = "--name" ] && name="$a"; prev="$a"; done
     [ "$name" = "satmux-phone" ] && { echo "${FAKE_PHONE_STATE:-stopped}" >"$D/phone-$app"; echo "$img" >"$D/phone-image-$app"; }; echo "Machine ID: p1" ;;
   "machine destroy") rm -f "$D/phone-$app" "$D/phone-image-$app" ;;

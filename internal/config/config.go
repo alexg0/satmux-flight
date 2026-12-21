@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	toml "github.com/pelletier/go-toml/v2"
 
@@ -49,6 +50,7 @@ var Keys = []Key{
 	{"fly.region", String, "auto", "auto, or one of iad sjc lhr fra sin nrt; auto picks the one nearest the internet exit"},
 	{"fly.kept_region", String, "auto", "region of the kept node `node keep` makes: auto, or a code such as lhr; used only when it is created"},
 	{"fly.kept_for", String, "168h", "how long a new kept node lives before it is deleted unless extended with `node extend`, e.g. 72h or 168h; at most 720h"},
+	{"fly.leftover_after", String, "24h", "delete a throwaway node this long after every machine in it stopped, whichever computer made it, when it is not this computer's current node; at least 1h, at most 720h"},
 	{"fly.org", String, "personal", "Fly organization that owns the node"},
 	{"fly.image", String, "", "relay image; empty uses the release image for this version, \"build\" builds one from SATMUX_FLIGHT_LINUX_BINARY"},
 	{"fly.memory_mb", Int, "256", "machine memory in MB"},
@@ -200,9 +202,15 @@ func validate(k Key, s string) (string, error) {
 				return "", fmt.Errorf("%q must be app or core", s)
 			}
 		}
-		if k.Name == "duration" || k.Name == "delete_after" || k.Name == "fly.kept_for" {
-			if _, err := duration.Parse(s, k.Name == "delete_after"); err != nil {
+		if k.Name == "duration" || k.Name == "delete_after" || k.Name == "fly.kept_for" || k.Name == "fly.leftover_after" {
+			d, err := duration.Parse(s, k.Name == "delete_after")
+			if err != nil {
 				return "", err
+			}
+			// Throwaway nodes stop themselves whenever they are idle, so a short value would delete a node that
+			// another computer is still using between connections.
+			if k.Name == "fly.leftover_after" && d < time.Hour {
+				return "", fmt.Errorf("%q is shorter than 1h", s)
 			}
 		}
 	}
