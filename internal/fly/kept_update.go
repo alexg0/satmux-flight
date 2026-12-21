@@ -22,34 +22,39 @@ type UpdateResult struct {
 	PhoneUpdated            bool
 }
 
-// relayImage reads the relay machine's image from the machine list: "" when the list shows none, which is an
-// unknown, never a match. The phone machine is not the relay.
-func (f *Fly) relayImage(ctx context.Context, app string) (string, error) {
+// keptMachines reads the machine list once: the relay machine's states and image ("" when the list shows no
+// image for it, which is an unknown, never a match). The phone machine is not the relay.
+func (f *Fly) keptMachines(ctx context.Context, app string) (states []string, image string, err error) {
 	l, err := f.jsonList(ctx, "fly machine list", "machine", "list", "-a", app, "--json")
 	if err != nil {
-		return "", err
+		return nil, "", err
 	}
 	for _, m := range l {
 		if str(m, "name") == PhoneMachineName {
 			continue
 		}
-		if cfg, ok := m["config"].(map[string]any); ok {
-			if img, _ := cfg["image"].(string); img != "" {
-				return img, nil
-			}
+		if str(m, "state") == "" {
+			return nil, "", backend.Errf(backend.ExitBackend, "", "fly machine list: a machine has no state, so the list cannot be trusted")
+		}
+		states = append(states, str(m, "state"))
+		if cfg, ok := m["config"].(map[string]any); ok && image == "" {
+			image, _ = cfg["image"].(string)
 		}
 	}
-	return "", nil
+	return states, image, nil
 }
 
-// KeptRelayImage is the kept node's relay image as Fly lists it, best effort: "" when it cannot be read, so a
-// failed query never hides the rest of a listing.
-func (f *Fly) KeptRelayImage(ctx context.Context, app string) string {
-	img, err := f.relayImage(ctx, app)
-	if err != nil {
-		return ""
+// KeptMachineAndImage names the kept relay machine's states and image for display from one machine list. It is
+// best effort: state "unknown" and an empty image when Fly cannot say, so a failed query never hides anything else.
+func (f *Fly) KeptMachineAndImage(ctx context.Context, app string) (state, image string) {
+	states, image, err := f.keptMachines(ctx, app)
+	switch {
+	case err != nil:
+		return "unknown", ""
+	case len(states) == 0:
+		return "none", ""
 	}
-	return img
+	return strings.Join(states, ","), image
 }
 
 // imageTag is the tag of an image reference ("" when it has none or is pinned only by digest).
@@ -86,6 +91,9 @@ func semver(s string) ([3]int, bool) {
 func (f *Fly) RelayVersionNote(image string) string {
 	if image == "" || f.Image != "" || f.Version == "" || f.Version == "dev" {
 		return ""
+	}
+	if _, ok := semver(f.Version); !ok {
+		return "" // a build whose own version is not a release number has nothing to be older than
 	}
 	have := imageTag(image)
 	want := "v" + strings.TrimPrefix(f.Version, "v")
@@ -134,6 +142,10 @@ func (f *Fly) UpdateKept(ctx context.Context) (UpdateResult, error) {
 		return res, backend.Errf(backend.ExitUsage, "run `node update` on the computer that made it",
 			"%s was made on another computer, which is the only one that updates it", k.App)
 	}
+	if k.Unconfirmed {
+		return res, backend.Errf(backend.ExitBackend, "run `satmux-flight node keep` to finish setting it up",
+			"%s was never confirmed to hold a deadline, so nothing was changed: %v", k.App, errUnconfirmed)
+	}
 	if f.Image == "" && (f.Version == "" || f.Version == "dev") {
 		return res, backend.Errf(backend.ExitUsage, "install a release of satmux-flight, or set fly.image to the relay image to deploy",
 			"this satmux-flight is a build without a version, so there is no release relay image to put on %s", k.App)
@@ -146,9 +158,17 @@ func (f *Fly) UpdateKept(ctx context.Context) (UpdateResult, error) {
 		return res, keptRetained(k.App, rows)
 	}
 	want := f.image()
-	have, err := f.relayImage(ctx, k.App)
+	_, have, err := f.keptMachines(ctx, k.App)
 	if err != nil {
 		return res, err
+	}
+	if have == "" && f.Image != "build" {
+		return res, backend.Errf(backend.ExitBackend, "run `satmux-flight nodes` to see it",
+			"Fly lists no image for the relay machine of %s, so it cannot be told whether it is on this version; nothing was changed", k.App)
+	}
+	// A digest on the listed image pins the same tag; it is not a different version.
+	if !strings.Contains(want, "@") {
+		have = strings.SplitN(have, "@", 2)[0]
 	}
 	res.RelayBefore, res.RelayAfter = have, have
 	// An image built from a local binary has no tag to compare, so it is always put on.

@@ -13,7 +13,7 @@ import (
 // oldPhone is a sing-box image other than the pin, as a node made by an earlier release holds.
 const oldPhone = "ghcr.io/sagernet/sing-box:v1.12.0"
 
-func (r *rig) lifecycleBytes(app string) string {
+func (r *rig) lifecycleBytes() string {
 	b, err := os.ReadFile(filepath.Join(r.f.dir(), lifecycleFile))
 	if err != nil {
 		r.t.Fatal(err)
@@ -38,7 +38,7 @@ func (r *rig) keptOnOlder() KeptInfo {
 func TestUpdateKeptDeploysThisVersionsRelayAndKeepsTheRecord(t *testing.T) {
 	r := newRig(t)
 	k := r.keptOnOlder()
-	before := r.lifecycleBytes(k.App)
+	before := r.lifecycleBytes()
 	secretsBefore := r.count("secrets import")
 	deploysBefore := r.count("deploy")
 	res, err := r.f.UpdateKept(context.Background())
@@ -54,7 +54,7 @@ func TestUpdateKeptDeploysThisVersionsRelayAndKeepsTheRecord(t *testing.T) {
 	if r.count("secrets import") != secretsBefore || r.count("ips allocate-v4") != 1 || r.count("apps create") != 1 {
 		t.Errorf("update changed secrets, addresses or apps: %v", r.calls())
 	}
-	if got := r.lifecycleBytes(k.App); got != before {
+	if got := r.lifecycleBytes(); got != before {
 		t.Errorf("lifecycle record changed:\n%s\n%s", before, got)
 	}
 	if kk := r.f.Kept(); kk.Host != k.Host || !kk.Expires.Equal(k.Expires) || kk.App != k.App {
@@ -196,7 +196,66 @@ func TestRelayVersionNote(t *testing.T) {
 			t.Errorf("%q: older=%v, want %v (%q)", image, got, older, f.RelayVersionNote(image))
 		}
 	}
+	if (&Fly{Version: "main-3f2a"}).RelayVersionNote("ghcr.io/alexg0/satmux-flight:v0.1.0") != "" {
+		t.Error("a build whose version is not a release number was compared")
+	}
 	if (&Fly{Version: "dev"}).RelayVersionNote("x:v0.0.1") != "" || (&Fly{Version: "0.1.1", Image: "build"}).RelayVersionNote("x:v0.0.1") != "" {
 		t.Error("a build with no version, or an image override, was compared")
+	}
+}
+
+// Intent (review): a node whose setup was interrupted has no staged secrets, address or confirmed deadline to
+// update, so update refuses and points at node keep, which finishes it.
+func TestUpdateKeptRefusesAnUnconfirmedNode(t *testing.T) {
+	r := newRig(t)
+	k := r.keptOnOlder()
+	l, _, _ := r.f.lifecycleOf(k.App)
+	l.Serving = 0
+	if err := r.f.saveLifecycle(l); err != nil {
+		t.Fatal(err)
+	}
+	deploys := r.count("deploy")
+	if _, err := r.f.UpdateKept(context.Background()); err == nil || !strings.Contains(err.Error(), "node keep") || r.count("deploy") != deploys {
+		t.Errorf("err %v deploys %d", err, r.count("deploy"))
+	}
+}
+
+// Intent (task goal, adverse case): when Fly lists no image for the relay machine, node update cannot tell its
+// version and changes nothing, rather than redeploying blind.
+func TestUpdateKeptRefusesWhenTheRelayImageIsUnreadable(t *testing.T) {
+	r := newRig(t)
+	k := r.keptOnOlder()
+	os.Remove(filepath.Join(r.fake, "relay-image-"+k.App))
+	deploys := r.count("deploy")
+	if _, err := r.f.UpdateKept(context.Background()); err == nil || !strings.Contains(err.Error(), "lists no image") || r.count("deploy") != deploys || r.count("machine update") != 0 {
+		t.Errorf("err %v", err)
+	}
+	if st, img := r.f.KeptMachineAndImage(context.Background(), k.App); st != "stopped" || img != "" {
+		t.Errorf("display read %q %q: an unreadable image must not hide the machine state", st, img)
+	}
+}
+
+// Intent (review): an image listed with a digest is the same release; node update reports it as current.
+func TestUpdateKeptTreatsADigestPinnedImageAsCurrent(t *testing.T) {
+	r := newRig(t)
+	k := r.keptOnOlder()
+	os.WriteFile(filepath.Join(r.fake, "relay-image-"+k.App), []byte("ghcr.io/alexg0/satmux-flight:v0.1.1@sha256:abc\n"), 0o600)
+	deploys := r.count("deploy")
+	res, err := r.f.UpdateKept(context.Background())
+	if err != nil || res.RelayDeployed || r.count("deploy") != deploys {
+		t.Errorf("res %+v err %v", res, err)
+	}
+}
+
+// Intent (task goal, adverse case): when the relay deploy fails, the error is reported, the sing-box machine is
+// not touched and the lifecycle record is as it was.
+func TestUpdateKeptDeployFailureChangesNothing(t *testing.T) {
+	r := newRig(t)
+	r.keptOnOlder()
+	before := r.lifecycleBytes()
+	t.Setenv("FAKE_FAIL", "deploy -a")
+	res, err := r.f.UpdateKept(context.Background())
+	if err == nil || res.RelayDeployed || r.count("machine update") != 0 || r.lifecycleBytes() != before {
+		t.Errorf("res %+v err %v", res, err)
 	}
 }

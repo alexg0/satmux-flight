@@ -178,8 +178,9 @@ func printKept(a *App, f *fly.Fly, ctx context.Context, k fly.KeptState) bool {
 			} else if k.Recorded.Expired(time.Now()) {
 				end = "EXPIRED at " + expiryText(k.Recorded.Expires) + " and no longer used"
 			}
-			fmt.Fprintf(a.Out, "  %s port %d, machine %s; %s; %s; `satmux-flight node drop` deletes it now\n", k.Recorded.Host, k.Recorded.Port, f.KeptMachine(ctx, k.Recorded.App), fly.KeptIdleCost, end)
-			if img := f.KeptRelayImage(ctx, k.Recorded.App); img != "" {
+			state, img := f.KeptMachineAndImage(ctx, k.Recorded.App)
+			fmt.Fprintf(a.Out, "  %s port %d, machine %s; %s; %s; `satmux-flight node drop` deletes it now\n", k.Recorded.Host, k.Recorded.Port, state, fly.KeptIdleCost, end)
+			if img != "" {
 				line := "  relay image " + img
 				if note := f.RelayVersionNote(img); note != "" {
 					line += "; " + note + "; `satmux-flight node update` puts this version on it"

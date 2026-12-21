@@ -1494,3 +1494,45 @@ func TestDoctorWarnsOfAnOlderRelay(t *testing.T) {
 	}
 	t.Errorf("no relay warning: %+v", got)
 }
+
+// Intent (review): on a computer that only imported the node, doctor's older-relay warning does not offer a
+// command that would fail there; and nodes and doctor read the machine list once between them for the node.
+func TestDoctorOlderRelayHintOnAnImporterAndOneMachineListPerView(t *testing.T) {
+	keepNode(t)
+	bundle := filepath.Join(t.TempDir(), "b.json")
+	if code, _, errOut := run("node", "export", bundle); code != 0 {
+		t.Fatal(errOut)
+	}
+	setup(t)
+	if code, _, errOut := run("node", "import", bundle); code != 0 {
+		t.Fatal(errOut)
+	}
+	ln := standInRelay(t)
+	defer ln.Close()
+	cfg, _ := testApp().load(nil)
+	be, _ := testApp().buildBackend(cfg)
+	f := be.(*fly.Fly)
+	f.Version = "0.1.1"
+	var got []doctor.Result
+	add := func(l doctor.Level, name, detail, fix string, _ ...string) {
+		got = append(got, doctor.Result{Level: l, Name: name, Detail: detail, Fix: fix})
+	}
+	_, st, _ := f.Overview(t.Context())
+	calls := func() int {
+		return strings.Count(readTestFile(t, filepath.Join(os.Getenv("FAKE_DIR"), "calls.log")), "machine list")
+	}
+	n := calls()
+	testApp().checkKept(t.Context(), f, st, add, add)
+	if d := calls() - n; d != 1 {
+		t.Errorf("doctor listed machines %d times", d)
+	}
+	for _, r := range got {
+		if r.Name == "kept node relay" {
+			if r.Level != doctor.Warn || !strings.Contains(r.Fix, "on the computer that made the node") {
+				t.Errorf("importer's hint: %+v", r)
+			}
+			return
+		}
+	}
+	t.Errorf("no relay row: %+v", got)
+}

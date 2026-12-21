@@ -36,7 +36,7 @@ type CLI struct {
 	Doctor DoctorCmd `cmd:"" help:"Check everything flights depend on, with a fix for each problem."`
 	Config ConfigCmd `cmd:"" help:"Show, create or change the config file."`
 	Nodes  NodesCmd  `cmd:"" help:"Delete leftover nodes that stopped long ago, then list the Fly relay nodes in your account, the kept node apart; --delete removes the rest."`
-	Node   NodeCmd   `cmd:"" help:"Keep one long-lived Fly node for flights: keep, drop, export, import."`
+	Node   NodeCmd   `cmd:"" help:"Keep one long-lived Fly node for flights: keep, update, extend, drop, export, import."`
 	Phone  PhoneCmd  `cmd:"" help:"Serve an iPhone running Hiddify from the kept node: enable, profile, status, disable."`
 	Router RouterCmd `cmd:"" help:"Run router mode on a GL.iNet router from here: install, up, off, status, doctor, uninstall."`
 	Run    RunCmd    `cmd:"" help:"Run the client in the foreground from a kept-node bundle (what the router's client service runs)."`
