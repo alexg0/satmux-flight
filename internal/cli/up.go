@@ -572,8 +572,7 @@ func (a *App) ensureLogin(ctx context.Context, cfg *config.Config, be backend.Ba
 		return &exitError{backend.ExitLogin, errors.New("login needed")}
 	}
 	fmt.Fprintf(a.Err, "%v\nRun `%s` now? [y/N] ", err, strings.Join(li.LoginArgs(), " "))
-	ans, _ := bufio.NewReader(a.In).ReadString('\n')
-	if s := strings.ToLower(strings.TrimSpace(ans)); s != "y" && s != "yes" {
+	if !readYes(bufio.NewReader(a.In)) {
 		return &exitError{backend.ExitLogin, errors.New("login needed")}
 	}
 	args := li.LoginArgs()

@@ -513,8 +513,7 @@ func (a *App) offerFixes(rep doctor.Report) {
 			continue
 		}
 		fmt.Fprintf(a.Err, "%s: run `%s`? [y/N] ", r.Name, strings.Join(r.FixCmd, " "))
-		ans, _ := in.ReadString('\n')
-		if s := strings.ToLower(strings.TrimSpace(ans)); s != "y" && s != "yes" {
+		if !readYes(in) {
 			continue
 		}
 		cmd := exec.Command(r.FixCmd[0], r.FixCmd[1:]...)
