@@ -179,8 +179,9 @@ When you have dealt with the node, `satmux-flight off --release` clears the hold
 | `nodes [--delete]` | Run the [leftover collector](#the-leftover-collector), then list satmux nodes on your Fly account, the kept node apart; `--delete` shows the leftovers and deletes exactly those you confirm. It never offers the kept node. |
 | `node keep [--region r] [--for d]` | Create or adopt the kept node, which expires after `--for` (default `fly.kept_for`) (see [The kept node](#the-kept-node)). |
 | `node extend [--for d]` | Give the kept node a fresh period (needs your Fly login); only on the computer that made it. |
-| `node drop [--yes] [--forget]` | Delete the kept node, after asking; `--forget` only clears this computer's record. |
+| `node update` | Put this version's relay on the kept node and bring its sing-box machine to the pinned image; app, address, keys and expiry stay (needs your Fly login); only on the computer that made it. |
 | `node drop [name] [--yes] [--forget]` | Delete the kept node, after asking; on a computer with no kept node recorded, it offers each kept node made on another computer (name one to use `--yes`). `--forget` only clears this computer's record. |
+| `node export [path]` / `node import <path>` | Write or read a 0600 bundle (no private key) so a router or a second Mac connects to the kept node. |
 | `router install\|up [duration]\|off\|status\|doctor\|uninstall` | Run satmux for a GL.iNet router's whole LAN (see [Router mode](#router-mode)). |
 | `phone enable\|profile [--qr]\|status\|disable` | Serve an iPhone running Hiddify from the kept node (see [iPhone with Hiddify](#iphone-with-hiddify)). |
 | `run --bundle <file>` | The client in the foreground from a `node export` bundle: what the router's client service runs. |
