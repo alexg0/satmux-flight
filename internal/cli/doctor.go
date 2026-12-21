@@ -513,7 +513,7 @@ var probeKept = fly.ProbeKept
 
 func (a *App) checkKept(ctx context.Context, f *fly.Fly, st fly.KeptState, add, addRaw adder) {
 	for _, o := range st.Others {
-		add(doctor.Warn, "kept node elsewhere", o+" is in this Fly account but was not made by this computer; only the computer that made it deletes it, at its expiry", "satmux-flight node import <bundle>")
+		add(doctor.Warn, "kept node elsewhere", o+" is in this Fly account but was not made by this computer; the computer that made it deletes it at its expiry, and `satmux-flight node drop` here deletes it now", "satmux-flight node import <bundle>")
 	}
 	k := st.Recorded
 	if k == nil {

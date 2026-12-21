@@ -594,6 +594,35 @@ func TestKeptStateListsRecordedAndForeignNodesApart(t *testing.T) {
 	}
 }
 
+// Intent (README: Fly apps are deleted only while they still have the id shown): a kept node made on another
+// computer is deleted only while Fly lists it with the id the person was shown, and never this computer's own.
+func TestDropElsewhereDeletesOnlyTheAppItWasShown(t *testing.T) {
+	r := newRig(t)
+	own := r.keep()
+	f, _ := os.OpenFile(filepath.Join(r.fake, "apps"), os.O_APPEND|os.O_WRONLY, 0o600)
+	f.WriteString("satmux-kept-sjc-aaaaaa\n")
+	f.Close()
+	ctx := context.Background()
+	others, err := r.f.KeptElsewhere(ctx)
+	if err != nil || len(others) != 1 || others[0] != [2]string{"satmux-kept-sjc-aaaaaa", "id-satmux-kept-sjc-aaaaaa"} {
+		t.Fatalf("KeptElsewhere = %v, %v", others, err)
+	}
+	if _, err := r.f.DropElsewhere(ctx, own.App, "id-"+own.App); err == nil || r.count("apps destroy") != 0 {
+		t.Fatalf("deleted this computer's own kept node through the elsewhere path: %v", err)
+	}
+	t.Setenv("FAKE_ID_SUFFIX", "-replaced") // another app took the name after the person was shown it
+	if _, err := r.f.DropElsewhere(ctx, others[0][0], others[0][1]); err == nil || r.count("apps destroy") != 0 {
+		t.Fatalf("deleted an app with another id: %v", err)
+	}
+	t.Setenv("FAKE_ID_SUFFIX", "")
+	if msg, err := r.f.DropElsewhere(ctx, others[0][0], others[0][1]); err != nil || r.count("apps destroy satmux-kept-sjc-aaaaaa") != 1 || !strings.Contains(msg, "deleted satmux-kept-sjc-aaaaaa") {
+		t.Fatalf("drop: %q %v\n%s", msg, err, strings.Join(r.calls(), "\n"))
+	}
+	if r.f.Kept() == nil || r.f.Kept().App != own.App {
+		t.Error("deleting the node made elsewhere touched this computer's own record")
+	}
+}
+
 // Intent (review): drop deletes only the app and id the person confirmed; if the record changed meanwhile,
 // nothing is deleted.
 func TestDropKeptRefusesAnUnconfirmedTarget(t *testing.T) {

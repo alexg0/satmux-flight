@@ -179,7 +179,7 @@ When you have dealt with the node, `satmux-flight off --release` clears the hold
 | `nodes [--delete]` | List satmux nodes on your Fly account, the kept node apart; `--delete` shows the leftovers and deletes exactly those you confirm. It never offers the kept node. |
 | `node keep [--region r] [--for d]` | Create or adopt the kept node, which expires after `--for` (default `fly.kept_for`) (see [The kept node](#the-kept-node)). |
 | `node extend [--for d]` | Give the kept node a fresh period (needs your Fly login); only on the computer that made it. |
-| `node drop [--yes] [--forget]` | Delete the kept node, after asking; `--forget` only clears this computer's record. |
+| `node drop [name] [--yes] [--forget]` | Delete the kept node, after asking; on a computer with no kept node recorded, it offers each kept node made on another computer (name one to use `--yes`). `--forget` only clears this computer's record. |
 | `node export [path]` / `node import <path>` | Write or read a 0600 bundle (no private key) so a router or a second Mac connects to the kept node. |
 | `router install\|up [duration]\|off\|status\|doctor\|uninstall` | Run satmux for a GL.iNet router's whole LAN (see [Router mode](#router-mode)). |
 | `phone enable\|profile [--qr]\|status\|disable` | Serve an iPhone running Hiddify from the kept node (see [iPhone with Hiddify](#iphone-with-hiddify)). |
@@ -297,6 +297,7 @@ satmux-flight up --temp            # a throwaway node anyway; the kept node is n
 satmux-flight node keep --for 72h  # live 72 hours instead of the default 168
 satmux-flight node extend --for 72h  # a fresh period from now (on the computer that made it)
 satmux-flight node drop            # delete it now (asks first; --yes for scripts)
+satmux-flight node drop satmux-kept-lhr-0a1b2c   # on another computer: delete the one made elsewhere
 ```
 
 It is one Fly app named `satmux-kept-<region>-<6 hex>` running the same relay on port 8443: one `shared-cpu-1x` machine
@@ -309,7 +310,7 @@ client that is already running keeps its kind of node; `off` first to switch bet
 **Expiry.** A kept node does not run for ever. It expires 168 hours after `node keep` unless `fly.kept_for` or `--for` says otherwise (at most 720 hours), and `node extend` starts a fresh period (it needs your Fly login, because it tells the node). Two things happen at the expiry:
 
 1. **The node stops serving by itself.** The relay is given its deadline and exits at that time, whether or not the computer that made the node is on. After that no client can use the node, and `up` refuses it.
-2. **The computer that ran `node keep` deletes the app.** A small background process there removes the app, its address and its machine, even while a flight is using it; no other computer deletes it. That process does not survive a restart of the computer: until it runs again, the stopped app and its address still cost about $2 a month, and `node drop` deletes them at once. The node cannot delete itself, because that would need your Fly credentials on the machine.
+2. **The computer that ran `node keep` deletes the app.** A small background process there removes the app, its address and its machine, even while a flight is using it; no other computer deletes it by itself. That process does not survive a restart of the computer: until it runs again, the stopped app and its address still cost about $2 a month, and `node drop` deletes them at once. The node cannot delete itself, because that would need your Fly credentials on the machine.
 
 This computer keeps one record of the node's deadlines. The deadline shown by `nodes`, `doctor`, `up` and an exported bundle is the one the node is confirmed to hold. While a new one has not been confirmed (Fly refused it, or this computer could not record it after Fly accepted it), deleting waits for the latest deadline the node may still hold, however many updates fail; running `node keep` or `node extend` again settles it. The deleting process starts before anything that bills is set up, so a half-finished `node keep` is still cleaned up. An app that Fly's list does not show is never assumed to be gone, since a different login or a narrower token can hide an app that still bills. The record is kept and the deletion is tried again for a day; clear it with `node drop --forget`, which deletes nothing. `nodes` and `doctor` show the expiry; `doctor` does not contact an expired node.
 
@@ -323,6 +324,13 @@ and the expiry. It holds no private key, so it lets a client connect but not set
 Mac that already has a different kept node recorded; a failed import leaves the earlier records as they were. A client
 that is running keeps its key: importing a different one needs `off` first. Importing on the computer that made the node
 never changes its expiry.
+
+**Deleting it from another computer.** If the computer that made the node is off, signed out of Fly or gone, run
+`satmux-flight node drop` on any computer signed in to the same Fly account. With no kept node recorded there, it names
+each kept node made elsewhere and deletes the ones you confirm, and only while Fly still lists the app it named; every
+computer, router and phone using that node then stops reaching it. `--yes` skips the question only for a node you name
+(`node drop satmux-kept-lhr-0a1b2c --yes`). The computer that made the node keeps its record until you run
+`satmux-flight node drop --forget` there; until then `nodes` there says the app is not in its login's list.
 
 ## Router mode
 

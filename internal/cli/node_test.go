@@ -999,6 +999,45 @@ func TestNodeDropForgetClearsTheRecordWithoutDeleting(t *testing.T) {
 	}
 }
 
+// Intent (captain): a kept node made on another computer can be deleted from this one. nodes says how,
+// node drop names it and deletes it only on a yes, and a bare --yes never deletes it.
+func TestNodeDropOnAComputerWithNoRecordDeletesTheNodeMadeElsewhere(t *testing.T) {
+	_, app := keepNode(t)
+	setup(t) // a second computer on the same Fly account, with no record of the node
+	if code, out, _ := run("nodes"); code != 0 || !strings.Contains(out, app) || !strings.Contains(out, "`satmux-flight node drop` deletes it now") {
+		t.Fatalf("nodes on the second computer: %d\n%s", code, out)
+	}
+	stdin(t, "n\n")
+	if code, _, errOut := run("node", "drop"); code == 0 || !strings.Contains(errOut, "Delete the kept node "+app+"?") || !strings.Contains(fakeApps(t), app) {
+		t.Fatalf("a no: exit %d, apps %q\n%s", code, fakeApps(t), errOut)
+	}
+	if code, _, errOut := run("node", "drop", "--yes"); code == 0 || !strings.Contains(fakeApps(t), app) {
+		t.Fatalf("an unnamed --yes deleted a node made elsewhere: exit %d\n%s", code, errOut)
+	}
+	stdin(t, "y\n")
+	code, _, errOut := run("node", "drop")
+	if code != 0 || strings.Contains(fakeApps(t), app) || !strings.Contains(errOut, "`satmux-flight node drop --forget`") {
+		t.Fatalf("a yes: exit %d, apps %q\n%s", code, fakeApps(t), errOut)
+	}
+
+	_, app = keepNode(t)
+	setup(t)
+	if code, _, errOut := run("node", "drop", app, "--yes"); code != 0 || strings.Contains(fakeApps(t), app) {
+		t.Fatalf("a named --yes: exit %d, apps %q\n%s", code, fakeApps(t), errOut)
+	}
+}
+
+// Intent (captain): nodes --delete printed "deleted <app>" twice for one deletion.
+func TestNodesDeleteReportsEachDeletionOnce(t *testing.T) {
+	setup(t)
+	fakeFly(t, "ok")
+	os.WriteFile(filepath.Join(os.Getenv("FAKE_DIR"), "apps"), []byte("satmux-temp-lax-abcdef\n"), 0o600)
+	code, _, errOut := run("nodes", "--delete", "--yes")
+	if n := strings.Count(errOut, "deleted satmux-temp-lax-abcdef"); code != 0 || n != 1 || fakeApps(t) != "" {
+		t.Fatalf("exit %d, %d deletion lines, apps %q\n%s", code, n, fakeApps(t), errOut)
+	}
+}
+
 // Intent (captain): the kept node is deleted at its expiry on the computer that made it.
 func TestKeptNodeOfALoginThatCannotSeeItIsRetainedByDrop(t *testing.T) {
 	home, app := keepNode(t)

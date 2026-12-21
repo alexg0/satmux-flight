@@ -543,7 +543,7 @@ func (f *Fly) Keep(ctx context.Context, key string) (k KeptInfo, created bool, e
 	if app == "" {
 		for _, n := range existing {
 			if KeptNameRE.MatchString(n) {
-				return k, false, backend.Errf(backend.ExitBackend, "on the computer that made it run `satmux-flight node export`, then `satmux-flight node import` here; or delete it with `fly apps destroy "+n+"`",
+				return k, false, backend.Errf(backend.ExitBackend, "on the computer that made it run `satmux-flight node export`, then `satmux-flight node import <bundle>` here; or delete it with `satmux-flight node drop`",
 					"the account already has a kept node, %s, that this computer has no record of making; a second one would cost another $2 a month for its address", n)
 			}
 		}
@@ -751,6 +751,61 @@ func (f *Fly) ForgetKept(app, id string) error {
 			"nothing was deleted on Fly, but this computer could not clear all of its record of %s: %v", app, err)
 	}
 	return nil
+}
+
+// KeptElsewhere lists the kept apps in the account that this computer has no record of, each as {name, Fly id}.
+// The id is the one a person is shown before DropElsewhere deletes the app.
+func (f *Fly) KeptElsewhere(ctx context.Context) ([][2]string, error) {
+	rows, err := f.appRows(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rec := f.Kept()
+	var out [][2]string
+	for _, r := range rows {
+		if KeptNameRE.MatchString(r[0]) && (rec == nil || r[0] != rec.App) {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+// DropElsewhere deletes a kept app this computer did not make or import, for the person who confirmed it by its
+// name and the Fly id they were shown. Without it, a node whose maker is gone, off or signed out could only be
+// deleted outside this tool. It deletes only while Fly still lists that name with that id, so an app that
+// replaced it meanwhile is left alone. The computer that made the node keeps its record, which only that
+// computer's `node drop --forget` clears.
+func (f *Fly) DropElsewhere(ctx context.Context, app, shownID string) (string, error) {
+	unlock, err := f.lock()
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+	if !KeptNameRE.MatchString(app) {
+		return "", backend.Errf(backend.ExitUsage, "", "%s is not a kept node's name", app)
+	}
+	if k := f.Kept(); k != nil && k.App == app {
+		return "", backend.Errf(backend.ExitUsage, "run `satmux-flight node drop` again", "%s is now the kept node recorded on this computer; nothing was deleted", app)
+	}
+	rows, err := f.appRows(ctx)
+	if err != nil {
+		return "", err
+	}
+	for _, r := range rows {
+		if r[0] != app {
+			continue
+		}
+		if shownID == "" || r[1] != shownID {
+			return "", backend.Errf(backend.ExitBackend, "run `satmux-flight nodes` to see it",
+				"refusing to delete %s: it is not the app you were shown", app)
+		}
+		if r := f.run(ctx, quick, "", "apps", "destroy", app, "--yes"); r.err != nil {
+			return "", f.fail("fly apps destroy", r)
+		}
+		return "deleted " + app + "; on the computer that made it, `satmux-flight node drop --forget` clears its record", nil
+	}
+	return "", backend.Errf(backend.ExitUsage, "run `satmux-flight nodes` to see what is on Fly",
+		"%s is no longer in this Fly account's list; nothing was deleted", app)
 }
 
 // DropKept deletes the kept node the caller confirmed (name and recorded Fly id, from KeptID), only if it is

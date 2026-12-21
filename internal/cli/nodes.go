@@ -109,15 +109,13 @@ func (n *NodesCmd) Run(a *App) error {
 			return &exitError{backend.ExitUsage, fmt.Errorf("nothing deleted")}
 		}
 	}
-	gone, err := f.DeleteLeftovers(ctx, leftNodes)
-	for _, g := range gone {
-		a.printf("deleted %s", g)
-	}
+	// DeleteLeftovers says "deleted <app>" for each app as it goes, so nothing more is printed here.
+	_, err = f.DeleteLeftovers(ctx, leftNodes)
 	return err
 }
 
 // printKept prints the kept node apart from the temporary ones, and says whether there was anything to print.
-// No kept node is ever listed as a leftover, so `nodes --delete` cannot offer it.
+// No kept node is ever listed as a leftover, so `nodes --delete` cannot offer it; `node drop` deletes one.
 func printKept(a *App, f *fly.Fly, ctx context.Context, k fly.KeptState) bool {
 	printed := false
 	if k.Recorded != nil {
@@ -149,7 +147,7 @@ func printKept(a *App, f *fly.Fly, ctx context.Context, k fly.KeptState) bool {
 	}
 	for _, o := range k.Others {
 		printed = true
-		fmt.Fprintf(a.Out, "kept node not recorded on this computer:\n%s  (made elsewhere; `satmux-flight node import` with its bundle shares it. Only the computer that made it deletes it, at its expiry.)\n", o)
+		fmt.Fprintf(a.Out, "kept node not recorded on this computer:\n%s  (made on another computer, which deletes it at its expiry; `satmux-flight node import <bundle>` shares it, `satmux-flight node drop` deletes it now)\n", o)
 	}
 	if printed {
 		fmt.Fprintln(a.Out)
