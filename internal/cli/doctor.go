@@ -54,7 +54,7 @@ func (d *DoctorCmd) Run(a *App) error {
 	a.checkTools(cfg, add)
 	a.checkConfig(cfg, cfgErr, add, addRaw)
 	a.checkKeyFile(cfg, add)
-	a.checkGhConfig(cfg, add, addRaw)
+	a.checkShellHook(cfg, add)
 
 	be, berr := a.buildBackend(cfg)
 	var login error
@@ -162,11 +162,6 @@ func (a *App) checkTools(cfg *config.Config, add func(doctor.Level, string, stri
 			add(doctor.Fail, "flyctl", "not installed", "brew install flyctl")
 		}
 	}
-	for _, t := range []string{"git", "gh"} {
-		if _, err := exec.LookPath(t); err != nil {
-			add(doctor.Warn, t, "not installed: traffic from "+t+" will not be routed", "")
-		}
-	}
 	if runtime.GOOS == "darwin" {
 		if _, err := exec.LookPath("networksetup"); err != nil {
 			add(doctor.Fail, "networksetup", "not found: cannot change the Mac's proxies", "")
@@ -208,36 +203,18 @@ func (a *App) checkKeyFile(cfg *config.Config, add adder) {
 	add(doctor.OK, "key file", fmt.Sprintf("%s mode %04o", cfg.Paths.Key, fi.Mode().Perm()), "")
 }
 
-func (a *App) checkGhConfig(cfg *config.Config, add, addRaw adder) {
-	if !cfg.Bool("route.gh") {
+// checkShellHook says whether the shell doctor runs in loads satmux-flight's hook, through which git, gh and
+// other command-line tools reach the client.
+func (a *App) checkShellHook(cfg *config.Config, add adder) {
+	if !macProxySettings || !cfg.Bool("route.shell") {
 		return
 	}
-	chk := route.CheckGh()
-	switch chk.Kind {
-	case route.GhNotInstalled, route.GhOK:
+	if os.Getenv(route.HookMarker) != "" {
+		add(doctor.OK, "shell hook", "loaded in this shell: git, gh and other command-line tools here follow up and off", "")
 		return
-	case route.GhSymlinkCopy:
-		add(doctor.Warn, "gh config",
-			fmt.Sprintf("%s is a symbolic link to %s; `up` will temporarily replace the link with a copy (leaving the target untouched) and restore the link on `off`", chk.Path, chk.TargetPath),
-			"run `satmux-flight config set route.gh false` if you do not want satmux-flight to replace the link")
-	case route.GhSymlinkSkipped:
-		detail := fmt.Sprintf("%s is a symbolic link (%s); `up` will skip gh routing", chk.Path, chk.Reason)
-		if chk.TargetPath != "" {
-			detail = fmt.Sprintf("%s is a symbolic link to %s (%s); `up` will skip gh routing", chk.Path, chk.TargetPath, chk.Reason)
-		}
-		add(doctor.Warn, "gh config", detail,
-			"run `satmux-flight config set route.gh false` to silence this, or replace the link with a regular file to route gh")
-	case route.GhError:
-		fix := "run `satmux-flight config set route.gh false`"
-		if chk.Path != "" {
-			fix += ", or fix " + chk.Path
-		}
-		if chk.Raw {
-			addRaw(doctor.Fail, "gh config", chk.Err.Error(), fix)
-		} else {
-			add(doctor.Fail, "gh config", chk.Err.Error(), fix)
-		}
 	}
+	add(doctor.Warn, "shell hook", "not loaded in this shell, so git, gh and other command-line tools here will not use the relay",
+		"run `satmux-flight shell-hook >> "+startupFile(defaultShell())+"` once, then open a new terminal")
 }
 
 // checkCaptive asks Apple's captive-portal test page directly (no proxy). Cabin Wi-Fi answers with its own

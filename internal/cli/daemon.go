@@ -29,7 +29,6 @@ type clientFlags struct {
 	Carriers int    `default:"4"`
 	HTTP     string `default:"127.0.0.1:8118" name:"http"`
 	SOCKS    string `default:"127.0.0.1:1080" name:"socks"`
-	GhSock   string `name:"gh-sock"`
 }
 
 // DaemonCmd runs the client and supervises it: it restarts it if it fails and runs the auto-off deadline.
@@ -52,7 +51,7 @@ func (d *DaemonCmd) Run(a *App) error {
 	var stopOwn context.CancelFunc // ends satmux's own client
 	exited := make(chan error, 1)
 	// Hiddify's app is run by the person, so there is no client of ours to supervise: only the deadline.
-	// Hiddify's core replaces the satmux client; gh reaches it through the same socket, served here.
+	// Hiddify's core replaces the satmux client.
 	var coreBin string
 	if coreMode(cfg) {
 		in, err := locateHiddify(cfg)
@@ -60,13 +59,6 @@ func (d *DaemonCmd) Run(a *App) error {
 			return err
 		}
 		coreBin = in.Core
-		if d.GhSock != "" {
-			stopGh, err := engine.ServeGh(d.GhSock, d.HTTP, log)
-			if err != nil {
-				return err
-			}
-			defer stopGh()
-		}
 	}
 	startChild := func() {
 		if appMode(cfg) {
@@ -253,7 +245,7 @@ func (d *DaemonCmd) runClient(ctx context.Context, cfg *config.Config, log *slog
 	if err != nil {
 		return err
 	}
-	return engine.RunClient(ctx, engine.ClientOptions{Endpoint: ep, Carriers: d.Carriers, HTTP: d.HTTP, SOCKS: d.SOCKS, GhSocket: d.GhSock, Log: log})
+	return engine.RunClient(ctx, engine.ClientOptions{Endpoint: ep, Carriers: d.Carriers, HTTP: d.HTTP, SOCKS: d.SOCKS, Log: log})
 }
 
 // RelayCmd runs the relay. On Fly the key arrives in SATMUX_FLIGHT_KEY.

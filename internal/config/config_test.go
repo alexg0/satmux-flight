@@ -156,11 +156,38 @@ func TestPaths(t *testing.T) {
 	}
 }
 
+// Intent: route.git and route.gh, which `config init` once wrote into every file, stop doing anything when git
+// and gh move to the shell hook. A file that still holds them reads without an unknown-key warning, `config
+// set` names what replaced them, and `config unset` takes them out.
+func TestRetiredRouteKeysAreQuietAndRemovable(t *testing.T) {
+	p, e := scratch(t)
+	os.MkdirAll(filepath.Dir(p.Config), 0o700)
+	os.WriteFile(p.Config, []byte("[route]\nsystem = true\ngit = true\ngh = false\n"), 0o600)
+	c, err := Load(p, env(e), nil)
+	if err != nil || len(c.Unknown) != 0 {
+		t.Fatalf("a file with retired keys: unknown %v, err %v", c.Unknown, err)
+	}
+	if c.Get("route.shell") != "true" {
+		t.Errorf("route.shell = %q, want the default true", c.Get("route.shell"))
+	}
+	if err := Set(p.Config, "route.gh", "true"); err == nil || !strings.Contains(err.Error(), "route.shell") {
+		t.Errorf("setting a retired key: %v", err)
+	}
+	for _, k := range []string{"route.git", "route.gh"} {
+		if err := Unset(p.Config, k); err != nil {
+			t.Fatalf("unset %s: %v", k, err)
+		}
+	}
+	if text, _ := os.ReadFile(p.Config); string(text) != "[route]\nsystem = true\n" {
+		t.Errorf("after unsetting the retired keys:\n%s", text)
+	}
+}
+
 // Intent: setting one key must not damage the file's other content (comments, other keys, other tables), and
 // whatever it writes must be valid TOML that reads back as typed.
 func TestSetPreservesTheRestAndWritesValidTOML(t *testing.T) {
 	p, e := scratch(t)
-	original := "# my notes stay\nbackend = \"ssh\"\nport = 9000 # custom\n\n[ssh]\nhost = \"me@vps\"\n\n[route]\ngit = false\n"
+	original := "# my notes stay\nbackend = \"ssh\"\nport = 9000 # custom\n\n[ssh]\nhost = \"me@vps\"\n\n[route]\nlaunchd = true\n"
 	os.MkdirAll(filepath.Dir(p.Config), 0o700)
 	os.WriteFile(p.Config, []byte(original), 0o600)
 
@@ -177,7 +204,7 @@ func TestSetPreservesTheRestAndWritesValidTOML(t *testing.T) {
 		t.Fatal(err)
 	}
 	text, _ := os.ReadFile(p.Config)
-	for _, keep := range []string{"# my notes stay", `backend = "ssh"`, `host = "me@vps"`, "git = false"} {
+	for _, keep := range []string{"# my notes stay", `backend = "ssh"`, `host = "me@vps"`, "launchd = true"} {
 		if !strings.Contains(string(text), keep) {
 			t.Errorf("%q was lost:\n%s", keep, text)
 		}
@@ -186,7 +213,7 @@ func TestSetPreservesTheRestAndWritesValidTOML(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the edited file does not load: %v\n%s", err, text)
 	}
-	for k, want := range map[string]string{"fly.region": "lhr", "ssh.dir": `we"ird\dir`, "carriers": "8", "port": "9100", "ssh.host": "me@vps", "route.git": "false"} {
+	for k, want := range map[string]string{"fly.region": "lhr", "ssh.dir": `we"ird\dir`, "carriers": "8", "port": "9100", "ssh.host": "me@vps", "route.launchd": "true"} {
 		if got := c.Get(k); got != want {
 			t.Errorf("%s = %q, want %q\n%s", k, got, want, text)
 		}

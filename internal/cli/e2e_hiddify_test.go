@@ -2,7 +2,6 @@ package cli
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"io"
 	"io/fs"
@@ -102,7 +101,7 @@ func newE2E(t *testing.T) *e2e {
 	t.Cleanup(ts.Close)
 	x.target = ts.URL
 	x.env = append(os.Environ(),
-		"HOME="+x.home, "XDG_CONFIG_HOME=", "XDG_STATE_HOME=", "SATMUX_FLIGHT_CONFIG=", "SATMUX_FLIGHT_STATE=", "GH_CONFIG_DIR=",
+		"HOME="+x.home, "XDG_CONFIG_HOME=", "XDG_STATE_HOME=", "SATMUX_FLIGHT_CONFIG=", "SATMUX_FLIGHT_STATE=",
 		"PATH="+bindir+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"FAKE_DIR="+filepath.Join(work, "fake"), "FAKE_WHOAMI=ok", "FAKE_PHONE_STATE=started", "FAKE_IPV4=127.0.0.1",
 		"SATMUX_FLY_REGION=lhr", fmt.Sprintf("SATMUX_HTTP_PORT=%d", x.httpP), "SATMUX_CLIENT=hiddify", "SATMUX_HIDDIFY_PATH="+app,
@@ -286,21 +285,18 @@ for i in $(seq 1 50); do curl -s -o /dev/null -x http://127.0.0.1:%[3]d %[5]s &&
 	}
 }
 
-// Core mode with routing on, against stand-ins for networksetup, git's config and gh's config (this test never
-// touches the real settings of the computer it runs on): the system proxies, git and gh point at Hiddify's core,
-// gh's socket is served in front of the core's port and carries a request through the node, and off restores
-// every setting.
+// Core mode with routing on, against a stand-in for networksetup (this test never touches the real settings of
+// the computer it runs on): the system proxies and the shell file point at Hiddify's core, a request through the
+// address the shell file names reaches the node, and off restores every setting.
 func TestE2EHiddifyCoreModeRoutes(t *testing.T) {
 	if _, err := exec.LookPath("lsof"); err != nil {
 		t.Skip("lsof is needed to route")
 	}
 	x := newE2E(t)
-	ns, ghDir := t.TempDir(), t.TempDir()
+	ns := t.TempDir()
 	stubs, _ := filepath.Abs("../route/testdata/bin")
 	os.WriteFile(filepath.Join(ns, "services"), []byte("Wi-Fi\n"), 0o600)
-	gitCfg := filepath.Join(t.TempDir(), "gitconfig")
-	x.env = append(x.env, "SATMUX_HIDDIFY_MODE=core", "FAKE_NS="+ns, "GH_CONFIG_DIR="+ghDir, "GIT_CONFIG_GLOBAL="+gitCfg,
-		"PATH="+stubs+string(os.PathListSeparator)+x.env2("PATH"))
+	x.env = append(x.env, "SATMUX_HIDDIFY_MODE=core", "FAKE_NS="+ns, "PATH="+stubs+string(os.PathListSeparator)+x.env2("PATH"))
 	if out, code := x.run("up", "30m"); code != 0 {
 		t.Fatalf("up exit %d\n%s", code, out)
 	}
@@ -314,32 +310,26 @@ func TestE2EHiddifyCoreModeRoutes(t *testing.T) {
 			t.Errorf("system SOCKS proxy %q: Hiddify's mixed port serves SOCKS5 too, want %q", sock, want)
 		}
 	}
-	cfgYml, _ := os.ReadFile(filepath.Join(ghDir, "config.yml"))
-	line := ""
-	for _, l := range strings.Split(string(cfgYml), "\n") {
-		if strings.HasPrefix(l, "http_unix_socket:") {
-			line = strings.TrimSpace(strings.TrimPrefix(l, "http_unix_socket:"))
-		}
+	shellFile := filepath.Join(x.home, ".local", "state", "satmux-flight", "shell-proxy")
+	line, _ := os.ReadFile(shellFile)
+	httpURL, _, _ := strings.Cut(string(line), " ")
+	if want := fmt.Sprintf("http://127.0.0.1:%d", x.httpP); httpURL != want {
+		t.Fatalf("the shell file names %q, want Hiddify's core at %s", line, want)
 	}
-	if line == "" {
-		t.Fatalf("gh was not pointed at a socket:\n%s", cfgYml)
-	}
-	hc := &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", line)
-	}}}
+	px, _ := url.Parse(httpURL)
+	hc := &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(px)}}
 	if c, err := net.DialTimeout("tcp", "example.com:443", 5*time.Second); err != nil {
-		t.Logf("no internet here, so the gh request through the node is not made: %v", err)
+		t.Logf("no internet here, so the request through the node is not made: %v", err)
 	} else {
 		c.Close()
-		req, _ := http.NewRequest("GET", "http://example.com/", nil)
-		resp, err := hc.Do(req)
+		resp, err := hc.Get("https://example.com/")
 		if err != nil {
-			t.Fatalf("gh socket: %v", err)
+			t.Fatalf("through the shell file's proxy: %v", err)
 		}
 		b, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		if resp.StatusCode != 200 || !strings.Contains(string(b), "Example Domain") {
-			t.Errorf("gh socket answered %d %.80q; want example.com through Hiddify's core and the node", resp.StatusCode, b)
+			t.Errorf("the shell file's proxy answered %d %.80q; want example.com through Hiddify's core and the node", resp.StatusCode, b)
 		}
 	}
 	if out, code := x.run("off", "--now"); code != 0 {
@@ -351,11 +341,7 @@ func TestE2EHiddifyCoreModeRoutes(t *testing.T) {
 			t.Errorf("the system web proxy is still on after off: %q", got)
 		}
 	}
-	if _, err := os.Stat(line); err == nil {
-		t.Error("gh's socket remains after off")
-	}
-	after, _ := os.ReadFile(filepath.Join(ghDir, "config.yml"))
-	if strings.Contains(string(after), x.home) || strings.Contains(string(after), "gh.sock") {
-		t.Errorf("gh still points at the socket after off:\n%s", after)
+	if _, err := os.Stat(shellFile); err == nil {
+		t.Error("the shell file remains after off, so shells would keep using the stopped core")
 	}
 }

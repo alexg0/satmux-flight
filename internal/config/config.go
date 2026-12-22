@@ -66,8 +66,7 @@ var Keys = []Key{
 	{"router.lan", String, "br-lan", "the router's LAN bridge whose TCP goes through the relay", nil},
 	{"router.direct_domains", String, "", "comma-separated domain suffixes that bypass the relay, added to the built-in airline sign-in names", nil},
 	{"route.system", Bool, "true", "macOS system proxies on every service except Tailscale", nil},
-	{"route.git", Bool, "true", "git http.proxy while on", nil},
-	{"route.gh", Bool, "true", "gh through a local socket while on", nil},
+	{"route.shell", Bool, "true", "proxy variables in shells that load the hook from `satmux-flight shell-hook` (git, gh, curl and most command-line tools)", nil},
 	{"route.launchd", Bool, "false", "launchd proxy environment variables while on", nil},
 	{"hiddify.mode", String, "app", "app | core, with client = hiddify: app imports the profile into the Hiddify app, which you connect (it covers every app); core runs Hiddify's own core as a local proxy, started and stopped by satmux-flight", oneOf("app", "core")},
 	{"hiddify.path", String, "", "where Hiddify is installed when it is not in the usual place: the Hiddify.app folder, or the core program (Hiddify Core's Hiddify, or HiddifyCli)", nil},
@@ -80,6 +79,14 @@ var byName = func() map[string]*Key {
 	}
 	return m
 }()
+
+// retired names keys that earlier versions wrote into every new file and that no longer do anything. A file
+// that still holds one reads without an unknown-key warning, `config unset` removes it, and `config set` says
+// what replaced it.
+var retired = map[string]string{
+	"route.git": "git now reads the proxy variables in shells that load the hook; see route.shell",
+	"route.gh":  "gh now reads the proxy variables in shells that load the hook; see route.shell",
+}
 
 // Lookup returns the definition of a key.
 func Lookup(name string) (*Key, bool) { k, ok := byName[name]; return k, ok }
@@ -273,7 +280,9 @@ func parse(b []byte) (map[string]string, []string, error) {
 				continue
 			}
 			if _, ok := byName[name]; !ok {
-				unknown = append(unknown, name)
+				if _, old := retired[name]; !old {
+					unknown = append(unknown, name)
+				}
 				continue
 			}
 			out[name] = fmt.Sprint(v)
@@ -297,6 +306,9 @@ func Init(path string, force bool) error {
 // lists what differs from the defaults.
 func Set(path, key, value string) error {
 	k, ok := byName[key]
+	if why, old := retired[key]; old {
+		return fmt.Errorf("%s is no longer used: %s", key, why)
+	}
 	if !ok {
 		return fmt.Errorf("unknown setting %q (see `satmux-flight config show`)", key)
 	}
@@ -338,7 +350,7 @@ func Set(path, key, value string) error {
 
 // Unset removes key from the file. It does nothing when there is no file.
 func Unset(path, key string) error {
-	if _, ok := byName[key]; !ok {
+	if _, old := retired[key]; !old && byName[key] == nil {
 		return fmt.Errorf("unknown setting %q", key)
 	}
 	text, err := os.ReadFile(path)

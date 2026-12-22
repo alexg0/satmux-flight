@@ -166,7 +166,7 @@ type session struct {
 	Keep bool `json:"keep,omitempty"`
 	// Daemon is the supervisor `up` started. Its start time tells it from a later process given the same pid.
 	Daemon *procRec `json:"daemon,omitempty"`
-	// Client is the identity of the running client (relay, key, ports, carriers, gh socket): a later `up` that
+	// Client is the identity of the running client (relay, key, ports, carriers, Hiddify's mode): a later `up` that
 	// asks for another one is refused until `off`.
 	Client string `json:"client,omitempty"`
 	// Deadline is when the supervisor turns everything off, in Unix seconds; 0 means none is armed.
@@ -546,12 +546,6 @@ func socksAddr(cfg *config.Config) string {
 	return fmt.Sprintf("127.0.0.1:%d", cfg.Int("socks_port"))
 }
 
-// ghSockPath lives under /tmp, not the state folder: a unix socket path is limited to about 100 bytes, which a
-// long home folder name exceeds.
-func ghSockPath() string {
-	return filepath.Join("/tmp", fmt.Sprintf("satmux-flight-%d", os.Getuid()), "gh.sock")
-}
-
 // fetchStatus reads the running client's status. Hiddify's core has none to read: an answer on its proxy port is
 // all there is to know, reported as one carrier up.
 func fetchStatus(cfg *config.Config) (client.Status, error) {
@@ -577,7 +571,8 @@ func fetchStatus(cfg *config.Config) (client.Status, error) {
 }
 
 func router(cfg *config.Config, a *App) *route.Router {
-	return &route.Router{SavedPath: stPath(cfg, "saved-settings.json"), Log: func(f string, v ...any) { a.say(cfg, f, v...) }}
+	hook, shell := shellPaths(cfg.Paths.State)
+	return &route.Router{SavedPath: stPath(cfg, "saved-settings.json"), ShellPath: shell, HookPath: hook, Log: func(f string, v ...any) { a.say(cfg, f, v...) }}
 }
 
 // isTTY is true only for a real terminal: /dev/null is a character device too, so the file mode is no test.
