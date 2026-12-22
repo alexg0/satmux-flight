@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -175,5 +176,77 @@ func TestE2EDaemonTurnsOffAtTheRecordedDeadline(t *testing.T) {
 	}
 	if pidAlive(s.Daemon.PID) || r.session() != nil || !r.portsClosed() {
 		t.Errorf("the supervisor did not turn off at the deadline: alive=%v record=%v portsClosed=%v", pidAlive(s.Daemon.PID), r.session() != nil, r.portsClosed())
+	}
+}
+
+// Intent (captain's choice, the shell hook: shells, including each command Infinitary runs as zsh -c, follow up
+// and off): after the one line `shell-hook` prints goes into ~/.zshenv, a new zsh started while the Mac is routed
+// has the proxy variables, a page fetched through them comes through the relay, and the same command after off
+// has the shell's own value back. The system proxies go to a stand-in, so the computer's own settings are never
+// changed.
+func TestE2EUpRoutesNewShellsThroughTheClient(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("up routes this computer only on macOS; elsewhere it prints export lines")
+	}
+	zsh, err := exec.LookPath("zsh")
+	if err != nil {
+		t.Skip("zsh is not installed")
+	}
+	r := newDaemonRig(t)
+	stubs, _ := filepath.Abs("../route/testdata/bin")
+	ns := t.TempDir()
+	os.WriteFile(filepath.Join(ns, "services"), []byte("Wi-Fi\n"), 0o600)
+	home := filepath.Dir(filepath.Dir(filepath.Dir(r.state)))
+	const corp = "http://corp.example:3128"
+	r.env = append(r.env, "PATH="+stubs+string(os.PathListSeparator)+os.Getenv("PATH"), "FAKE_NS="+ns, "FAKE_LD="+t.TempDir(),
+		"ZDOTDIR="+home, "SHELL="+zsh, "HTTPS_PROXY="+corp, "SATMUX_FLIGHT_HOOK=", "SATMUX_FLIGHT_PROXY=")
+
+	hook := exec.Command(r.bin, "shell-hook")
+	hook.Env = r.env
+	line, err := hook.Output()
+	if err != nil {
+		t.Fatalf("shell-hook: %v", err)
+	}
+	os.WriteFile(filepath.Join(home, ".zshenv"), line, 0o600)
+	shell := func() string {
+		c := exec.Command(zsh, "-c", `print -r -- "$HTTPS_PROXY|${ALL_PROXY-unset}"`)
+		c.Env = r.env
+		out, err := c.Output()
+		if err != nil {
+			t.Fatalf("zsh: %v", err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	if got := shell(); got != corp+"|unset" {
+		t.Fatalf("before up: %q", got)
+	}
+	out, code := r.run("up", "30m")
+	if code != 0 {
+		t.Fatalf("up: exit %d\n%s", code, out)
+	}
+	if !strings.Contains(out, "this shell does not load satmux-flight's hook") {
+		t.Errorf("up did not say that the shell it ran in goes direct:\n%s", out)
+	}
+	got := shell()
+	if want := fmt.Sprintf("http://127.0.0.1:%d|socks5h://127.0.0.1:%d", r.http, r.socks); got != want {
+		t.Fatalf("a new zsh while routed: %q, want %q", got, want)
+	}
+	httpProxy, _, _ := strings.Cut(got, "|")
+	px, _ := url.Parse(httpProxy)
+	hc := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(px), DisableKeepAlives: true}}
+	if resp, err := hc.Get(r.url); err != nil {
+		t.Errorf("a fetch through the shell's proxy: %v", err)
+	} else {
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if string(b) != "page through the relay" {
+			t.Errorf("the shell's proxy answered %q", b)
+		}
+	}
+	if out, code := r.run("off"); code != 0 {
+		t.Fatalf("off: exit %d\n%s", code, out)
+	}
+	if got := shell(); got != corp+"|unset" {
+		t.Errorf("a new zsh after off: %q, want the shell's own value back", got)
 	}
 }

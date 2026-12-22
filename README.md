@@ -11,7 +11,7 @@ satmux-flight off       # after you land (or let the 5 h timer do it)
 
 Satellite Wi-Fi is slow mostly because every web request pays a long round trip. satmux keeps a few warm connections to
 a relay on the ground, fetches pages there, and sends them back compressed. satmux-flight is the part around it: it
-creates and deletes the relay, checks your Fly login, points your Mac, git and `gh` at it, and puts everything back.
+creates and deletes the relay, checks your Fly login, points your Mac and your shells at it, and puts everything back.
 
 ## What it does, and what it does not
 
@@ -20,8 +20,9 @@ It does:
 - create one small Fly Machine for you (one shared CPU, 256 MB, one dedicated IPv4) and delete it after you land,
   unless you chose a kept node, which stays until its expiry (a week by default, extendable) or `node drop`;
 - run satmux's relay on it and its client on your Mac, over TLS 1.3 with a pinned key;
-- turn on the macOS proxies for every network service except Tailscale, plus git and `gh`, only after a test fetch
-  through the relay works, and restore every value exactly when you turn it off;
+- turn on the macOS proxies for every network service except Tailscale, and the proxy variables in shells that load
+  its hook (for git, `gh` and other command-line tools), only after a test fetch through the relay works, and restore
+  every value exactly when you turn it off;
 - turn itself off after a time limit (5 h by default), so a forgotten flight does not keep you proxied;
 - tell you what is wrong, and how to fix it, with `satmux-flight doctor`.
 
@@ -46,8 +47,8 @@ flight, median of 4 cold fetches, alternating the original relay and voska's.
 | Wikipedia article, 433 KB | 1.96 s | 0.99 s |
 | 200 KB JSON POST | request body dropped | about 1 s |
 
-Command-line tools work too: git, curl, pip, npm and `gh` go through the same relay. Your results will differ by airline
-and by the day.
+Command-line tools work too: git, curl, pip, npm and `gh` go through the same relay in shells that load the
+[hook](#shells). Your results will differ by airline and by the day.
 
 ## Install
 
@@ -111,31 +112,32 @@ On macOS, changing the system proxies uses `networksetup`, which can ask for you
 locked-down Mac. If it cannot change them, or you would rather not, use `satmux-flight up --env` (it starts the client
 and prints `HTTPS_PROXY` export lines for the shell) or `--no-route`. A network service whose proxy has a password
 cannot be saved and restored exactly, so `up` refuses to route that Mac and says which service; use `--env` there.
-Routing is undone exactly. For `gh`, which cannot tell an unset setting from an empty one, `up` keeps a copy of its
-config file by its absolute path and `off` puts that file back byte for byte (or removes a file, and any directory, that
-`up` created), so an unset `http_unix_socket` stays unset, wherever `off` runs from. `up` writes the file itself, as one
-atomic replacement (a temporary file beside it, then a rename), so an interruption never leaves a half-written config,
-and a copy of the original and the checksum of what `up` writes are recorded first. Just before replacing the file, `up`
-and `off` read it again and refuse if it no longer matches what they read, so an edit made in the meantime is kept. `up`
-writes only over the file as it was saved and removes only the directories it made, and only while they are empty. `off`
-puts the whole file back (or removes the one `up` created) while it still matches what `up` wrote; otherwise it changes
-only the socket setting that `up` wrote, so an edit you made during the session stays and a permission change is kept. When
-the file's socket key appears in a form `off` cannot edit unambiguously (a quoted or escaped key, flow style, a duplicate,
-or a block, anchored or multi-line value), it asks `gh` what the setting now is: if it is no longer routing's socket it is
-left alone, and if it still is (or `gh` cannot read the file) `off` refuses and keeps its record so you can fix it and
-retry. Before writing the one-key restore, `off` has `gh` read the edited text from a private copy in a temporary
-directory (removed afterwards) and refuses unless `gh` reads the original setting from it, which catches an escaped
-spelling of the key beside the plain line. Every `gh` call is stopped after ten seconds, plus up to one second to collect
-its output; such a timeout changes nothing and is reported as retryable, so run `off` again. If `gh`'s `config.yml` is a
-symbolic link inside a user-owned, writable config directory pointing to a readable regular file (including read-only
-targets such as a Nix store or dotfiles checkout), `up` temporarily replaces the link with a regular-file copy (leaving
-the target untouched) and `off` atomically restores the original symbolic link while the copy is unchanged (if you edited
-the copy during the session, only the socket line goes back so your edits are kept); if the link cannot be replaced or
-read safely (for example a dangling link, loop, non-regular target, or read-only config directory), `up` skips `gh`
-routing with a warning instead of failing. `doctor` warns when `gh`'s `config.yml` is a symbolic link (unless
-`route.gh = false`), and `up` checks `gh`'s config before acquiring a relay node. `launchctl`
-tells an empty variable from a missing one, and each comes back as it was. If `gh` and its file disagree, or the file
-holds the setting twice, `up` refuses before acquiring a node or changing anything; use `--no-route` or set `route.gh = false`.
+Routing is undone exactly. `launchctl` tells an empty variable from a missing one, and each comes back as it was.
+
+### Shells
+
+git, `gh`, curl, pip, npm and most other command-line tools ignore the macOS proxies and read the proxy variables
+(`HTTPS_PROXY` and the like) instead. Set your shell up once:
+
+```
+satmux-flight shell-hook >> ~/.zshenv              # zsh, the macOS default
+satmux-flight shell-hook bash >> ~/.bashrc         # bash
+```
+
+`shell-hook` writes a short hook into satmux-flight's state folder and prints the one line that loads it; the line does
+nothing while the hook is missing. While `up` routes the Mac, a file beside the hook holds the client's addresses. Every
+shell that loads the hook sets `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`, in upper and lower case, when it
+starts and before each prompt, so a terminal that was already open follows at its next prompt. Once `off` removes the
+file, the hook puts back the values that shell had before; a value you set by hand in the meantime stays. zsh reads
+`~/.zshenv` for every shell, including the ones other programs start to run a single command, so those follow `up` and
+`off` too; bash reads `~/.bashrc` only for interactive shells. `NO_PROXY` keeps this computer, local networks, Tailscale
+and the relay itself direct. Programs that are already running keep the variables they started with, and apps started
+from the Dock or Finder use the macOS proxies instead. `doctor` warns when the shell it runs in does not load the hook,
+and `route.shell = false` turns this off. satmux-flight itself never goes through its own client, even when it runs in
+such a shell.
+
+Earlier versions routed git through its `http.proxy` setting and `gh` through its `config.yml`. This version changes
+neither, and `off` still undoes a session that an earlier version started.
 
 ## In the air
 
@@ -152,7 +154,7 @@ satmux-flight up 90m       # or any length: 90m, 3h, 2h30m, 45s
 3. start the client with 4 carriers (parallel connections) to the relay;
 4. fetch `example.com` through it, up to three times, and require a successful answer;
 5. arm the auto-off deadline;
-6. only then change the Mac's settings, saving the old ones first (the `gh` socket is started only when routing `gh`).
+6. only then change the Mac's settings, saving the old ones first, and write the file the [shell hook](#shells) reads.
 
 A client that is already running with other settings (relay, key, ports or carriers) is not replaced in place: `up`
 asks you to run `off` first, so a failed replacement can never leave the Mac pointing at nothing. A Fly node that was set
@@ -193,6 +195,7 @@ When you have dealt with the node, `satmux-flight off --release` clears the hold
 | `up [duration]` | Get a node, start the client, test, route the Mac. `--env` prints export lines instead of changing settings; `--no-route` starts the client only. |
 | `off [delay]` | Undo `up`. `--now` or a delay of `0` deletes a throwaway node at once; a kept node stays until its expiry. |
 | `status [--json]` | Client carriers, node state, proxies, auto-off time. |
+| `shell-hook [zsh\|bash]` | Write the hook that gives shells the proxy variables while the Mac is routed, and print the line that loads it (see [Shells](#shells)). |
 | `doctor` | Checks and fixes, as above. |
 | `config [show\|init\|set\|unset\|path\|edit\|key]` | See below. |
 | `nodes [--delete]` | Run the [leftover collector](#the-leftover-collector), then list satmux nodes on your Fly account, the kept node apart; `--delete` shows the leftovers and deletes exactly those you confirm. It never offers the kept node. |
@@ -254,8 +257,7 @@ port = 8443
 
 [route]
 system  = true         # macOS proxies on every service except Tailscale
-git     = true         # git http.proxy while on
-gh      = true         # gh through a local socket while on
+shell   = true         # proxy variables in shells that load the hook (satmux-flight shell-hook)
 launchd = false        # launchd proxy variables, for GUI apps
 
 [hiddify]
@@ -295,7 +297,7 @@ folder, and then, by `hiddify.mode`:
   its cost, about 14 cents a day) running.
 - **core**: the supervisor runs Hiddify's own core (`Hiddify Core` inside the macOS app, `HiddifyCli` on Linux) with that
   profile, in a 0700 folder under umask 077, with an HTTP and SOCKS5 port on `http_port`. The test fetch, routing of
-  system proxies, git and gh, auto-off and `off` work as with the satmux client. Quit the Hiddify app first: the core
+  system proxies and shells, auto-off and `off` work as with the satmux client. Quit the Hiddify app first: the core
   needs its fixed local ports 17078 and 16756.
 
 `status` and `doctor` show the client, Hiddify's version and whether port 8444 on the node answers.
@@ -596,7 +598,7 @@ scripts/test-install.sh                      # install.sh against a local fake r
 scripts/stage-npm.sh build && node scripts/check-npm-pack.js   # the npm package's file list
 ```
 
-The tests run against stand-ins for `fly`, `ssh`, `networksetup` and `gh`; none touches a real network setting or a real
+The tests run against stand-ins for `fly`, `ssh`, `networksetup` and `launchctl`; none touches a real network setting or a real
 Fly account. CI runs on Linux only.
 
 ### Releasing

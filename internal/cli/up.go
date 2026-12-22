@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -31,7 +32,7 @@ import (
 type UpCmd struct {
 	Duration string `arg:"" optional:"" help:"Turn everything off after this long, e.g. 90m, 5h, 2h30m (default from config: 5h)."`
 	Env      bool   `help:"Start the client and print shell export lines; change no system settings. Default on Linux."`
-	NoRoute  bool   `name:"no-route" help:"Start the client but leave this Mac's proxy, git and gh settings alone."`
+	NoRoute  bool   `name:"no-route" help:"Start the client but leave this Mac's proxy settings and shells alone."`
 	Carriers *int   `help:"Parallel connections to the relay."`
 	Temp     bool   `help:"Make a throwaway node even when a kept node exists (see node keep)."`
 }
@@ -112,41 +113,6 @@ func (u *UpCmd) Run(a *App) error {
 		}
 	}
 
-	// gh's socket is served only when routing will point gh at it. Check gh's config before acquiring a node
-	// so a symlinked or unusable config never deploys a node only to tear it down.
-	routeGh := false
-	ghSock := ""
-	var ghNote string
-	if routing && cfg.Bool("route.gh") {
-		if working && old.Routed {
-			r := router(cfg, a)
-			if r.Active() {
-				if r.SavedGh() {
-					routeGh = true
-					ghSock = ghSockPath()
-				}
-			} else if _, err := exec.LookPath("gh"); err == nil {
-				routeGh = true
-				ghSock = ghSockPath()
-			}
-		} else {
-			chk := route.CheckGh()
-			switch chk.Kind {
-			case route.GhNotInstalled:
-			case route.GhOK:
-				routeGh = true
-				ghSock = ghSockPath()
-			case route.GhSymlinkCopy:
-				routeGh = true
-				ghSock = ghSockPath()
-				ghNote = fmt.Sprintf("note: %s is a symbolic link to %s; replacing the link with a temporary copy and restoring it on off", chk.Path, chk.TargetPath)
-			case route.GhSymlinkSkipped:
-				ghNote = fmt.Sprintf("warning: skipping gh routing: %s is a symbolic link (%s); set route.gh = false to silence this", chk.Path, chk.Reason)
-			case route.GhError:
-				return backend.Errf(backend.ExitBackend, "use --no-route or run `satmux-flight config set route.gh false`", "%v", chk.Err)
-			}
-		}
-	}
 	// A computer that imported the kept node connects to it with the client part of that node's key and keeps
 	// its own key for throwaway nodes; the client is started with whichever key the node it uses calls for.
 	connectKey := key
@@ -160,7 +126,7 @@ func (u *UpCmd) Run(a *App) error {
 		connectKey = keptClient
 	}
 	identFor := func(addr string) string {
-		parts := []string{addr, connectKey.Fingerprint(), httpAddr(cfg), socksAddr(cfg), cfg.Get("carriers"), ghSock}
+		parts := []string{addr, connectKey.Fingerprint(), httpAddr(cfg), socksAddr(cfg), cfg.Get("carriers")}
 		if hiddifyClient(cfg) {
 			parts = append(parts, clientLabel(cfg))
 		}
@@ -169,7 +135,7 @@ func (u *UpCmd) Run(a *App) error {
 	const changedClient = "a client is already running with other settings (relay, key, ports or carriers); run `satmux-flight off`, then `up` again"
 	// A working client is compared before the backend is touched: an SSH backend would otherwise replace the
 	// live relay before the refusal.
-	if working && old.Client != identFor(old.Addr) {
+	if working && !sameClient(old.Client, identFor(old.Addr)) {
 		return usageErr(changedClient)
 	}
 	// Which kind of node this start uses is settled before the backend is touched, so a refused switch never
@@ -222,9 +188,6 @@ func (u *UpCmd) Run(a *App) error {
 			f.RenewKept = old.ID // a renewal never moves a running client to another node
 		}
 	}
-	if ghNote != "" {
-		a.say(cfg, "%s", ghNote)
-	}
 	a.say(cfg, "getting a relay node (%s)...", be.Name())
 	ep, err := be.Up(ctx, key.Encode())
 	if err != nil {
@@ -247,7 +210,7 @@ func (u *UpCmd) Run(a *App) error {
 	}
 
 	ident := identFor(addr)
-	if cur := readSession(cfg.Paths.State); daemonPID(cfg) != 0 && (cur == nil || cur.Client != ident) {
+	if cur := readSession(cfg.Paths.State); daemonPID(cfg) != 0 && (cur == nil || !sameClient(cur.Client, ident)) {
 		// Replacing a working, possibly routed, client could leave the Mac pointing at nothing if the new one
 		// fails, so a changed setting needs an explicit `off` first.
 		return rollback(usageErr(changedClient))
@@ -275,7 +238,7 @@ func (u *UpCmd) Run(a *App) error {
 			}
 		}
 		pid, err := a.spawn(cfg, "client.log", "_daemon", "--addr", addr,
-			"--carriers", cfg.Get("carriers"), "--http", httpAddr(cfg), "--socks", socksAddr(cfg), "--gh-sock", ghSock)
+			"--carriers", cfg.Get("carriers"), "--http", httpAddr(cfg), "--socks", socksAddr(cfg))
 		if err != nil {
 			return rollback(backend.Errf(backend.ExitClient, "", "could not start the client: %v", err))
 		}
@@ -349,10 +312,8 @@ func (u *UpCmd) Run(a *App) error {
 			a.say(cfg, "client up (%s); this Mac's settings were left unchanged", carrierText(cfg, st))
 		}
 	default:
-		opts := route.Options{
-			System: cfg.Bool("route.system"), Git: cfg.Bool("route.git"), Gh: routeGh, Launchd: cfg.Bool("route.launchd"),
-		}
-		t := route.Target{HTTPAddr: httpAddr(cfg), SOCKSAddr: socksAddr(cfg), GhSocket: ghSock, RelayHost: ep.Host}
+		opts := route.Options{System: cfg.Bool("route.system"), Shell: cfg.Bool("route.shell"), Launchd: cfg.Bool("route.launchd")}
+		t := route.Target{HTTPAddr: httpAddr(cfg), SOCKSAddr: socksAddr(cfg), RelayHost: ep.Host}
 		if err := router(cfg, a).Enable(opts, t); err != nil {
 			a.say(cfg, "routing failed; restoring: %v", err)
 			if rerr := router(cfg, a).Restore(); rerr != nil {
@@ -369,6 +330,9 @@ func (u *UpCmd) Run(a *App) error {
 		}
 		announce = func() {
 			a.say(cfg, "satmux ON: this Mac now goes through the relay (%s)", carrierText(cfg, st))
+			if opts.Shell {
+				a.say(cfg, "%s", shellNote())
+			}
 		}
 	}
 	// Routed is recorded only now that the settings are really changed, so recovery never takes a proxy that
@@ -523,7 +487,7 @@ func readFile(p string) string { b, _ := os.ReadFile(p); return string(b) }
 
 func printEnv(a *App, cfg *config.Config) {
 	p := "http://" + httpAddr(cfg)
-	noProxy := "localhost,127.0.0.1,::1,.local,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,.ts.net"
+	noProxy := route.EnvNoProxy
 	for _, k := range []string{"HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"} {
 		fmt.Fprintf(a.Out, "export %s=%s\n", k, p)
 	}
@@ -558,6 +522,21 @@ func (a *App) ensureLogin(ctx context.Context, cfg *config.Config, be backend.Ba
 		return &exitError{backend.ExitLogin, fmt.Errorf("login did not finish: %w", err)}
 	}
 	return be.Check(ctx)
+}
+
+// sameClient compares a recorded client identity with the one this start wants. Identities recorded by earlier
+// versions carry a sixth field, the absolute path of the gh socket that client served or nothing, before any
+// client label; it says nothing about the relay, key, ports or carriers, so a client recorded that way is still the
+// same client. A label never starts with "/" and is never empty, so it is not mistaken for that field.
+func sameClient(recorded, want string) bool {
+	if recorded == want {
+		return true
+	}
+	r, w := strings.Split(recorded, "|"), strings.Split(want, "|")
+	if len(w) < 5 || len(r) != len(w)+1 || (r[5] != "" && !strings.HasPrefix(r[5], "/")) {
+		return false
+	}
+	return slices.Equal(append(r[:5:5], r[6:]...), w)
 }
 
 // waitReady waits until all carriers are up, or at least one after 45 s; it gives up after 90 s. The answering

@@ -16,6 +16,7 @@ import (
 	"github.com/alexg0/satmux-flight/internal/backend"
 	"github.com/alexg0/satmux-flight/internal/config"
 	"github.com/alexg0/satmux-flight/internal/fly"
+	"github.com/alexg0/satmux-flight/internal/route"
 )
 
 // Globals are settings every command accepts. Each overrides the config file and SATMUX_* variables.
@@ -41,6 +42,8 @@ type CLI struct {
 	Router RouterCmd `cmd:"" help:"Run router mode on a GL.iNet router from here: install, up, off, status, doctor, uninstall."`
 	Run    RunCmd    `cmd:"" help:"Run the client in the foreground from a kept-node bundle (what the router's client service runs)."`
 	Bench  BenchCmd  `cmd:"" help:"Time a few URLs direct and through the running client."`
+
+	ShellHook ShellHookCmd `cmd:"" name:"shell-hook" help:"Write the hook that routes shells through proxy variables and print the line for ~/.zshenv (or ~/.bashrc)."`
 
 	Relay  RelayCmd        `cmd:"" help:"Run the relay (the same binary runs on Fly or your own server)." group:"internal"`
 	Device RouterDeviceCmd `cmd:"" name:"_router" hidden:""`
@@ -81,6 +84,7 @@ var executable = os.Executable
 
 // Run parses args and runs the selected command, returning the process exit code.
 func Run(version string, args []string, out, errw io.Writer) int {
+	route.UndoShellEnv()
 	var c CLI
 	self, _ := executable()
 	app := &App{Version: version, Globals: &c.Globals, Out: out, Err: errw, In: os.Stdin, Self: self}
