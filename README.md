@@ -205,7 +205,7 @@ When you have dealt with the node, `satmux-flight off --release` clears the hold
 | `node drop [name] [--yes] [--forget]` | Delete the kept node, after asking; on a computer with no kept node recorded, it offers each kept node made on another computer (name one to use `--yes`). `--forget` only clears this computer's record. |
 | `node export [path]` / `node import <path>` | Write or read a 0600 bundle (no private key) so a router or a second Mac connects to the kept node. |
 | `router install\|up [duration]\|off\|status\|doctor\|uninstall` | Run satmux for a GL.iNet router's whole LAN (see [Router mode](#router-mode)). |
-| `phone enable\|profile [--qr]\|status\|disable` | Serve an iPhone running Hiddify from the kept node (see [iPhone with Hiddify](#iphone-with-hiddify)). |
+| `phone enable [--region r] [--for d] [--no-qr]` | Set up an iPhone in one command: create the kept node if none is recorded, add the phone server, and in a terminal show the QR code and wait for the phone (see [iPhone with Hiddify](#iphone-with-hiddify)). A new scan adds a profile, so an older one named Unknown can be deleted. `phone profile [--qr]`, `phone status` and `phone disable` stay. |
 | `run --bundle <file>` | The client in the foreground from a `node export` bundle: what the router's client service runs. |
 | `up --temp` | Make a throwaway node even when a kept node exists. |
 | `off --release` | Clear the hold on a node a failed start kept for review, without ending it. |
@@ -468,31 +468,46 @@ software. Read your airline's terms first. This is not legal advice.
 
 ## iPhone with Hiddify
 
-An iPhone can use the kept node through [Hiddify](https://hiddify.com), a free app, with no router. The phone server is a
-second machine in the kept node's Fly app: the upstream [sing-box](https://github.com/SagerNet/sing-box) image at
-v1.14.10, pinned by digest and never built into satmux-flight's image (sing-box is GPL-3.0 with added terms), with one
-Shadowsocks 2022 inbound (`2022-blake3-aes-128-gcm`, multiplexing on) on port 8444 of the node's one IPv4 address. It is
-opt-in, and it needs a kept node first.
+An iPhone can use the kept node through [Hiddify](https://hiddify.com), a free app, with no router. One command sets it up:
 
 ```sh
-satmux-flight node keep           # if you have no kept node yet
-satmux-flight phone enable        # adds the machine; makes the key on this Mac if there is none
-satmux-flight phone profile --qr  # shows the Hiddify profile as a QR code (a path writes it to a file as well)
-satmux-flight phone status        # the machine's state and its established connections
-satmux-flight phone disable       # removes the machine and the key file; the kept node stays
+satmux-flight phone enable
+```
+
+That creates the kept node if this computer has none recorded (and says its cost and expiry), adds the phone server, and in a
+terminal shows a QR code and waits up to 10 minutes for the phone to connect. Ctrl-C ends only that wait. Without a terminal,
+or with `--no-qr`, it prints `phone profile --qr` as the next step. `--region` and `--for` apply only when this command
+creates the node (`satmux-flight phone enable --region lhr --for 72h`). `node keep`, `phone profile`, `phone status` and
+`phone disable` stay.
+
+A new scan adds a profile, so an older one named Unknown can be deleted. The profile is named satmux-flight.
+
+The phone server is a second machine in the kept node's Fly app: the upstream [sing-box](https://github.com/SagerNet/sing-box)
+image at v1.14.10, pinned by digest and never built into satmux-flight's image (sing-box is GPL-3.0 with added terms), with one
+Shadowsocks 2022 inbound (`2022-blake3-aes-128-gcm`, multiplexing on) on port 8444 of the node's one IPv4 address. It is
+opt-in.
+
+```sh
+satmux-flight phone enable                 # the one setup command
+satmux-flight phone enable --no-qr         # set up without the QR code or the wait
+satmux-flight phone profile --qr           # show the QR code again (a path writes the file as well)
+satmux-flight phone status                 # the machine's state and its established connections
+satmux-flight phone disable                # removes the machine and the key file; the kept node stays
 ```
 
 On the phone, before the flight, on any network:
 
 1. Install Hiddify from the App Store and open it.
-2. Add a profile and scan the QR code from `phone profile --qr`. If your Hiddify version does not take the QR code, run
-   `phone profile profile.json`, send the file to the phone (AirDrop) or paste its text under Add profile, then delete the file.
-3. In Hiddify's settings, turn on **fake DNS**. This is a Hiddify setting; the profile cannot set it. It lets the node
-   resolve names, so the phone does not wait on a slow DNS answer.
+2. Add a profile and scan the QR code. A new scan adds a profile, so an older one named Unknown can be deleted. If your
+   Hiddify version does not take the QR code, run `phone profile profile.json`, send the file to the phone (AirDrop) or paste
+   its text under Add profile, then delete the file.
+3. Once: Settings > DNS > Turn on fake DNS. This is a Hiddify setting; the profile cannot set it. It saves a satellite
+   round trip per new site name.
 4. Connect when you are in the air. The first connection starts the stopped machine, which takes a few seconds.
 
 Why the profile looks the way it does:
 
+- The QR code and the file start with `#profile-title: satmux-flight`, which is how Hiddify names a scanned or pasted profile. Without that line it shows Unknown.
 - Hiddify's current core does not apply its own Mux setting, so the profile carries the multiplex block itself: protocol
   `smux`, `max_connections` 4 and `min_streams` 4. Several carriers share the connection to the node, so one slow or lost
   path does not stall a page.

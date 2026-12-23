@@ -164,6 +164,17 @@ func CompactProfile(profile []byte) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+// WithTitle prefixes profile with the line Hiddify reads as the profile name.
+// Hiddify 5.9.15 and 6.2.1 take a #profile-title line among the first 10 lines of scanned or pasted text, and
+// name the profile Unknown when that line is missing. sing-box skips lines that start with #, so the JSON is unchanged.
+func WithTitle(profile []byte, name string) []byte {
+	line := "#profile-title: " + name + "\n"
+	out := make([]byte, len(line)+len(profile))
+	copy(out, line)
+	copy(out[len(line):], profile)
+	return out
+}
+
 // WriteQR draws data as a terminal QR code in black on white whatever the terminal's own colors, since a
 // scanner expects dark modules on a light ground and a dark theme would otherwise invert the code. Each
 // character cell is an upper half block whose foreground is one module and background the module below it.
