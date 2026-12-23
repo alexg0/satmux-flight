@@ -68,15 +68,8 @@ func (n *NodeKeepCmd) Run(a *App) error {
 	if err != nil {
 		return err
 	}
-	if a.Globals.Region != "" {
-		f.KeptRegion = a.Globals.Region
-	}
-	if n.For != "" {
-		d, err := duration.Parse(n.For, false)
-		if err != nil {
-			return usageErr("--for: %v", err)
-		}
-		f.KeptFor = d
+	if err := applyKeptFlags(a, f, n.For, true); err != nil {
+		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
@@ -88,16 +81,44 @@ func (n *NodeKeepCmd) Run(a *App) error {
 		return err
 	}
 	defer unlock()
+	_, _, err = a.keepNode(ctx, cfg, f)
+	return err
+}
+
+// applyKeptFlags sets the region and period node keep uses. apply is false when the flags are only checked,
+// so a command that finds a recorded node does not start a fresh period.
+func applyKeptFlags(a *App, f *fly.Fly, forFlag string, apply bool) error {
+	var d time.Duration
+	if forFlag != "" {
+		var err error
+		if d, err = duration.Parse(forFlag, false); err != nil {
+			return usageErr("--for: %v", err)
+		}
+	}
+	if !apply {
+		return nil
+	}
+	if a.Globals.Region != "" {
+		f.KeptRegion = a.Globals.Region
+	}
+	if forFlag != "" {
+		f.KeptFor = d
+	}
+	return nil
+}
+
+// keepNode creates or adopts the kept node and says its cost and expiry, as node keep does.
+func (a *App) keepNode(ctx context.Context, cfg *config.Config, f *fly.Fly) (fly.KeptInfo, bool, error) {
 	key, made, err := keys.LoadOrCreate(cfg.Paths.Key)
 	if err != nil {
-		return fmt.Errorf("key file %s: %w", cfg.Paths.Key, err)
+		return fly.KeptInfo{}, false, fmt.Errorf("key file %s: %w", cfg.Paths.Key, err)
 	}
 	if made {
 		a.say(cfg, "made a new relay key at %s (mode 0600)", cfg.Paths.Key)
 	}
 	k, created, err := f.Keep(ctx, key.Encode())
 	if err != nil {
-		return err
+		return k, created, err
 	}
 	verb := "already kept"
 	if created {
@@ -105,7 +126,7 @@ func (n *NodeKeepCmd) Run(a *App) error {
 	}
 	a.say(cfg, "kept node %s %s at %s: %s. Its relay stops serving by itself at %s unless you run `satmux-flight node extend`; the app and its address then stay, and bill, until this computer deletes them (it must be on and running satmux-flight then), any computer running `satmux-flight nodes` deletes them a day later, or you run `satmux-flight node drop`.",
 		k.App, verb, relayAddr(k.Host, k.Port), fly.KeptIdleCost, expiryText(k.Expires))
-	return nil
+	return k, created, nil
 }
 
 func expiryText(t time.Time) string {

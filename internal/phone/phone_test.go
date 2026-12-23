@@ -126,3 +126,33 @@ func TestTheRealProfileFitsAQRCodeAndTheDrawingHoldsNoKeyText(t *testing.T) {
 		t.Error("the QR drawing contains the key as text")
 	}
 }
+
+// Intent (captain's report that Hiddify showed Unknown): scanned or pasted text is named from a
+// #profile-title line. The line is a comment, so the JSON after it is the profile that was given.
+func TestWithTitleNamesTheProfileWithoutChangingTheJSON(t *testing.T) {
+	prof, err := Profile("203.0.113.9", testKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const line = "#profile-title: satmux-flight\n"
+	titled := WithTitle(prof, "satmux-flight")
+	if !bytes.HasPrefix(titled, []byte(line)) || !bytes.Equal(titled[len(line):], prof) {
+		t.Fatalf("pretty profile was not the title line plus the JSON")
+	}
+	compact, err := CompactProfile(prof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	qr := WithTitle(compact, "satmux-flight")
+	if !bytes.HasPrefix(qr, []byte(line)) || !bytes.Equal(qr[len(line):], compact) {
+		t.Fatalf("QR text was not the title line plus the compact JSON")
+	}
+	lines := strings.Split(string(qr), "\n")
+	window := lines
+	if len(window) > 10 {
+		window = window[:10]
+	}
+	if !strings.Contains(strings.Join(window, "\n"), "#profile-title: satmux-flight") {
+		t.Error("the title line is not among the first 10 lines")
+	}
+}
