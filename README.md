@@ -609,6 +609,7 @@ Start with `satmux-flight doctor`. Common cases:
 make build     # bin/satmux-flight
 make test      # go test -race ./...
 make linux     # a Linux build, for the ssh backend or a Fly image
+go install github.com/alexg0/satmux-flight/cmd/satmux-flight@master   # run master without a release; Go 1.26 or later, and --version prints dev
 scripts/test-install.sh                      # install.sh against a local fake release
 scripts/stage-npm.sh build && node scripts/check-npm-pack.js   # the npm package's file list
 ```
